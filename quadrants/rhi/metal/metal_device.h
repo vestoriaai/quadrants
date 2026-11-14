@@ -629,6 +629,12 @@ class MetalDevice final : public GraphicsDevice {
 
   MTLDevice_id mtl_device_;
   rhi_impl::SyncedPtrStableObjectList<MetalMemory> memory_allocs_;
+  // H4: 延迟释放。qd kernel 经参数结构体里的裸 gpuAddress 访问 ndarray, 命令缓冲
+  // 不持有这类间接引用; 立即释放会让在途 kernel 写已回收显存(BIF0 page fault)。
+  // dealloc 先入队, 由下一个提交的命令缓冲完成回调真正释放(FIFO 队列保证之前工作
+  // 均已完成)。
+  std::mutex deferred_free_mu_;
+  std::vector<MetalMemory *> deferred_frees_;
   rhi_impl::SyncedPtrStableObjectList<MetalImage> image_allocs_;
   std::unique_ptr<MetalStream> compute_stream_;
   std::unique_ptr<MetalStream> graphics_stream_;

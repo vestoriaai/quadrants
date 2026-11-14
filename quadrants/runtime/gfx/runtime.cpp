@@ -407,7 +407,28 @@ GfxRuntime::KernelHandle GfxRuntime::register_quadrants_kernel(GfxRuntime::Regis
   return res;
 }
 
+// [QD_LAUNCH_PROFILE] Per-launch phase timing for the QD_PLAN batch replay path.
+// Enabled with QD_LAUNCH_PROFILE=1; aggregates per-phase microseconds and prints
+// every 500 launches. Zero cost when disabled.
+namespace {
+struct LaunchPhaseAcc {
+  double alloc{0}, blit_make{0}, argscan{0}, h2d{0}, adstack{0}, dispatch{0}, total{0};
+  uint64_t count{0};
+  bool enabled{std::getenv("QD_LAUNCH_PROFILE") != nullptr};
+  static LaunchPhaseAcc &get() {
+    static LaunchPhaseAcc inst;
+    return inst;
+  }
+};
+}  // namespace
+
 void GfxRuntime::launch_kernel(KernelHandle handle, LaunchContextBuilder &host_ctx, int task_begin, int task_end) {
+  auto &__lp = LaunchPhaseAcc::get();
+  const bool __lp_on = __lp.enabled;
+  auto __lp_now = [__lp_on] {
+    return __lp_on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+  };
+  auto __lp_t0 = __lp_now();
   auto *qd_kernel = qd_kernels_[handle.get_launch_id()].get();
 
 #if defined(__APPLE__)
@@ -433,30 +454,43 @@ void GfxRuntime::launch_kernel(KernelHandle handle, LaunchContextBuilder &host_c
 
   std::unique_ptr<DeviceAllocationGuard> args_buffer{nullptr}, ret_buffer{nullptr};
 
-  if (qd_kernel->get_args_buffer_size()) {
-    // Needs both Uniform (the main kernel binds args as a uniform buffer) and Storage (the adstack sizer
-    // pipeline binds the same buffer through a `rw_buffer` / storage_buffer descriptor to resolve ndarray
-    // data pointers out of arg slots). Per VUID-VkDescriptorBufferInfo-buffer-02999, a buffer bound through
-    // a storage_buffer descriptor must have been allocated with `VK_BUFFER_USAGE_STORAGE_BUFFER_BIT`.
-    auto [buf, res] =
-        device_->allocate_memory_unique({qd_kernel->get_args_buffer_size(),
-                                         /*host_write=*/true, /*host_read=*/false,
-                                         /*export_sharing=*/false, AllocUsage::Uniform | AllocUsage::Storage});
+  // [R3b] Fetch args/ret buffers from the pool (first-fit >= size) before falling back
+  // to a fresh allocation. Pooled buffers are GPU-idle by construction (they only enter
+  // the pool at drain points), so the per-launch record-time host memcpy cannot race a
+  // previous consumer.
+  auto fetch_args_buf = [this](size_t size, AllocUsage usage) -> DeviceAllocationUnique {
+    for (auto it = args_buf_cache_.begin(); it != args_buf_cache_.end(); ++it) {
+      if (it->size >= size) {
+        DeviceAllocationUnique out = std::move(it->buf);
+        args_buf_cache_bytes_ -= it->size;
+        args_buf_cache_.erase(it);
+        return out;
+      }
+    }
+    auto [fresh, res] = device_->allocate_memory_unique(
+        {size, /*host_write=*/true, /*host_read=*/false, /*export_sharing=*/false, usage});
     QD_ASSERT_INFO(res == RhiResult::success, "Failed to allocate args buffer");
-    args_buffer = std::move(buf);
+    // C++17: structured bindings cannot be moved -- transfer ownership via the raw pointer.
+    DeviceAllocationUnique out{fresh.get()};
+    (void)fresh.release();
+    return out;
+  };
+
+  if (qd_kernel->get_args_buffer_size()) {
+    args_buffer = fetch_args_buf(qd_kernel->get_args_buffer_size(), AllocUsage::Uniform | AllocUsage::Storage);
   }
 
   if (qd_kernel->get_ret_buffer_size()) {
-    auto [buf, res] = device_->allocate_memory_unique({qd_kernel->get_ret_buffer_size(),
-                                                       /*host_write=*/false, /*host_read=*/true,
-                                                       /*export_sharing=*/false, AllocUsage::Storage});
-    QD_ASSERT_INFO(res == RhiResult::success, "Failed to allocate ret buffer");
-    ret_buffer = std::move(buf);
+    ret_buffer = fetch_args_buf(qd_kernel->get_ret_buffer_size(), AllocUsage::Storage);
   }
+  auto __lp_t_alloc = __lp_now();
+  if (__lp_on) { __lp.alloc += std::chrono::duration<double, std::micro>(__lp_t_alloc - __lp_t0).count(); }
 
   // Create context blitter
   auto ctx_blitter = HostDeviceContextBlitter::maybe_make(&qd_kernel->qd_kernel_attribs().ctx_attribs, host_ctx,
                                                           device_, args_buffer.get(), ret_buffer.get());
+  auto __lp_t_bm = __lp_now();
+  if (__lp_on) { __lp.blit_make += std::chrono::duration<double, std::micro>(__lp_t_bm - __lp_t_alloc).count(); }
 
   // `any_arrays` contain both external arrays and NDArrays
   std::unordered_map<int, DeviceAllocation> any_arrays;
@@ -565,6 +599,8 @@ void GfxRuntime::launch_kernel(KernelHandle handle, LaunchContextBuilder &host_c
 
     ctx_blitter->host_to_device(any_arrays, ext_array_grads, ext_array_size);
   }
+  auto __lp_t_arg = __lp_now();
+  if (__lp_on) { __lp.argscan += std::chrono::duration<double, std::micro>(__lp_t_arg - __lp_t_bm).count(); }
 
   // Record commands
   const auto &task_attribs = qd_kernel->qd_kernel_attribs().tasks_attribs;
@@ -614,6 +650,8 @@ void GfxRuntime::launch_kernel(KernelHandle handle, LaunchContextBuilder &host_c
   const bool any_lazy_task = std::any_of(task_attribs.begin(), task_attribs.end(), [](const spirv::TaskAttributes &t) {
     return t.ad_stack.bound_expr.has_value();
   });
+  auto __lp_t_ad = __lp_now();
+  if (__lp_on) { __lp.adstack += std::chrono::duration<double, std::micro>(__lp_t_ad - __lp_t_arg).count(); }
   std::unordered_map<int, uint32_t> per_task_bound_count;
   if (any_lazy_task) {
     per_task_bound_count = dispatch_adstack_bound_reducers(host_ctx, args_buffer.get(), task_attribs);
@@ -1104,10 +1142,25 @@ void GfxRuntime::launch_kernel(KernelHandle handle, LaunchContextBuilder &host_c
 
   // Keep context buffers used in this dispatch
   if (qd_kernel->get_args_buffer_size()) {
+    args_pending_ids_.emplace(args_buffer->alloc_id, qd_kernel->get_args_buffer_size());
     ctx_buffers_.push_back(std::move(args_buffer));
   }
   if (qd_kernel->get_ret_buffer_size()) {
+    args_pending_ids_.emplace(ret_buffer->alloc_id, qd_kernel->get_ret_buffer_size());
     ctx_buffers_.push_back(std::move(ret_buffer));
+  }
+  if (__lp_on) {
+    auto __lp_end = __lp_now();
+    __lp.dispatch += std::chrono::duration<double, std::micro>(__lp_end - __lp_t_ad).count();
+    __lp.total += std::chrono::duration<double, std::micro>(__lp_end - __lp_t0).count();
+    if (++__lp.count % 500 == 0) {
+      std::fprintf(stderr,
+                   "[QD_LAUNCH_PROFILE] n=%llu avg/launch(us): total=%.1f alloc=%.1f blit_make=%.1f "
+                   "argscan=%.1f h2d=%.1f adstack=%.1f dispatch=%.1f\n",
+                   (unsigned long long)__lp.count, __lp.total / __lp.count, __lp.alloc / __lp.count,
+                   __lp.blit_make / __lp.count, __lp.argscan / __lp.count, __lp.h2d / __lp.count,
+                   __lp.adstack / __lp.count, __lp.dispatch / __lp.count);
+    }
   }
 
   // If we need to host sync, sync and remove in-flight references
@@ -1171,6 +1224,35 @@ void GfxRuntime::retire_ctx_buffers() {
   // entry must never survive a harvest generation (it would misclassify a future
   // non-mirror ctx_buffer as a mirror).
   ext_mirror_pending_ids_.clear();
+
+  // [R3b] Recycle parked args/ret buffers into the pool (same drain invariant as R3a).
+  // NOTE: the mirror branch above std::moves entries out of `ctx_buffers_`, leaving
+  // null unique_ptrs behind -- skip them.
+  for (auto &buf : ctx_buffers_) {
+    if (!buf) {
+      continue;
+    }
+    auto it = args_pending_ids_.find(buf->alloc_id);
+    if (it == args_pending_ids_.end()) {
+      continue;
+    }
+    const size_t size = it->second;
+    args_pending_ids_.erase(it);
+    if (size > kArgsBufCacheCapBytes) {
+      continue;
+    }
+    while (!args_buf_cache_.empty() && args_buf_cache_bytes_ + size > kArgsBufCacheCapBytes) {
+      auto victim = std::max_element(args_buf_cache_.begin(), args_buf_cache_.end(),
+                                     [](const ArgsBufCacheEntry &a, const ArgsBufCacheEntry &b) {
+                                       return a.size < b.size;
+                                     });
+      args_buf_cache_bytes_ -= victim->size;
+      args_buf_cache_.erase(victim);
+    }
+    args_buf_cache_bytes_ += size;
+    args_buf_cache_.push_back({std::move(buf), size});
+  }
+  args_pending_ids_.clear();
   ctx_buffers_.clear();
 }
 

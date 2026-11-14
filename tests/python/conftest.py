@@ -112,6 +112,13 @@ def wanted_arch(request, req_arch, req_options):
                 req_options = {"device_memory_GB": 1, **req_options}
         if "print_full_traceback" not in req_options:
             req_options["print_full_traceback"] = True
+        # CPU-4 (2026-11-12): 单进程全量套件下, 每个测试文件的模块级 kernel 持有
+        # 各自的 Program×池线程(默认 10), 311 文件在 macOS kern.maxprocperuid
+        # (=2666, Darwin 按用户总线程计)下于第 ~267 文件必然耗尽(线程 spawn 失败
+        # → ThreadPool 构造析构 joinable 线程 → std::terminate/abort)。测试默认
+        # 4 线程; 测试内显式指定的 req_options 仍可覆盖(线程数敏感测试不受影响)。
+        if "cpu_max_num_threads" not in req_options:
+            req_options = {"cpu_max_num_threads": 4, **req_options}
         qd.init(arch=req_arch, enable_fallback=False, **req_options)
     yield
     if req_arch is not None:

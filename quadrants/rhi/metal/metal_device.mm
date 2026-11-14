@@ -1,4 +1,21 @@
 #include "quadrants/rhi/metal/metal_device.h"
+#include <CommonCrypto/CommonDigest.h>
+#include <sys/stat.h>
+#include <unordered_map>
+#include <unordered_set>
+#include <mutex>
+#include <dispatch/dispatch.h>
+#include <spawn.h>
+#include <fcntl.h>
+#include <vector>
+#include <string>
+extern char **environ;
+#include <signal.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#include <glob.h>
+#include <chrono>
+#include <thread>
 #include "quadrants/rhi/device.h"
 #include "quadrants/rhi/device_capability.h"
 #include "quadrants/rhi/impl_support.h"
@@ -11,6 +28,190 @@ namespace quadrants::lang {
 namespace metal {
 
 #include "quadrants/rhi/metal/metal_rhi_enum_mappings.h"
+
+// [H1 管线缓存] ----------------------------------------------------------------
+// 目标:把对 Apple XPC 编译守护进程的依赖从"每进程 444 次"(222 get_mtl_library +
+// 222 newComputePipelineState,io_test 实测)降到每 kernel 生命周期 1 次。
+// 守护进程间歇性停摆时(TODO.md H1: 同一 315KB MSL CLI 1.3s / XPC 路径分钟级~∞),
+// 命中缓存路径完全不经过守护进程。QD_PIPELINE_CACHE=0 回退旧路径。
+namespace {
+
+std::mutex g_pipeline_cache_mu;
+std::unordered_map<std::string, MTLLibrary_id> g_metallib_cache;   // key -> retained
+id<MTLBinaryArchive> g_binary_archive = nil;
+std::string g_archive_path;
+std::unordered_set<std::string> g_archive_added;   // 本进程已 add 的管线名
+int g_archive_unserialized = 0;
+bool g_archive_disabled = false;   // 损坏/异常后本进程禁用(H2)
+std::unordered_set<std::string> g_archive_names;   // 已归档管线名(持久化清单)
+bool g_archive_names_dirty = false;
+
+// H3: 库编译离线化 —— MSL→AIR 也走 Apple 编译守护进程, 窗口外同样楔死(实录:
+// archive 全命中的进程卡在下一个 kernel 的 newLibraryWithSource)。缓存未命中时
+// 改为子进程调离线 metal CLI(不经守护进程)编 metallib 再 newLibraryWithData,
+// 同时保证 archive 录制与查找用的是同一份 AIR(否则窗口内 daemon AIR 录的 PSO,
+// 窗口外 CLI AIR 查不到)。
+// 返回 CLI 前缀 argv。cryptex 挂载目录对 glob 不可列举(重启后实测), 默认经
+// /usr/bin/xcrun 解析 Metal Toolchain; QD_METAL_CLI 可指定绝对路径。
+std::vector<std::string> qd_metal_cli_prefix() {
+  if (const char *e = std::getenv("QD_METAL_CLI")) return {e};
+  if (access("/usr/bin/xcrun", X_OK) == 0) return {"/usr/bin/xcrun", "-sdk", "macosx", "metal"};
+  return {};
+}
+
+// 子进程运行 argv, 超时 kill。返回 true = 退出码 0。
+bool qd_run_with_timeout(const std::vector<std::string> &args, double timeout_s) {
+  std::vector<char *> argv;
+  for (auto &a : args) argv.push_back(const_cast<char *>(a.c_str()));
+  argv.push_back(nullptr);
+  posix_spawn_file_actions_t fa;
+  posix_spawn_file_actions_init(&fa);
+  posix_spawn_file_actions_addopen(&fa, 1, "/dev/null", O_WRONLY, 0);
+  posix_spawn_file_actions_addopen(&fa, 2, "/dev/null", O_WRONLY, 0);
+  pid_t pid = 0;
+  int rc = posix_spawn(&pid, argv[0], &fa, nullptr, argv.data(), environ);
+  posix_spawn_file_actions_destroy(&fa);
+  if (rc != 0) return false;
+  auto t0 = std::chrono::steady_clock::now();
+  int status = 0;
+  while (true) {
+    pid_t r = waitpid(pid, &status, WNOHANG);
+    if (r == pid) return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    if (r < 0) return false;
+    if (std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() > timeout_s) {
+      kill(pid, SIGKILL);
+      waitpid(pid, &status, 0);
+      return false;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+}
+
+// MSL→metallib 离线编译(与 tools/prime_pipelines.py 同旗标)。成功返回 true。
+bool qd_cli_compile_metallib(const std::string &src_text, bool lv30, bool fast_math, const std::string &out_path) {
+  static const std::vector<std::string> cli = qd_metal_cli_prefix();
+  if (cli.empty()) return false;
+  char tmpl[] = "/tmp/qd_cli_XXXXXX";
+  if (mkdtemp(tmpl) == nullptr) return false;
+  std::string dir(tmpl), src = dir + "/k.metal", air = dir + "/k.air", lib = dir + "/k.metallib";
+  std::FILE *f = std::fopen(src.c_str(), "w");
+  if (f == nullptr) return false;
+  std::fwrite(src_text.data(), 1, src_text.size(), f);
+  std::fclose(f);
+  std::vector<std::string> flags;
+  if (!fast_math) flags.push_back("-fno-fast-math");
+  if (lv30) flags.push_back("-std=metal3.0");
+  std::vector<std::string> c1(cli);
+  c1.insert(c1.end(), flags.begin(), flags.end());
+  c1.insert(c1.end(), {"-c", src, "-o", air});
+  std::vector<std::string> c2(cli);
+  c2.insert(c2.end(), flags.begin(), flags.end());
+  c2.insert(c2.end(), {air, "-o", lib});
+  bool ok = qd_run_with_timeout(c1, 120.0) && qd_run_with_timeout(c2, 120.0);
+  if (ok) ok = (std::rename(lib.c_str(), out_path.c_str()) == 0);
+  std::remove(src.c_str());
+  std::remove(air.c_str());
+  std::remove(lib.c_str());
+  rmdir(dir.c_str());
+  return ok;
+}
+
+void qd_archive_load_names_locked() {
+  std::FILE *nf = std::fopen((g_archive_path + ".names").c_str(), "r");
+  if (nf == nullptr) return;
+  char buf[1024];
+  while (std::fgets(buf, sizeof(buf), nf) != nullptr) {
+    std::string s(buf);
+    while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) s.pop_back();
+    if (!s.empty()) g_archive_names.insert(s);
+  }
+  std::fclose(nf);
+}
+
+// H2: 退出时统一序列化(静态析构 = 进程退出钩子)。此前"每 add 全量重写一次"
+// 在 run1 连写 262 次后产生损坏容器, run2 加载即 out_of_range→abort(实录);
+// 单次收尾写把损坏暴露面从 O(N) 降到 1, 丢批的代价只是下次进程重编译
+// (kernel 名已内容寻址化, 重编译后仍会以同名归档, 进度可累积)。
+void qd_archive_serialize_locked() {
+  if (g_binary_archive == nil || g_archive_path.empty()) return;
+  if (g_archive_unserialized == 0 && !g_archive_names_dirty) return;
+  if (g_archive_unserialized > 0) {
+  NSURL *url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:g_archive_path.c_str()]];
+  NSError *serr = nil;
+  if (![g_binary_archive serializeToURL:url error:&serr]) {
+    if (std::getenv("QD_PIPELINE_LOG")) {
+      std::fprintf(stderr, "[Metal] archive serialize failed: %s\n",
+                   serr.localizedDescription ? serr.localizedDescription.UTF8String : "?");
+      std::fflush(stderr);
+    }
+  }
+  }
+  // H2: 同步落管线名清单 —— STRICT 熔丝的"搜索前拒绝"依据(搜索 miss 路径
+  // 也要过守护进程, 窗口外连搜索都会楔死, 必须在搜索前用名单拦截)。
+  std::FILE *nf = std::fopen((g_archive_path + ".names").c_str(), "w");
+  if (nf != nullptr) {
+    for (const auto &n : g_archive_names) std::fputs(n.c_str(), nf), std::fputc('\n', nf);
+    std::fclose(nf);
+  }
+  g_archive_unserialized = 0;
+  g_archive_names_dirty = false;
+}
+
+struct QdArchiveFlushAtExit {
+  ~QdArchiveFlushAtExit() {
+    try {
+      std::lock_guard<std::mutex> lock(g_pipeline_cache_mu);
+      qd_archive_serialize_locked();
+    } catch (...) {
+    }
+  }
+};
+static QdArchiveFlushAtExit g_archive_flush_at_exit;
+
+bool qd_pipeline_cache_enabled() {
+  const char *v = std::getenv("QD_PIPELINE_CACHE");
+  return v == nullptr || v[0] != '0';
+}
+
+std::string qd_pipeline_cache_dir(const MetalDevice &device) {
+  const char *home = std::getenv("HOME");
+  std::string base = (home ? std::string(home) : std::string("/tmp")) + "/.cache/quadrants/metal";
+  NSString *dev_name = device.mtl_device().name;
+  std::string dev = dev_name ? std::string(dev_name.UTF8String) : "gpu";
+  for (auto &ch : dev) {
+    if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_')) {
+      ch = '_';
+    }
+  }
+  return base + "/" + dev;
+}
+
+std::string qd_sha256_hex(const std::string &data) {
+  uint8_t digest[CC_SHA256_DIGEST_LENGTH];
+  CC_SHA256(data.data(), (CC_LONG)data.size(), digest);
+  static const char *hex = "0123456789abcdef";
+  std::string out;
+  out.reserve(CC_SHA256_DIGEST_LENGTH * 2);
+  for (uint8_t b : digest) {
+    out.push_back(hex[b >> 4]);
+    out.push_back(hex[b & 0xF]);
+  }
+  return out;
+}
+
+bool qd_mkdir_p(const std::string &path) {
+  std::string cur;
+  for (size_t i = 0; i <= path.size(); ++i) {
+    if (i == path.size() || path[i] == '/') {
+      cur = path.substr(0, i);
+      if (!cur.empty() && mkdir(cur.c_str(), 0755) != 0 && errno != EEXIST) return false;
+    }
+  }
+  return true;
+}
+
+}  // namespace
+
 
 MetalMemory::MetalMemory(MTLBuffer_id mtl_buffer, bool can_map) : mtl_buffer_(mtl_buffer), can_map_(can_map) {}
 MetalMemory::~MetalMemory() {
@@ -165,10 +366,159 @@ MetalPipeline *MetalPipeline::create_compute_pipeline(const MetalDevice &device,
     return nullptr;
   }
 
+  const spirv_cross::SPIREntryPoint &entry_point =
+      compiler.get_entry_point("main", spv::ExecutionModel::ExecutionModelGLCompute);
+  MetalWorkgroupSize workgroup_size{};
+  workgroup_size.x = entry_point.workgroup_size.x;
+  workgroup_size.y = entry_point.workgroup_size.y;
+  workgroup_size.z = entry_point.workgroup_size.z;
   MTLComputePipelineState_id mtl_compute_pipeline_state = nil;
   {
     NSError *err = nil;
+    // [挂死诊断] 该调用会 dispatch_sync 到 MTLCompilerConnectionQueue,其块内向
+    // com.apple.metal 编译守护进程发同步 XPC 请求(见 TODO.md 卡死条目栈证据)。
+    // 守护进程无响应时主线程无限期阻塞——此日志让挂死可归因到具体 kernel。
+    if (std::getenv("QD_PIPELINE_LOG") != nullptr) {
+      std::fprintf(stderr, "[Metal] compiling pipeline '%s' (msl_bytes=%zu)\n", name.c_str(), msl.size());
+      std::fflush(stderr);
+    }
+
+    // ---- H1 ② + H2 加固: MTLBinaryArchive 管线缓存 ----
+    // 命中 = 完全不触碰编译守护进程;未命中 = 编译 + 记录, 退出时一次序列化。
+    // H2 加固(实录两起事故): (a) 损坏容器加载会以 C++ 异常 out_of_range 炸出
+    // (→ 无处理者 → abort), 所以 open/create 全程 try/catch, 异常即本进程禁用
+    // archive 落回旧路径; (b) add+serialize 曾无锁并发(管线多线程创建), 全程
+    // 持 g_pipeline_cache_mu; (c) 序列化收敛到退出钩子(64 条检查点)。
+    if (qd_pipeline_cache_enabled() && std::getenv("QD_PIPELINE_ARCHIVE") != nullptr) {
+      if (@available(macOS 11.0, *)) {
+        try {
+          std::lock_guard<std::mutex> lock(g_pipeline_cache_mu);
+          if (g_binary_archive == nil && !g_archive_disabled) {
+            g_archive_path = qd_pipeline_cache_dir(device) + "/pipeline_archive.bin";
+            MTLBinaryArchiveDescriptor *ad = [[MTLBinaryArchiveDescriptor alloc] init];
+            if ([[NSFileManager defaultManager] fileExistsAtPath:[NSString stringWithUTF8String:g_archive_path.c_str()]]) {
+              ad.url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:g_archive_path.c_str()]];
+            }
+            @try {
+              g_binary_archive = [device.mtl_device() newBinaryArchiveWithDescriptor:ad error:&err];
+            } @catch (...) {
+              g_binary_archive = nil;
+            }
+            [ad release];
+            if (g_binary_archive == nil) {
+              g_archive_disabled = true;  // 损坏缓存: 本进程不再重试 open(防 abort)
+              QD_WARN("[metal_device.mm] binary archive open failed (disabled this run): {}",
+                      err.localizedDescription ? std::string(err.localizedDescription.UTF8String) : std::string("nil error"));
+            } else {
+              qd_archive_load_names_locked();
+            }
+          }
+          id<MTLBinaryArchive> archive = g_archive_disabled ? nil : g_binary_archive;
+          if (archive == nil && !g_archive_disabled &&
+              std::getenv("QD_PIPELINE_ARCHIVE_STRICT") != nullptr) {
+            // H2 熔丝: archive 打不开(损坏已隔离)时窗口外无法安全编译, 直接失败。
+            std::fprintf(stderr,
+                         "[Metal] STRICT: archive unavailable, refusing daemon compile for '%s' "
+                         "(reboot, then run tools/warm_pipelines.py)\n", name.c_str());
+            std::fflush(stderr);
+            return nullptr;
+          }
+          if (archive != nil) {
+            if (std::getenv("QD_PIPELINE_ARCHIVE_STRICT") != nullptr &&
+                g_archive_names.find(name) == g_archive_names.end()) {
+              // H2 熔丝(搜索前拒绝): 搜索 miss 路径同样要过守护进程, 窗口外连
+              // 搜索都会楔死 —— 用持久化名单在搜索前拦截。名单随序列化同步落盘。
+              std::fprintf(stderr,
+                           "[Metal] STRICT: pipeline '%s' not in archive name list; refusing "
+                           "(reboot, then run tools/warm_pipelines.py)\n", name.c_str());
+              std::fflush(stderr);
+              return nullptr;
+            }
+            // H2 语义修正(实录三起): (1) options=0 下 miss 会静默走编译且不记录
+            // ("Nothing to serialize"); (2) FailOnBinaryArchiveMiss 下命中必为真
+            // 命中; (3) add 的 descriptor 不得挂 binaryArchives(旧实现挂了 add,
+            // 与搜索共用同一 pd —— 容器损坏 run2 反序列化 abort 的根因)。
+            MTLComputePipelineDescriptor *pd = [[MTLComputePipelineDescriptor alloc] init];
+            pd.computeFunction = mtl_function;
+            pd.label = [NSString stringWithUTF8String:name.c_str()];
+            pd.binaryArchives = @[archive];
+            mtl_compute_pipeline_state = [device.mtl_device()
+                newComputePipelineStateWithDescriptor:pd options:MTLPipelineOptionFailOnBinaryArchiveMiss
+                                              reflection:nullptr error:&err];
+            if (mtl_compute_pipeline_state != nil) {
+              if (g_archive_names.insert(name).second) g_archive_names_dirty = true;
+              [pd release];
+              return new MetalPipeline(device, mtl_library, mtl_function, mtl_compute_pipeline_state, workgroup_size);
+            }
+            // archive miss(nil) → 走下方旧路径编译, 成功后用干净 descriptor add
+            if (std::getenv("QD_PIPELINE_LOG")) {
+              std::fprintf(stderr, "[Metal] archive miss '%s'\n", name.c_str());
+              std::fflush(stderr);
+            }
+            err = nil;
+            [pd release];
+            if (std::getenv("QD_PIPELINE_ARCHIVE_STRICT") != nullptr) {
+              // H2 熔丝(miss 分支): 窗口外的未归档管线只会楔死整条 GPU 队列,
+              // 快速失败替代整机卡死。
+              std::fprintf(stderr,
+                           "[Metal] STRICT: pipeline '%s' not in archive; refusing daemon compile "
+                           "outside the cooperative window (reboot, then run tools/warm_pipelines.py)\n",
+                           name.c_str());
+              std::fflush(stderr);
+              return nullptr;
+            }
+          }
+        } catch (...) {
+          // Metal 加载/记录路径的 C++ 异常(实测损坏容器 out_of_range): 本进程
+          // 禁用 archive, 落回旧 daemon 路径 —— 绝不因缓存机制炸进程。
+          std::lock_guard<std::mutex> lock(g_pipeline_cache_mu);
+          g_archive_disabled = true;
+          g_binary_archive = nil;
+          g_archive_path.clear();
+          if (std::getenv("QD_PIPELINE_LOG")) {
+            std::fprintf(stderr, "[Metal] archive exception, disabled this run, falling back\n");
+            std::fflush(stderr);
+          }
+        }
+        // archive 不可用 → 走下方旧路径
+      }
+    }
     mtl_compute_pipeline_state = [device.mtl_device() newComputePipelineStateWithFunction:mtl_function error:&err];
+    // H2: 编译成功 → 记录进 archive(干净 descriptor, 无 binaryArchives —— Apple
+    // add 语义), 退出钩子统一序列化。同名管线只在 miss 时 add, 天然去重。
+    if (mtl_compute_pipeline_state != nil && qd_pipeline_cache_enabled() && std::getenv("QD_PIPELINE_ARCHIVE") != nullptr) {
+      if (@available(macOS 11.0, *)) {
+        try {
+          std::lock_guard<std::mutex> lock(g_pipeline_cache_mu);
+          if (!g_archive_disabled && g_binary_archive != nil && g_archive_added.insert(name).second) {
+            MTLComputePipelineDescriptor *pd_add = [[MTLComputePipelineDescriptor alloc] init];
+            pd_add.computeFunction = mtl_function;
+            pd_add.label = [NSString stringWithUTF8String:name.c_str()];
+            NSError *aerr = nil;
+            @try {
+              [g_binary_archive addComputePipelineFunctionsWithDescriptor:pd_add error:&aerr];
+              if (aerr != nil && std::getenv("QD_PIPELINE_LOG")) {
+                std::fprintf(stderr, "[Metal] archive add failed ('%s'): %s\n", name.c_str(),
+                             aerr.localizedDescription ? aerr.localizedDescription.UTF8String : "?");
+              }
+            } @catch (...) {
+              if (std::getenv("QD_PIPELINE_LOG")) {
+                std::fprintf(stderr, "[Metal] archive add exception ('%s'), disabled this run\n", name.c_str());
+                std::fflush(stderr);
+              }
+              g_archive_disabled = true;
+            }
+            [pd_add release];
+            if (!g_archive_disabled) g_archive_names.insert(name);
+            g_archive_unserialized += 1;
+            if (g_archive_unserialized >= 128) {  // 检查点; 主收尾在退出钩子
+              qd_archive_serialize_locked();
+            }
+          }
+        } catch (...) {
+        }
+      }
+    }
 
     if (mtl_compute_pipeline_state == nil) {
       std::array<char, 4096> msgbuf;
@@ -210,14 +560,7 @@ MetalPipeline *MetalPipeline::create_compute_pipeline(const MetalDevice &device,
     }
   }
 
-  const spirv_cross::SPIREntryPoint &entry_point =
-      compiler.get_entry_point("main", spv::ExecutionModel::ExecutionModelGLCompute);
-  MetalWorkgroupSize workgroup_size{};
-  workgroup_size.x = entry_point.workgroup_size.x;
-  workgroup_size.y = entry_point.workgroup_size.y;
-  workgroup_size.z = entry_point.workgroup_size.z;
-
-  return new MetalPipeline(device, mtl_library, mtl_function, mtl_compute_pipeline_state, std::move(workgroup_size));
+  return new MetalPipeline(device, mtl_library, mtl_function, mtl_compute_pipeline_state, workgroup_size);
 }
 
 MTLRenderPipelineState_id
@@ -1056,6 +1399,7 @@ RhiResult MetalStream::new_command_list(CommandList **out_cmdlist) noexcept {
   return RhiResult::success;
 }
 
+static void qd_alloc_log(char kind, MTLBuffer_id buf, size_t size);
 StreamSemaphore MetalStream::submit(CommandList *cmdlist, const std::vector<StreamSemaphore> &wait_semaphores) {
   MetalCommandList *cmdlist2 = (MetalCommandList *)cmdlist;
 
@@ -1087,6 +1431,27 @@ StreamSemaphore MetalStream::submit(CommandList *cmdlist, const std::vector<Stre
       fprintf(stderr, "QDGPU seq=%llu gpu_ms=%.4f status=%ld\n", (unsigned long long)seq, ms, (long)done.status);
       (void)cb;
     }];
+  }
+  // H4: 本次提交之前 dealloc 的显存, 随本命令缓冲完成后释放(见 deferred_frees_)。
+  {
+    auto *dev = const_cast<MetalDevice *>(device_);
+    std::vector<MetalMemory *> *frees = nullptr;
+    {
+      std::lock_guard<std::mutex> lock(dev->deferred_free_mu_);
+      if (!dev->deferred_frees_.empty()) {
+        frees = new std::vector<MetalMemory *>(std::move(dev->deferred_frees_));
+        dev->deferred_frees_.clear();
+      }
+    }
+    if (frees != nullptr) {
+      [cmdbuf addCompletedHandler:^(id<MTLCommandBuffer> done) {
+        for (MetalMemory *mem : *frees) {
+          qd_alloc_log('F', mem->mtl_buffer(), 0);
+          dev->memory_allocs_.release(mem);
+        }
+        delete frees;
+      }];
+    }
   }
   [cmdbuf commit];
   // Retire already-finished command buffers from the front of the pending list. The queue is FIFO so completion is
@@ -1294,6 +1659,24 @@ std::unique_ptr<Surface> MetalDevice::create_surface(const SurfaceConfig &config
   return std::make_unique<MetalSurface>(this, config);
 }
 
+// H4 取证: QD_ALLOC_LOG=<path> 记录每块缓冲 gpuAddress 区间与分配/真实释放事件,
+// 故障后用 gpuEvent 的 bif0_fault.address 反查归属(越界 vs 释放后访问)。
+static void qd_alloc_log(char kind, MTLBuffer_id buf, size_t size) {
+  static std::FILE *f = nullptr;
+  static std::mutex mu;
+  static bool init = false;
+  std::lock_guard<std::mutex> lock(mu);
+  if (!init) {
+    init = true;
+    if (const char *p = std::getenv("QD_ALLOC_LOG")) f = std::fopen(p, "w");
+  }
+  if (f == nullptr || buf == nil) return;
+  uint64_t addr = 0;
+  if (__builtin_available(macOS 13.0, *)) addr = [buf gpuAddress];
+  std::fprintf(f, "%c %llu %zu\n", kind, (unsigned long long)addr, size);
+  std::fflush(f);
+}
+
 RhiResult MetalDevice::allocate_memory(const AllocParams &params, DeviceAllocation *out_devalloc) {
   if (params.export_sharing) {
     RHI_LOG_ERROR("export sharing is not available in metal");
@@ -1329,6 +1712,7 @@ RhiResult MetalDevice::allocate_memory(const AllocParams &params, DeviceAllocati
   }
 
   MetalMemory &alloc = memory_allocs_.acquire(buffer, can_map);
+  qd_alloc_log('A', buffer, params.size);
 
   *out_devalloc = DeviceAllocation{};
   out_devalloc->device = this;
@@ -1348,7 +1732,13 @@ DeviceAllocation MetalDevice::import_mtl_buffer(MTLBuffer_id buffer) {
 }
 void MetalDevice::dealloc_memory(DeviceAllocation handle) {
   RHI_ASSERT(handle.device == this);
-  memory_allocs_.release(&get_memory(handle.alloc_id));
+  if (std::getenv("QD_METAL_EAGER_FREE") != nullptr) {
+    qd_alloc_log('F', get_memory(handle.alloc_id).mtl_buffer(), 0);
+    memory_allocs_.release(&get_memory(handle.alloc_id));
+    return;
+  }
+  std::lock_guard<std::mutex> lock(deferred_free_mu_);
+  deferred_frees_.push_back(&get_memory(handle.alloc_id));
 }
 
 uint64_t MetalDevice::get_memory_physical_pointer(DeviceAllocation handle) {
@@ -1665,6 +2055,7 @@ MTLFunction_id MetalDevice::get_mtl_function(MTLLibrary_id mtl_lib, const std::s
   return mtl_function;
 }
 
+
 MTLLibrary_id MetalDevice::get_mtl_library(const std::string &source) const {
   MTLLibrary_id mtl_library = nil;
   NSError *err = nil;
@@ -1697,10 +2088,104 @@ MTLLibrary_id MetalDevice::get_mtl_library(const std::string &source) const {
     compile_opts.fastMathEnabled = fast_math_ ? YES : NO;
 #pragma clang diagnostic pop
   }
+  // ---- H1 ①: metallib 文件缓存(命中 = 本地反序列化,不经守护进程) ----
+  // 写侧 = H1③ 预热工具(QD_DUMP_MSL_DIR 导出键控 .msl → 离线 metal CLI 编译,
+  // 超时 kill 重试);运行时 MTLLibrary 不可序列化(MTLDynamicLibrary 不满足
+  // MTLLibrary 协议),所以运行时只读缓存、不写。
+  const bool cache_on = qd_pipeline_cache_enabled();
+  std::string metallib_path;
+  if (cache_on) {
+    if (@available(macOS 11.0, *)) {
+      DeviceCapabilityConfig caps_h = get_caps();
+      const char *lv = (caps_h.contains(DeviceCapability::spirv_has_atomic_float_add) ||
+                        caps_h.contains(DeviceCapability::spirv_has_atomic_float))
+                           ? "lv30" : "lv22";
+      std::string key = qd_sha256_hex(lv + src_text);
+      metallib_path = qd_pipeline_cache_dir(*this) + "/" + key + ".metallib";
+      qd_mkdir_p(qd_pipeline_cache_dir(*this));
+      {
+        std::lock_guard<std::mutex> lock(g_pipeline_cache_mu);
+        auto it = g_metallib_cache.find(metallib_path);
+        if (it != g_metallib_cache.end()) {
+          return [it->second retain];
+        }
+      }
+      if ([[NSFileManager defaultManager] fileExistsAtPath:[NSString stringWithUTF8String:metallib_path.c_str()]]) {
+        NSData *data = [NSData dataWithContentsOfFile:[NSString stringWithUTF8String:metallib_path.c_str()]];
+        if (data != nil) {
+          dispatch_data_t dd = dispatch_data_create(data.bytes, data.length, nullptr, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+          MTLLibrary_id lib = [mtl_device_ newLibraryWithData:dd error:&err];
+          if (lib != nil) {
+            std::lock_guard<std::mutex> lock(g_pipeline_cache_mu);
+            g_metallib_cache.emplace(metallib_path, lib);
+            if (std::getenv("QD_PIPELINE_LOG") != nullptr) {
+              std::fprintf(stderr, "[Metal] library cache HIT (%zu bytes msl)\n", src_text.size());
+              std::fflush(stderr);
+            }
+            return [lib retain];
+          }
+          err = nil;  // 缓存损坏 → 源编译
+        }
+      }
+      // 缓存未命中 → 下方源编译;导出键控 .msl 供 H1③ 预热工具离线编译
+      // (运行时 MTLLibrary 不可序列化,写侧只能由 CLI 完成)。
+      // QD_PIPELINE_PRIME=1 显式开启:大规模测试套件有数千独特 kernel,
+      // 默认 dump 的 I/O 会拖慢 battery(实测 constraint 1.7min→13min)。
+      if (std::getenv("QD_PIPELINE_PRIME") != nullptr) {
+        std::string msl_dump_path = qd_pipeline_cache_dir(*this) + "/" + key + ".msl";
+        std::FILE *f = std::fopen(msl_dump_path.c_str(), "w");
+        if (f != nullptr) {
+          // 首行标记 = 语言版本|数学模式(预热工具据此选 CLI 旗标;键仍为
+          // sha256(lv+src_text),math 模式经 contract pragma 已内含于 src_text)
+          std::fprintf(f, "%s|fm%d\n", lv, fast_math_ ? 1 : 0);
+          std::fwrite(src_text.data(), 1, src_text.size(), f);
+          std::fclose(f);
+        }
+      }
+    }
+  }
+  if (cache_on && !metallib_path.empty() && std::getenv("QD_PIPELINE_ARCHIVE") != nullptr &&
+      std::getenv("QD_PIPELINE_NO_CLI") == nullptr) {
+    // H3: 未命中 → 离线 CLI 编 metallib(不经守护进程)→ 加载并入缓存。
+    DeviceCapabilityConfig caps_c = get_caps();
+    const bool lv30 = caps_c.contains(DeviceCapability::spirv_has_atomic_float_add) ||
+                      caps_c.contains(DeviceCapability::spirv_has_atomic_float);
+    if (std::getenv("QD_PIPELINE_LOG")) {
+      std::fprintf(stderr, "[Metal] library cache MISS (%zu bytes msl) -> offline CLI\n", src_text.size());
+      std::fflush(stderr);
+    }
+    if (qd_cli_compile_metallib(src_text, lv30, fast_math_, metallib_path)) {
+      NSData *data = [NSData dataWithContentsOfFile:[NSString stringWithUTF8String:metallib_path.c_str()]];
+      if (data != nil) {
+        dispatch_data_t dd = dispatch_data_create(data.bytes, data.length, nullptr, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+        MTLLibrary_id lib = [mtl_device_ newLibraryWithData:dd error:&err];
+        if (lib != nil) {
+          std::lock_guard<std::mutex> lock(g_pipeline_cache_mu);
+          g_metallib_cache.emplace(metallib_path, lib);
+          [compile_opts release];
+          [msl_ns release];
+          return [lib retain];
+        }
+        err = nil;
+      }
+    }
+    if (std::getenv("QD_PIPELINE_ARCHIVE_STRICT") != nullptr) {
+      std::fprintf(stderr,
+                   "[Metal] STRICT: offline CLI compile failed (msl_bytes=%zu); refusing daemon "
+                   "MSL compile outside the cooperative window\n", src_text.size());
+      std::fflush(stderr);
+      [compile_opts release];
+      [msl_ns release];
+      return nil;
+    }
+  }
+  if (std::getenv("QD_PIPELINE_LOG")) {
+    std::fprintf(stderr, "[Metal] library daemon compile (%zu bytes msl)\n", src_text.size());
+    std::fflush(stderr);
+  }
   mtl_library = [mtl_device_ newLibraryWithSource:msl_ns options:compile_opts error:&err];
   [compile_opts release];
   [msl_ns release];
-
   if (mtl_library == nil) {
     std::array<char, 4096> msgbuf;
     if (err != nil) {

@@ -566,12 +566,23 @@ void export_lang(nb::module_ &m) {
           [](Program *self, const nb::list &items) {
             // Batch replay entry for the Python-side plan executor (QD_PLAN): one pybind
             // crossing amortized over the whole recorded launch segment.
+            // [R5c] Fast path: per-launch preamble (diagnose snapshot + overflow poll)
+            // amortized to once per batch. Overflow still raises at synchronize() (SPIR-V
+            // sync-time poll) and at the batch-end poll; the diagnose snapshot reflects the
+            // FIRST launch of the batch -- error-message granularity tradeoff, QD_PLAN
+            // replay only (eager launches keep the full per-launch path).
+            bool captured = false;
             for (const nb::handle &h : items) {
               const nb::tuple pair = nb::cast<nb::tuple>(h);
               const CompiledKernelData &ckd = nb::cast<const CompiledKernelData &>(pair[0]);
               LaunchContextBuilder &ctx = nb::cast<LaunchContextBuilder &>(pair[1]);
-              self->launch_kernel(ckd, ctx);
+              if (!captured) {
+                self->adstack_cache().capture_diagnose_snapshot(ctx);
+                captured = true;
+              }
+              self->launch_kernel_in_batch(ckd, ctx);
             }
+            self->check_adstack_overflow_and_assert();
           },
           nb::arg("items"))
       .def("get_device_caps", &Program::get_device_caps)
@@ -680,6 +691,7 @@ void export_lang(nb::module_ &m) {
       .def("element_size", &Ndarray::get_element_size)
       .def("nelement", &Ndarray::get_nelement)
       .def("read_int", &Ndarray::read_int)
+      .def("read_int_nosync", &Ndarray::read_int_nosync)
       .def("read_uint", &Ndarray::read_uint)
       .def("read_float", &Ndarray::read_float)
       .def("write_int", &Ndarray::write_int)

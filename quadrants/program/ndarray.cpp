@@ -206,6 +206,25 @@ int64 Ndarray::read_int(const std::vector<int> &i) {
   return read(i).val_int();
 }
 
+int64 Ndarray::read_int_nosync(const std::vector<int> &i) {
+  // [R5b] See ndarray.h. Host-visible storage (Metal: MTLStorageModeShared) is read
+  // in place; anything else (non-host-visible, CUDA device memory, ...) falls back to
+  // the sync path so non-metal/cpu archs are untouched.
+  if (!host_visible_) {
+    return read_int(i);
+  }
+  size_t index = flatten_index(total_shape_, i);
+  size_t size = data_type_size(get_element_data_type());
+  char *ptr{nullptr};
+  QD_ASSERT(ndarray_alloc_.device->map(ndarray_alloc_, (void **)&ptr) == RhiResult::success);
+  TypedConstant data(get_element_data_type());
+  std::memcpy(&data.value_bits, ptr + index * size, size);
+  if (get_element_data_type()->is_primitive(PrimitiveTypeID::f16)) {
+    data.val_f32 = fp16_ieee_to_fp32_value(data.val_u16);
+  }
+  return data.val_int();
+}
+
 uint64 Ndarray::read_uint(const std::vector<int> &i) {
   return read(i).val_uint();
 }

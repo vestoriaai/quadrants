@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <set>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 namespace quadrants::lang {
@@ -796,6 +797,12 @@ class ScanHeadStateUses : public BasicStmtVisitor {
   }
 
   void visit(Stmt *stmt) override {
+    for (int i = 0; i < stmt->num_operands(); i++) {
+      Stmt *op = stmt->operand(i);
+      if (op != nullptr) {
+        operand_refs_.insert(op);
+      }
+    }
     const Stmt *dest = local_write_dest(stmt);
     if (dest == nullptr)
       return;
@@ -811,6 +818,7 @@ class ScanHeadStateUses : public BasicStmtVisitor {
           // into a private-slot load-op-store, and every iteration then reads
           // the initial value (test_atomic_add_global: y[1..8] == 0).
           atomic_reps_.insert(entry.second);
+          atomic_stmts_by_rep_[entry.second].push_back(stmt);
         }
       }
     }
@@ -828,11 +836,35 @@ class ScanHeadStateUses : public BasicStmtVisitor {
     return atomic_reps_;
   }
 
+  // A62 narrowing (gate-19 H1): an atomic whose returned old value is never
+  // consumed inside the loop is a plain accumulator in disguise -- the
+  // frontend lowers scalar `acc += 1` on an address-taken local to
+  // `atomic_add(&acc, 1)` with the result discarded. The unconditional A62
+  // skip kept that form on the launch-shared promotion path: serial chunking
+  // made it a deterministic monotonic 1..N (the launch-shared slot
+  // accumulating across iterations), and once the kernels really run
+  // multi-task the shared slot races. Only atomics whose result is actually
+  // read keep the promotion.
+  bool atomic_result_used(Stmt *rep) const {
+    auto it = atomic_stmts_by_rep_.find(rep);
+    if (it == atomic_stmts_by_rep_.end()) {
+      return false;
+    }
+    for (auto *a : it->second) {
+      if (operand_refs_.count(a) > 0) {
+        return true;
+      }
+    }
+    return false;
+  }
+
  private:
   const std::unordered_map<Stmt *, Stmt *> &cluster_rep_;  // member -> rep
   std::set<Stmt *> written_reps_;
   std::set<Stmt *> read_reps_;
   std::set<Stmt *> atomic_reps_;
+  std::unordered_map<Stmt *, std::vector<Stmt *>> atomic_stmts_by_rep_;
+  std::unordered_set<Stmt *> operand_refs_;
 };
 
 // Rewire operands inside a loop subtree from original head allocas to their
@@ -974,14 +1006,15 @@ void rebuild_head_state_per_iteration(Block *root_block) {
     std::set<Stmt *> rebuild_reps;
     for (auto *rep : scan.written_reps()) {
       if (scan.read_reps().count(rep) > 0 && last_ref_pos.at(rep) <= loop_pos) {
-        // A62: a cluster updated via atomic_add keeps the launch-shared
-        // promotion -- the atomic's returned old value is observable inside
-        // the loop, and a per-iteration clone would give every iteration a
-        // private slot (breaking the RMW chain). Same upstream-Taichi-semantics
-        // rule as the post-loop-consumer guard above ("atomics stay atomic");
-        // parallel iterations racing on this slot is the user's semantic, not
-        // a race this rebuild may silently fix by cloning.
-        if (scan.atomic_reps().count(rep) == 0)
+        // A62 (narrowed): a cluster updated via atomic_add whose returned old
+        // value is observable keeps the launch-shared promotion -- a
+        // per-iteration clone would give every iteration a private slot
+        // (breaking the RMW chain, test_atomic_add_global). Dead-result
+        // atomics (the `acc += 1` lowering, see ScanHeadStateUses::
+        // atomic_result_used) are plain accumulators and take the rebuild:
+        // parallel iterations racing on the shared slot was never the user's
+        // semantic there -- it is the gate-19 H1 defect this pass targets.
+        if (scan.atomic_reps().count(rep) == 0 || !scan.atomic_result_used(rep))
           rebuild_reps.insert(rep);
       }
     }

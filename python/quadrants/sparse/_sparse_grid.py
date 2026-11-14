@@ -60,6 +60,10 @@ def usage(x: template()) -> f32:
         # 0.009999999776482582
     """
     cnt = 0
+    # Counting accumulator: sequential contract (parallel tasks racing on the
+    # launch-shared slot would corrupt the count; a parallel count needs
+    # atomics/split-reduce).
+    qd.loop_config(serialize=True)
     for I in grouped(x.parent()):
         if is_active(x.parent(), I):
             cnt += 1

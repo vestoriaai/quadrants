@@ -278,6 +278,27 @@ class QD_DLL_EXPORT GfxRuntime {
   std::unordered_map<DeviceAllocationId, size_t> ext_mirror_pending_ids_;
   static constexpr size_t kExtMirrorCacheCapBytes = size_t{64} << 20;  // 64 MiB
 
+  // [R3b] Per-launch args/ret buffer pool. Every `GfxRuntime::launch_kernel` allocates a
+  // fresh Uniform|Storage args buffer (and a Storage ret buffer) via
+  // `allocate_memory_unique` -- a Metal `newBufferWithLength:` per launch (~10-50 us),
+  // measurable as the dominant per-launch host cost of the QD_PLAN replay loop at large
+  // batch (loop-own 19.5 ms/replay vs 7.1 ms GPU at humanoid/MicroDuck x4096). Same
+  // lifecycle as the R3a mirror pool: buffers enter the pool ONLY at the two drain
+  // points where the compute stream has already drained (`retire_ctx_buffers()` /
+  // `synchronize()`), so a pooled buffer is by construction GPU-idle when handed to the
+  // next launch. Separate from `ext_mirror_cache_` because args buffers carry
+  // `AllocUsage::Uniform | Storage` (Vulkan distinguishes usage bits; Metal does not --
+  // a separate pool keeps the mirror pool's homogeneous-flavor invariant intact).
+  // Capacity policy mirrors R3a: total bytes capped, largest-first eviction.
+  struct ArgsBufCacheEntry {
+    std::unique_ptr<DeviceAllocationGuard> buf;
+    size_t size{0};
+  };
+  std::vector<ArgsBufCacheEntry> args_buf_cache_;
+  size_t args_buf_cache_bytes_{0};
+  std::unordered_map<DeviceAllocationId, size_t> args_pending_ids_;
+  static constexpr size_t kArgsBufCacheCapBytes = size_t{16} << 20;  // 16 MiB
+
   // Moves every parked mirror from `ctx_buffers_` into `ext_mirror_cache_` (subject to
   // the capacity policy) and frees the rest. MUST only be called at points where the
   // compute stream has drained -- that is the safety invariant that makes pooled buffers

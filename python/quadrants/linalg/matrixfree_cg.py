@@ -79,6 +79,10 @@ def MatrixFreeCG(A, b, x, tol=1e-6, maxiter=5000, quiet=True):
     @kernel
     def reduce(p: template(), q: template()) -> solver_dtype:
         result = solver_dtype(0.0)
+        # Reduction accumulator: the sum is a sequential-contract value, and the
+        # head-state rebuild must not split it across parallel tasks (a parallel
+        # dot product needs atomics/split-reduce, not launch-shared promotion).
+        qd.loop_config(serialize=True)
         for I in grouped(p):
             result += p[I] * q[I]
         return result
@@ -217,6 +221,10 @@ def MatrixFreeBICGSTAB(A, b, x, tol=1e-6, maxiter=5000, quiet=True):
     @kernel
     def reduce(p: template(), q: template()) -> solver_dtype:
         result = solver_dtype(0.0)
+        # Reduction accumulator: the sum is a sequential-contract value, and the
+        # head-state rebuild must not split it across parallel tasks (a parallel
+        # dot product needs atomics/split-reduce, not launch-shared promotion).
+        qd.loop_config(serialize=True)
         for I in grouped(p):
             result += p[I] * q[I]
         return result

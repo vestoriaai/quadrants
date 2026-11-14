@@ -67,6 +67,13 @@ class QD_DLL_EXPORT Ndarray {
   TypedConstant read(const std::vector<int> &I) const;
   void write(const std::vector<int> &I, TypedConstant val) const;
   int64 read_int(const std::vector<int> &i);
+  // [R5b] Stale-tolerant fast read for convergence polling (QD_PLAN loop).
+  // Host-visible ndarrays (Metal: MTLStorageModeShared) are read in place -- NO
+  // flush/wait_idle/staging. May return a stale value while the compute stream is
+  // still executing; callers must tolerate staleness (bounded-overshoot loops).
+  // Non-host-visible arrays fall back to the sync path read_int(). CPU: storage is
+  // host memory and launches are inline -- no race.
+  int64 read_int_nosync(const std::vector<int> &i);
   uint64 read_uint(const std::vector<int> &i);
   float64 read_float(const std::vector<int> &i);
   void write_int(const std::vector<int> &i, int64 val);

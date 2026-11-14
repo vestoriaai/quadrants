@@ -145,6 +145,13 @@ class QD_DLL_EXPORT Program {
                                const Kernel &kernel_def);
 
   void launch_kernel(const CompiledKernelData &compiled_kernel_data, LaunchContextBuilder &ctx);
+  // [R5c] Batch-replay fast path: same dispatch as launch_kernel but skips the
+  // per-launch diagnose snapshot and adstack overflow poll. The overflow poll runs
+  // ONCE per batch (caller); the diagnose snapshot reflects the FIRST launch of the
+  // batch (error-message granularity tradeoff for QD_PLAN replay, documented in
+  // export_lang.cpp). Overflow correctness is unchanged: SPIR-V backends still poll
+  // at synchronize(); LLVM polls at the batch-end call below.
+  void launch_kernel_in_batch(const CompiledKernelData &compiled_kernel_data, LaunchContextBuilder &ctx);
 
   std::size_t get_graph_cache_size() {
     return program_impl_->get_kernel_launcher().get_graph_cache_size();
