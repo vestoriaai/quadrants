@@ -19,6 +19,7 @@ from quadrants.lang.ops import (
     cos,
     exp,
     floor,
+    ifte,
     log,
     max,
     min,
@@ -298,7 +299,12 @@ def normalize(v):
         >>> qd.math.normalize(v)
         [0.267261, 0.534522, 0.801784]
     """
-    return v / v.norm()
+    # A45/A26 parity: warp's normalize(0) returns the zero vector, while a raw
+    # 0/0 here yields NaN. Guard the norm so a zero input divides by 1 and
+    # propagates zeros instead of NaNs (nonzero norms, however small, keep the
+    # raw division like warp).
+    n = v.norm()
+    return v / ifte(n > 0.0, n, 1.0)
 
 
 @func
