@@ -273,6 +273,12 @@ class MakeAdjoint : public ADTransform {
       }
     } else if (stmt->op_type == UnaryOpType::logic_not) {
       // do nothing
+    } else if (stmt->op_type == UnaryOpType::cast_bits) {
+      // A77: bit-level reinterpret (f32<->i32 sensor/index punning emitted by
+      // the post-56db7c491 mujoco_qd kernels). The integer side carries no
+      // gradient in the AD system, so the reverse adjoint is undefined-by-type
+      // and the forward contributes nothing differentiable -- same treatment as
+      // logic_not. Do-nothing keeps the slot shared (no per-iteration clone).
     } else if (stmt->op_type == UnaryOpType::round) {
       // d(round(x)) = 0 almost everywhere (piecewise-constant): the adjoint
       // contributes nothing. Matches autodiff conventions for quantization.
