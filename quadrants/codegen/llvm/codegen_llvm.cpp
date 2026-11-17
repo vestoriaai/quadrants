@@ -235,10 +235,6 @@ void TaskCodeGenLLVM::visit(RandStmt *stmt) {
 void TaskCodeGenLLVM::emit_extra_unary(UnaryOpStmt *stmt) {
   auto input = llvm_val[stmt->operand];
   auto input_quadrants_type = stmt->operand->ret_type;
-  // CPU-10 (mujoqo §12.18): trace unsupported unary ops under scalarize=0
-  fmt::print(stderr, "[CPU-10 trace] emit_extra_unary op={} input_type={} is_tensor={}\n",
-             unary_op_type_name(stmt->op_type), input_quadrants_type->to_string(),
-             (int)(input_quadrants_type->is<TensorType>()));
   if (input_quadrants_type->is_primitive(PrimitiveTypeID::f16)) {
     // Promote to f32 since we don't have f16 support for extra unary ops in in
     // runtime.cpp.
@@ -3423,16 +3419,6 @@ void TaskCodeGenLLVM::visit(MeshPatchIndexStmt *stmt) {
 void TaskCodeGenLLVM::visit(MatrixInitStmt *stmt) {
   auto tensor_ret = stmt->ret_type->as<TensorType>();
   auto type = tlctx->get_data_type(tensor_ret);
-  // CPU-10 (mujoqo §12.18): trace garbage ret shapes reaching MatrixInitStmt
-  // (the <2^31 x i32> huge-vector source under scalarize=0).
-  const auto num = tensor_ret->get_num_elements();
-  if (num < 0 || num > 1024) {
-    fmt::print(stderr, "[CPU-10 trace] MatrixInitStmt garbage ret: num={} to_string={} values={} shape={}",
-               num, tensor_ret->to_string(), stmt->values.size(), tensor_ret->get_shape().size());
-    for (int d : tensor_ret->get_shape())
-      fmt::print(stderr, " dim={}", d);
-    fmt::print(stderr, "\n");
-  }
   llvm::Value *vec = llvm::UndefValue::get(type);
   for (int i = 0; i < stmt->values.size(); ++i) {
     auto *elem = llvm_val[stmt->values[i]];
