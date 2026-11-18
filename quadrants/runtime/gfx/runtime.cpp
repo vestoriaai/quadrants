@@ -14,6 +14,7 @@
 
 #include <cstring>
 #include <string>
+#include <atomic>
 
 // FIXME: (penguinliong) Special offer for `run_codegen`. Find a new home for it
 // in the future.
@@ -430,6 +431,17 @@ void GfxRuntime::launch_kernel(KernelHandle handle, LaunchContextBuilder &host_c
   };
   auto __lp_t0 = __lp_now();
   auto *qd_kernel = qd_kernels_[handle.get_launch_id()].get();
+  // S1a diagnostics: monotonically increasing per-process launch ordinal, printed under
+  // QD_DEBUG_ADSTACK so the overflow-flag poll trace can bracket which launch window a
+  // foreign write (or a real overflow) landed in.
+  static std::atomic<uint64_t> s1a_launch_seq{0};
+  static const bool s1a_trace = std::getenv("QD_DEBUG_ADSTACK") != nullptr;
+  const uint64_t s1a_seq = s1a_launch_seq.fetch_add(1) + 1;
+  if (s1a_trace) {
+    std::fprintf(stderr, "[launch_seq %llu] tasks=%d..%d\n", (unsigned long long)s1a_seq, task_begin,
+                 task_end);
+    std::fflush(stderr);
+  }
 
 #if defined(__APPLE__)
   // A72: this cap guards the Vulkan-style query-pool sampler path. Backends with
@@ -744,6 +756,43 @@ void GfxRuntime::launch_kernel(KernelHandle handle, LaunchContextBuilder &host_c
     if (!attribs.ad_stack.allocas.empty() && effective_advisory_threads > kAdStackMaxConcurrentThreads) {
       effective_advisory_threads = kAdStackMaxConcurrentThreads;
     }
+    // S2 (perf/adstack-sizer): memory-aware dispatch cap for adstack-bearing tasks. The per-thread
+    // int/float heap rows scale linearly with the dispatched thread count (`gl_GlobalInvocationID * stride`
+    // eager mapping), so `threads x (stride_float + stride_int) x 4B` is the adstack heap footprint and a
+    // 65536-row worst case requests multi-GB buffers that can exceed Metal's `maxBufferLength`. The
+    // in-shader grid-stride loop (`loop_var += total_invocs`) makes any dispatched count >= 1 compute the
+    // full logical iteration set correctly - the existing `kAdStackMaxConcurrentThreads` cap already relies
+    // on this for iteration counts above 65536, and a thread's sequential logical iterations reuse its own
+    // heap row (push/pop balanced per iteration), so capping dispatch further is a footprint knob, not a
+    // correctness change. `QD_ADSTACK_HEAP_BUDGET_MB=0` rolls back to the uncapped dispatch (regression
+    // gate for this cap).
+    if (!attribs.ad_stack.allocas.empty()) {
+      static const int heap_budget_mb = [] {
+        const char *env = std::getenv("QD_ADSTACK_HEAP_BUDGET_MB");
+        return env == nullptr ? 2048 : std::atoi(env);
+      }();
+      if (heap_budget_mb > 0) {
+        const uint32_t stride_f = per_task_ad_stack[i].stride_float;
+        const uint32_t stride_i = per_task_ad_stack[i].stride_int;
+        const uint64_t per_row_bytes = (uint64_t(stride_f) + uint64_t(stride_i)) * 4u;
+        if (per_row_bytes > 0) {
+          const uint64_t budget_bytes = uint64_t(heap_budget_mb) * 1024ull * 1024ull;
+          const uint64_t rows_cap = std::max<uint64_t>(1, budget_bytes / per_row_bytes);
+          const int capped = int(std::min<uint64_t>(uint64_t(effective_advisory_threads), rows_cap));
+          if (capped < effective_advisory_threads) {
+            if (std::getenv("QD_DEBUG_ADSTACK")) {
+              std::fprintf(stderr,
+                           "[adstack_heapcap] task='%s' advisory=%d -> %d rows (stride_f=%u stride_i=%u "
+                           "budget=%dMB)\n",
+                           attribs.name.c_str(), effective_advisory_threads, capped, stride_f, stride_i,
+                           heap_budget_mb);
+              std::fflush(stderr);
+            }
+            effective_advisory_threads = std::max(capped, 1);
+          }
+        }
+      }
+    }
     per_task_group_x[i] = (effective_advisory_threads + attribs.advisory_num_threads_per_group - 1) /
                           attribs.advisory_num_threads_per_group;
   }
@@ -807,7 +856,7 @@ void GfxRuntime::launch_kernel(KernelHandle handle, LaunchContextBuilder &host_c
         // for the next window.
         if (!adstack_overflow_buffer_) {
           auto [buf, res] =
-              device_->allocate_memory_unique({2 * sizeof(uint32_t), /*host_write=*/true, /*host_read=*/true,
+              device_->allocate_memory_unique({4 * sizeof(uint32_t), /*host_write=*/true, /*host_read=*/true,
                                                /*export_sharing=*/false, AllocUsage::Storage});
           QD_ASSERT_INFO(res == RhiResult::success, "Failed to allocate adstack overflow buffer");
           adstack_overflow_buffer_ = std::move(buf);
@@ -1317,11 +1366,32 @@ void GfxRuntime::synchronize() {
     auto *slots = reinterpret_cast<uint32_t *>(mapped);
     flag_val = slots[0];
     task_id_val = slots[1];
+    // S1a diagnostics (QD_DEBUG_ADSTACK): slots 2/3 are host-owned canaries (launch sequence + magic).
+    // Kernels only ever write slots 0/1; slot 2/3 changing between polls proves an external write to
+    // this buffer's memory, and the seq mismatch brackets exactly which poll window it happened in.
+    static const bool adstack_poll_trace = std::getenv("QD_DEBUG_ADSTACK") != nullptr;
+    static uint64_t adstack_poll_seq = 0;
+    static uint32_t adstack_poll_last_seq = 0;
+    bool canary_ok = true;
+    if (adstack_poll_trace) {
+      constexpr uint32_t kCanaryMagic = 0xAD57ACC7u;
+      canary_ok = (slots[3] == kCanaryMagic) && (slots[2] == adstack_poll_last_seq);
+      std::fprintf(stderr,
+                   "[adstack_flag] poll#%llu seq_ok=%s slot0=%u slot1=%u canary=%s\n",
+                   (unsigned long long)adstack_poll_seq, canary_ok ? "y" : "NO", flag_val, task_id_val,
+                   slots[3] == kCanaryMagic ? "y" : "NO");
+      std::fflush(stderr);
+      slots[2] = static_cast<uint32_t>((adstack_poll_seq + 1) & 0xffffffffu);
+      slots[3] = kCanaryMagic;
+      adstack_poll_last_seq = slots[2];
+      adstack_poll_seq += 1;
+    }
     if (flag_val != 0) {
       slots[0] = 0;
       slots[1] = 0;
     }
     device_->unmap(*adstack_overflow_buffer_);
+    (void)canary_ok;
     // UINT32_MAX is the dedicated sentinel the codegen-emitted defense-in-depth bounds check at the float Lowest
     // Common Ancestor (LCA) block writes via OpAtomicUMax when `claimed_row >= bound_row_capacity` for a captured
     // `bound_expr`. The bound is the exact reducer count (see `adstack_bound_reducer_launch.cpp`), so on a correct
@@ -1359,12 +1429,25 @@ void GfxRuntime::synchronize() {
 
 // A1 (metal launch model): on Metal the per-launch args/ret buffers are released at flush() instead of being
 // parked until synchronize(), and the kMaxPendingLaunches valve commits instead of draining. Both rely on the
-// standard MTLCommandBuffer retaining the resources its commands reference until completion. QD_METAL_RETAINED_FLUSH=0
-// restores the pre-A1 behaviour for bisecting.
+// standard MTLCommandBuffer retaining the resources its commands reference until completion. QD_METAL_RETAINED_FLUSH=1
+// restores the pre-S2 default for bisecting.
+//
+// perf/adstack-sizer S2 DEFAULT FLIP (0 = safe park-until-drain model): the flush-time release is implicated as the
+// trigger of the intermittent spurious `Adstack overflow` raises on the humanoid nw=64 T=3 metal arm. Evidence
+// (QD_DEBUG_ADSTACK canary + poll trace, this line): the 2-slot overflow flag buffer gets an 8-16B foreign write
+// whose content is GPU virtual addresses (slot0/slot1 = one u64 pointer with high word 0x100 across two independent
+// events; the same event also clobbers slots 2/3, which no kernel writes by design), landing in the launch window of
+// a plain forward-step kernel with no adstack tasks; flag values (422911 / 217855) exceed every task's alloca count
+// (max 254) and the recorded task id (0x100) does not resolve in the sizing registry. With the retained-flush release
+// active the corruption fires in ~40-60% of rounds; with the park-until-drain model (QD_METAL_RETAINED_FLUSH=0) 10/10
+// rounds are clean. The retained-flush path is believed to recycle a buffer that in-flight command buffers still
+// reference (MTLBuffer object lifetime is retained, but host-side mapping/slot reuse is not serialized against
+// completion); the precise recycling site is not yet pinned - the default flips to the safe model here and the fast
+// path stays available opt-in for bisecting/perf work.
 static bool metal_retained_flush(const ProgramImpl *program_impl) {
   static const bool enabled = [] {
     const char *v = std::getenv("QD_METAL_RETAINED_FLUSH");
-    return v == nullptr || std::string(v) != "0";
+    return v != nullptr && std::string(v) == "1";
   }();
   return enabled && program_impl != nullptr && program_impl->config != nullptr &&
          program_impl->config->arch == Arch::metal;

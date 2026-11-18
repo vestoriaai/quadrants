@@ -58,7 +58,15 @@ LaunchContextBuilder::LaunchContextBuilder(CallableBase *kernel)
 }
 
 void LaunchContextBuilder::copy(const LaunchContextBuilder &other) {
-  QD_ASSERT(kernel_ == other.kernel_);
+  if (kernel_ != other.kernel_) {
+    // Diagnostic upgrade (perf/adstack-sizer S1a): `QD_ASSERT` logs and continues, so a cross-kernel
+    // copy proceeds and poisons `arg_buffer` / `array_ptrs` with another kernel's bindings. Print the
+    // two identities + arg-buffer sizes so the aliased pair is attributable from the log alone.
+    QD_ERROR(
+        "[s1a-diag] LaunchContextBuilder::copy kernel identity mismatch: this={} args_size={} other={} "
+        "args_size={} (proceeding; bindings below are CROSS-KERNEL)",
+        (const void *)kernel_, kernel_->args_size, (const void *)other.kernel_, other.kernel_->args_size);
+  }
   QD_ASSERT(array_runtime_sizes.empty());
   QD_ASSERT(device_allocation_type.empty());
   QD_ASSERT(array_ptrs.empty());
