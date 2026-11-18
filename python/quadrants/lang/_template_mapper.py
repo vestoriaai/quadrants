@@ -1,7 +1,10 @@
 import os
+import sys
 from functools import partial
 from typing import Any, TypeAlias
 from weakref import ReferenceType
+
+import numpy as np
 
 from quadrants.lang import impl
 from quadrants.lang.impl import Program
@@ -40,6 +43,43 @@ def _env_int(name: str, default: int) -> int:
 # identities every step grows them without bound. 0 disables the cap (pre-fix behavior).
 _MAPPING_CACHE_MAX = _env_int("QD_MAPPING_CACHE_MAX", 16384)
 
+# perf/mapper-value-hash: second-tier cache ``_mapping_cache_value`` keyed by a mixed hash that keys *primitive*
+# arguments (int/float/bool/str) and *external arrays* (numpy/torch) by value, everything else by identity. 0
+# disables the tier entirely (verbatim pre-fix behavior).
+_VALUE_HASH = _env_int("QD_MAPPER_VALUE_HASH", 1)
+
+# Primitive classes whose instances are re-minted per call by callers (pybind attribute reads mint a fresh
+# ``int`` object for values outside CPython's -5..256 intern range; 309-keys-per-probe churn in mujoqo launch
+# channels before its ``_ci()`` interning fix). Keyed with the *class object itself* as tag so the Python dict
+# ``1 == True == 1.0`` collision cannot merge distinct specialisations into one cache slot.
+_VALUE_HASH_PRIMITIVES = frozenset({int, float, bool, str})
+_np_ndarray = np.ndarray
+
+
+def _value_slot(arg: Any) -> Any:
+    """One ``_mapping_cache_value`` key slot: value form for primitives/external arrays, ``id()`` otherwise.
+
+    External numpy arrays are freshly minted objects on essentially every bridge call (to_numpy/from_numpy), so
+    ``id()`` keying churned one cache entry per launch. What their extraction reads off the array is only
+    ``(dtype, shape[, requires_grad])`` plus the mapper-fixed annotation, so the value descriptor is a complete
+    substitute. Torch tensors likewise expose ``requires_grad``. The numpy ``requires_grad`` read mirrors the
+    ``getattr(arg, "requires_grad", False)`` in ``_extract_arg`` verbatim (ndarray has no ``__dict__``).
+    Exact ``type()`` checks: ``bool`` is an ``int`` subclass but ``type(True) is int`` is False, and subclasses
+    (IntEnum, ``np.int64``, ``nn.Parameter``) conservatively keep the identity slot.
+
+    Returns ``(slot, tracks_lifetime)``: ``tracks_lifetime`` is True exactly when the slot is an ``id()`` one,
+    i.e. the entry's validity is coupled to that object's lifetime and the value-tier tracker must weakref it.
+    """
+    t = type(arg)
+    if t in _VALUE_HASH_PRIMITIVES:
+        return (t, arg), False
+    if t is _np_ndarray:
+        return (_np_ndarray, arg.dtype, arg.shape, getattr(arg, "requires_grad", False)), False
+    torch = sys.modules.get("torch")
+    if torch is not None and t is torch.Tensor:
+        return (torch.Tensor, arg.dtype, tuple(arg.shape), arg.requires_grad), False
+    return id(arg), True
+
 
 def _classify_disposition(arg: Any) -> object:
     """Return ``_SKIP`` (no per-call walk for this class) or ``_PER_INSTANCE``.
@@ -60,6 +100,8 @@ def _destroy_callback(template_mapper_ref: ReferenceType["TemplateMapper"], ref:
     maybe_template_mapper = template_mapper_ref()
     if maybe_template_mapper is not None:
         maybe_template_mapper._mapping_cache.clear()
+        maybe_template_mapper._mapping_cache_value.clear()
+        maybe_template_mapper._mapping_cache_value_tracker.clear()
         maybe_template_mapper._mapping_cache_tracker.clear()
         maybe_template_mapper._prog_weakref = None
 
@@ -82,6 +124,14 @@ class TemplateMapper:
         self.template_slot_locations: list[int] = template_slot_locations
         self.mapping: dict[Key, int] = {}
         self._mapping_cache: dict[ArgsHash, tuple[int, Key]] = {}
+        # perf/mapper-value-hash: value-keyed second tier. Consulted only on an identity-tier miss, so the
+        # identity hit path (the common case for callers that hold their arrays) is unchanged. Serving a stored
+        # ``(count, key)`` is exactly what re-extraction would produce. Entries whose hash carries ``id()`` slots
+        # (non-primitive, non-external-array args) are lifetime-tracked in ``_mapping_cache_value_tracker`` and
+        # evicted on arg death; pure-value hashes (all primitives/external arrays) are permanent but bounded by
+        # the value domains the workload can mint. Both regimes additionally bounded by the FIFO cap below.
+        self._mapping_cache_value: dict[ArgsHash, tuple[int, Key]] = {}
+        self._mapping_cache_value_tracker: dict[ArgsHash, list[ReferenceType | None]] = {}
         self._mapping_cache_tracker: dict[ArgsHash, list[ReferenceType | None]] = {}
         self._prog_weakref: ReferenceType[Program] | None = None
         # Whether a Final-bearing argument disables the instance-keyed ``_mapping_cache`` (see
@@ -116,11 +166,13 @@ class TemplateMapper:
             prog = self._prog_weakref()
         assert prog is not None
 
-        # Note that it is not necessary to handle primitive types separately here because primitive types are
-        # immutable and therefore identical primitive values usually reuse the same addresses for efficiency unless
-        # extra effort is made to do otherwise (this behavior is referring to as "interning"). Avoiding special
-        # branching for primitive types dramatically improve performance of hash computation.
+        # Pre-fix reality this module still relies on for the identity hit path: hashing primitive args by
+        # ``id()`` is cheap and usually stable (CPython interns -5..256). What broke is the minting case - fresh
+        # large-int objects per call (pybind attribute reads) and bridge-numpy arrays per call - which the
+        # ``_mapping_cache_value`` tier below absorbs only on identity misses. Avoiding extra branching here
+        # keeps the identity hit path at its pre-fix speed.
         mapping_cache_tracker: list[ReferenceType | None] | None = None
+        value_hash: ArgsHash | None = None
         args_hash: ArgsHash = tuple([id(arg) for arg in args])
         # A86 追踪五十一: ndarray 的 grad companion 分配状态参与缓存键。特征
         # needs_grad 按 `arg.grad is not None` 提取(见 _template_mapper_hotpath),
@@ -181,6 +233,27 @@ class TemplateMapper:
                 pass
             if mapping_cache_tracker:
                 return self._mapping_cache[args_hash]
+            # Value tier: only on an identity-tier miss, so minting-fresh-identity callers (bridge-numpy arrays,
+            # out-of-intern-range ints) stop paying extract + registration per launch while identity-stable
+            # callers never build the value key. Must live under ``cache_disabled``: a Final-bearing mapper has
+            # to revalidate every launch.
+            if _VALUE_HASH:
+                slots = []
+                value_tracks = []  # args whose slot is an id() one; lifetime-couple the entry to them
+                for arg in args:
+                    slot, is_id_slot = _value_slot(arg)
+                    slots.append(slot)
+                    if is_id_slot:
+                        value_tracks.append(arg)
+                value_hash = tuple(slots)
+                if _grad_bits:
+                    value_hash = value_hash + _grad_bits
+                if nd_ids:
+                    value_hash = value_hash + tuple(nd_ids)
+                try:
+                    return self._mapping_cache_value[value_hash]
+                except KeyError:
+                    pass
 
         key = self.extract(raise_on_templated_floats, args)
         try:
@@ -217,6 +290,31 @@ class TemplateMapper:
                     old = next(iter(self._mapping_cache))
                     self._mapping_cache.pop(old, None)
                     self._mapping_cache_tracker.pop(old, None)
+                # Value-tier store, inside the try on purpose: when any arg cannot be weakref'd (composite
+                # containers, DisableBit, slots-only dataclasses) the pre-fix behavior is *no caching at all* -
+                # per-launch re-extraction that test_template_mapper_cache(use_slots=True) pins by counting
+                # ``_extract_arg`` calls. The value tier must not quietly re-enable caching there.
+                if _VALUE_HASH and value_hash is not None:
+                    # Lifetime coupling: entries whose hash carries id() slots (re-minted object sets, e.g. a
+                    # plan re-record replacing every arg object) must die with their objects, exactly like the
+                    # identity tier - otherwise each re-mint would strand a permanent entry. Pure-value hashes
+                    # (all primitives/external arrays) keep the permanent [None] tracker and are bounded by the
+                    # value domains. Serving safety mirrors the identity tier: the same value hash implies the
+                    # same id-slot objects, so the tracker weakrefs are precisely the args future hits rely on.
+                    value_tracker_: list[ReferenceType | None] = [None]
+
+                    def _value_evict_callback(ref, _vh=value_hash, _self=self):
+                        _self._mapping_cache_value.pop(_vh, None)
+                        _self._mapping_cache_value_tracker.pop(_vh, None)
+
+                    value_tracker_ += [ReferenceType(arg, _value_evict_callback) for arg in value_tracks]
+                    self._mapping_cache_value_tracker[value_hash] = value_tracker_
+                    self._mapping_cache_value[value_hash] = (count, key)
+                    if _MAPPING_CACHE_MAX > 0 and len(self._mapping_cache_value) > _MAPPING_CACHE_MAX:
+                        # FIFO bound (same rationale as the identity tier above).
+                        old = next(iter(self._mapping_cache_value))
+                        self._mapping_cache_value.pop(old, None)
+                        self._mapping_cache_value_tracker.pop(old, None)
             except TypeError as e:
                 warnings_helper.warn_once(f"{e}. Template mapper caching disabled.")
 
