@@ -19,10 +19,13 @@ extern char **environ;
 #include "quadrants/rhi/device.h"
 #include "quadrants/rhi/device_capability.h"
 #include "quadrants/rhi/impl_support.h"
+#include "quadrants/rhi/alloc_log_hook.h"
 #include "spirv_msl.hpp"
 
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <atomic>
 
 namespace quadrants::lang {
 namespace metal {
@@ -1399,7 +1402,7 @@ RhiResult MetalStream::new_command_list(CommandList **out_cmdlist) noexcept {
   return RhiResult::success;
 }
 
-static void qd_alloc_log(char kind, MTLBuffer_id buf, size_t size);
+static void qd_alloc_log(char kind, MTLBuffer_id buf, size_t size, void *slot_id = nullptr);
 StreamSemaphore MetalStream::submit(CommandList *cmdlist, const std::vector<StreamSemaphore> &wait_semaphores) {
   MetalCommandList *cmdlist2 = (MetalCommandList *)cmdlist;
 
@@ -1444,9 +1447,13 @@ StreamSemaphore MetalStream::submit(CommandList *cmdlist, const std::vector<Stre
       }
     }
     if (frees != nullptr) {
+      // S1 取证: 'S' 标记本提交携带的 frees 批大小(n=批大小, slot=本 cmdbuf 指针)。
+      if (std::getenv("QD_ALLOC_LOG") != nullptr) {
+        qd_alloc_log('S', nil, frees->size(), (void *)cmdbuf);
+      }
       [cmdbuf addCompletedHandler:^(id<MTLCommandBuffer> done) {
         for (MetalMemory *mem : *frees) {
-          qd_alloc_log('F', mem->mtl_buffer(), 0);
+          qd_alloc_log('F', mem->mtl_buffer(), mem->size(), (void *)mem);
           dev->memory_allocs_.release(mem);
         }
         delete frees;
@@ -1659,22 +1666,55 @@ std::unique_ptr<Surface> MetalDevice::create_surface(const SurfaceConfig &config
   return std::make_unique<MetalSurface>(this, config);
 }
 
-// H4 取证: QD_ALLOC_LOG=<path> 记录每块缓冲 gpuAddress 区间与分配/真实释放事件,
+// H4 取证: QD_ALLOC_LOG=<path|stderr> 记录每块缓冲 gpuAddress 区间与分配/真实释放事件,
 // 故障后用 gpuEvent 的 bif0_fault.address 反查归属(越界 vs 释放后访问)。
-static void qd_alloc_log(char kind, MTLBuffer_id buf, size_t size) {
-  static std::FILE *f = nullptr;
-  static std::mutex mu;
-  static bool init = false;
-  std::lock_guard<std::mutex> lock(mu);
-  if (!init) {
-    init = true;
-    if (const char *p = std::getenv("QD_ALLOC_LOG")) f = std::fopen(p, "w");
+// S1(flush-serialize 线)扩展: 每行前置全局事件序号 + 墙钟微秒 + MetalMemory 槽位地址,
+// 使 alloc/free 与 GfxRuntime flush-释放('R')/旗轮询(stderr)可按序号-时间对齐:
+//   <seq> <t_us_us> <kind> <gpu_addr> <size> <slot_id>
+// kind: A=allocate_memory 新分配, D=dealloc 入队(guard 析构), S=提交携带 frees,
+//       F=真实 objc release(deferred 完成 handler 或 eager), R=GfxRuntime retained-flush
+//       期 ctx buffer 释放(经 rhi/alloc_log_hook.h 注册钩子注入)。
+// QD_ALLOC_LOG=stderr 时写入 stderr, 与 [adstack_flag] 轮询/launch_seq 合并为单一有序流。
+namespace {
+std::atomic<uint64_t> g_qd_alloc_seq{0};
+std::FILE *g_qd_alloc_log_file = nullptr;     // set once when QD_ALLOC_LOG=<path>
+std::FILE *g_qd_alloc_log_stderr_sink = nullptr;  // set once when QD_ALLOC_LOG=stderr
+std::once_flag g_qd_alloc_log_init;
+
+void qd_alloc_log_emit_line(char kind, unsigned long long addr, unsigned long long size, void *slot_id) {
+  std::FILE *sink = g_qd_alloc_log_stderr_sink ? g_qd_alloc_log_stderr_sink : g_qd_alloc_log_file;
+  if (sink == nullptr) return;
+  uint64_t seq = g_qd_alloc_seq.fetch_add(1, std::memory_order_relaxed);
+  auto now_us =
+      std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::system_clock::now().time_since_epoch())
+          .count();
+  std::fprintf(sink, "%llu %llu %c %llu %llu %p\n", (unsigned long long)seq, (unsigned long long)now_us, kind, addr,
+               size, slot_id);
+  std::fflush(sink);
+}
+
+void qd_alloc_log_init_once() {
+  const char *p = std::getenv("QD_ALLOC_LOG");
+  if (p == nullptr) return;
+  if (std::strcmp(p, "stderr") == 0) {
+    g_qd_alloc_log_stderr_sink = stderr;
+  } else {
+    g_qd_alloc_log_file = std::fopen(p, "a");
   }
-  if (f == nullptr || buf == nil) return;
+  // 注册 gfx runtime 的 'R' 事件发射钩子(见 rhi/alloc_log_hook.h)。
+  quadrants::lang::alloc_log_hook() = [](char kind, unsigned long long gpu_addr, unsigned long long size,
+                                         void *slot_id) {
+    qd_alloc_log_emit_line(kind, gpu_addr, size, slot_id);
+  };
+}
+}  // namespace
+
+static void qd_alloc_log(char kind, MTLBuffer_id buf, size_t size, void *slot_id) {
+  if (buf == nil) return;
+  std::call_once(g_qd_alloc_log_init, qd_alloc_log_init_once);
   uint64_t addr = 0;
   if (__builtin_available(macOS 13.0, *)) addr = [buf gpuAddress];
-  std::fprintf(f, "%c %llu %zu\n", kind, (unsigned long long)addr, size);
-  std::fflush(f);
+  qd_alloc_log_emit_line(kind, addr, (unsigned long long)size, slot_id);
 }
 
 RhiResult MetalDevice::allocate_memory(const AllocParams &params, DeviceAllocation *out_devalloc) {
@@ -1712,7 +1752,7 @@ RhiResult MetalDevice::allocate_memory(const AllocParams &params, DeviceAllocati
   }
 
   MetalMemory &alloc = memory_allocs_.acquire(buffer, can_map);
-  qd_alloc_log('A', buffer, params.size);
+  qd_alloc_log('A', buffer, params.size, (void *)&alloc);
 
   *out_devalloc = DeviceAllocation{};
   out_devalloc->device = this;
@@ -1733,9 +1773,14 @@ DeviceAllocation MetalDevice::import_mtl_buffer(MTLBuffer_id buffer) {
 void MetalDevice::dealloc_memory(DeviceAllocation handle) {
   RHI_ASSERT(handle.device == this);
   if (std::getenv("QD_METAL_EAGER_FREE") != nullptr) {
-    qd_alloc_log('F', get_memory(handle.alloc_id).mtl_buffer(), 0);
+    qd_alloc_log('F', get_memory(handle.alloc_id).mtl_buffer(), 0, (void *)&get_memory(handle.alloc_id));
     memory_allocs_.release(&get_memory(handle.alloc_id));
     return;
+  }
+  // S1 取证: 'D' = dealloc 入队(guard 析构, 我们这边放弃引用)时刻; 后续 'F' = 完成 handler 里
+  // 真实 objc release 时刻; 'S' = 携带本批 frees 的提交。三者按序号即可还原释放管线时序。
+  if (std::getenv("QD_ALLOC_LOG") != nullptr) {
+    qd_alloc_log('D', get_memory(handle.alloc_id).mtl_buffer(), 0, (void *)&get_memory(handle.alloc_id));
   }
   std::lock_guard<std::mutex> lock(deferred_free_mu_);
   deferred_frees_.push_back(&get_memory(handle.alloc_id));

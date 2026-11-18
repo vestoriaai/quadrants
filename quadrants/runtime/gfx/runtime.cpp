@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <cstdlib>
 
+#include "quadrants/rhi/alloc_log_hook.h"
 #include "quadrants/codegen/spirv/adstack_sizer_shader.h"
 #include "quadrants/ir/adstack_size_expr_device.h"
 #include "quadrants/program/adstack_size_expr_eval.h"
@@ -1376,10 +1377,14 @@ void GfxRuntime::synchronize() {
     if (adstack_poll_trace) {
       constexpr uint32_t kCanaryMagic = 0xAD57ACC7u;
       canary_ok = (slots[3] == kCanaryMagic) && (slots[2] == adstack_poll_last_seq);
+      // S1: 首轮 poll 前槽位尚为 buffer_fill 零, canary 必然未写 —— 首轮失败为良性, 标注 first=1。
+      bool first_poll = adstack_poll_seq == 0;
       std::fprintf(stderr,
-                   "[adstack_flag] poll#%llu seq_ok=%s slot0=%u slot1=%u canary=%s\n",
-                   (unsigned long long)adstack_poll_seq, canary_ok ? "y" : "NO", flag_val, task_id_val,
-                   slots[3] == kCanaryMagic ? "y" : "NO");
+                   "[adstack_flag] poll#%llu first=%d seq_ok=%s slot0=%u slot1=%u canary=%s "
+                   "slot2=%u flaggpu=%llu\n",
+                   (unsigned long long)adstack_poll_seq, first_poll ? 1 : 0, canary_ok ? "y" : "NO", flag_val,
+                   task_id_val, slots[3] == kCanaryMagic ? "y" : "NO", slots[2],
+                   (unsigned long long)device_->get_memory_physical_pointer(*adstack_overflow_buffer_));
       std::fflush(stderr);
       slots[2] = static_cast<uint32_t>((adstack_poll_seq + 1) & 0xffffffffu);
       slots[3] = kCanaryMagic;
@@ -1453,9 +1458,45 @@ static bool metal_retained_flush(const ProgramImpl *program_impl) {
          program_impl->config->arch == Arch::metal;
 }
 
+// S1 取证: 'R' 事件发射经 rhi/alloc_log_hook.h 的注册钩子(Metal RHI 在 QD_ALLOC_LOG 门下
+// 注册; 未注册/无 QD_ALLOC_LOG = no-op)。与 Metal 侧 A/D/S/F 事件同一 seq-时间流。
+static inline void qd_rt_log(char kind, uint64_t gpu_addr, size_t size, void *slot_id) {
+  quadrants::lang::qd_alloc_log_emit(kind, (unsigned long long)gpu_addr, (unsigned long long)size, slot_id);
+}
+
 StreamSemaphore GfxRuntime::flush() {
   StreamSemaphore sema;
   if (current_cmdlist_) {
+    static const bool retained_unsafe = [] {
+      const char *v = std::getenv("QD_METAL_RETAINED_FLUSH_UNSAFE");
+      return v != nullptr && std::string(v) == "1";
+    }();
+    const bool retained = metal_retained_flush(program_impl_);
+    std::vector<std::unique_ptr<DeviceAllocationGuard>> keep;
+    // S2 (perf/flush-serialize): release the per-launch args/ret/metadata/grad buffers
+    // BEFORE submit, so the frees drained inside MetalStream::submit attach to the
+    // completion handler of the very command buffer that references them. The post-submit
+    // drop (pre-S2 behavior, kept behind QD_METAL_RETAINED_FLUSH_UNSAFE=1) released them
+    // into the window between submit N and submit N+1, i.e. their recycling was ordered
+    // only against the NEXT submit -- the ordering that the humanoid nw=64 repro shows to
+    // be unsound (deterministic GPU-side corruption/hang at the same launch with
+    // RETAINED_FLUSH=1, clean 3/3 with the safe park-until-drain model). Ext-array mirrors
+    // stay parked either way (R3a pool inputs; reuse needs GPU idle).
+    if (retained && !retained_unsafe) {
+      for (auto &buf : ctx_buffers_) {
+        if (ext_mirror_pending_ids_.count(buf->alloc_id)) {
+          keep.push_back(std::move(buf));
+          continue;
+        }
+        // S1 取证(QD_ALLOC_LOG 非空时生效): 'R' = retained-flush 期被丢弃的 ctx buffer
+        // (args/ret/metadata/adstack-heap 旧代/ext-grad mirror)。gpuAddress + alloc_id
+        // 落入与 QD_ALLOC_LOG 相同的有序流, 可与旗值/新分配地址对账钉死复用点。
+        if (std::getenv("QD_ALLOC_LOG") != nullptr) {
+          qd_rt_log('R', device_->get_memory_physical_pointer(*buf), 0, (void *)buf->alloc_id);
+        }
+      }
+      ctx_buffers_.swap(keep);
+    }
     sema = device_->get_compute_stream()->submit(current_cmdlist_.get());
     current_cmdlist_ = nullptr;
     // Do NOT clear ctx_buffers_ here: submit() returns as soon as the cmdlist is queued, not when the GPU has finished
@@ -1468,11 +1509,17 @@ StreamSemaphore GfxRuntime::flush() {
     // MTLBuffer stays alive for the in-flight work. Releasing the per-launch args/ret buffers at submit time keeps
     // host-side state bounded without the drain the valve below used to force. Ext-array mirrors are kept parked:
     // the R3a pool recycles them for reuse, and reuse (unlike release) does need the GPU to be idle.
-    if (metal_retained_flush(program_impl_)) {
-      std::vector<std::unique_ptr<DeviceAllocationGuard>> keep;
+    //
+    // UNSAFE 对照路径(QD_METAL_RETAINED_FLUSH_UNSAFE=1, 逐字回 pre-S2): submit 后再 drop,
+    // frees 只挂到下一次提交的完成 handler 上 —— 即复现损坏的时序, 供 A/B 对照。
+    if (retained && retained_unsafe) {
       for (auto &buf : ctx_buffers_) {
         if (ext_mirror_pending_ids_.count(buf->alloc_id)) {
           keep.push_back(std::move(buf));
+          continue;
+        }
+        if (std::getenv("QD_ALLOC_LOG") != nullptr) {
+          qd_rt_log('R', device_->get_memory_physical_pointer(*buf), 0, (void *)buf->alloc_id);
         }
       }
       ctx_buffers_.swap(keep);
