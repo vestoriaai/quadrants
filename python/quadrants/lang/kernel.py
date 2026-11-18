@@ -16,8 +16,41 @@ _PY_SCALAR_TYPES = frozenset((int, float, bool))
 _C1DBG2 = os.environ.get('C1DBG2')
 
 
-def _c1_lane_pop(d, k):
+def _c1_lane_pop(d, k, _ref=None):
     d.pop(k, None)
+
+
+def _c1_lane_evict(d, dr, k, _ref=None):
+    # Weakref death callback for C1a lane entries (QD_C1_LANE_STORE_REF=1):
+    # drops the lane entry together with its weakref-guard row so the two
+    # dicts never fall out of lockstep.
+    d.pop(k, None)
+    dr.pop(k, None)
+
+
+def _env_int(name: str, default: int) -> int:
+    try:
+        return int(os.environ.get(name, default))
+    except (TypeError, ValueError):
+        return default
+
+
+# Launch-channel cache bounds (perf/launch-channel-leak). The launch-ctx cache,
+# its weakref tracker and the C1a fast lane are keyed by argument identity and
+# are normally evicted only via weakref death of the tracked arrays. A caller
+# that keeps its arrays alive forever (twin pools / long-lived sim state) while
+# creating fresh argument identities every step therefore grows all of them --
+# and the C1 lane's weakref.finalize registrations additionally accumulate in
+# ``weakref.finalize._registry``, a class-level global that gc cannot collect.
+# The FIFO caps below bound every container (oldest identity evicted first).
+# 0 disables a cap and restores the pre-fix unbounded behavior.
+_LAUNCH_CTX_CACHE_MAX = _env_int("QD_LAUNCH_CTX_CACHE_MAX", 16384)
+_C1_LANE_MAX = _env_int("QD_C1_LANE_MAX", 16384)
+# 1 (default): the C1 lane entry stores plain weakrefs to its keyed args, so
+# nothing enters ``weakref.finalize._registry`` at all and the entry itself
+# carries its eviction guards (died with the entry on FIFO eviction). 0: the
+# legacy per-arg weakref.finalize registration (pre-fix rollback path).
+_C1_LANE_STORE_REF = os.environ.get("QD_C1_LANE_STORE_REF", "1") != "0"
 from dataclasses import _FIELDS  # type: ignore[reportAttributeAccessIssue]
 
 # Must import 'partial' directly instead of the entire module to avoid attribute lookup overhead.
@@ -176,6 +209,15 @@ class LaunchContextBufferCache:
             launch_ctx_cache_tracker_ += [ReferenceType(arr, _evict_callback) for arr in arrs]
             launch_ctx_cache_tracker_ += [ReferenceType(arr_grad, _evict_callback) for arr_grad in arrs_grad]
         self._launch_ctx_cache_tracker[args_hash] = launch_ctx_cache_tracker_
+        if _LAUNCH_CTX_CACHE_MAX > 0 and len(self._launch_ctx_cache) > _LAUNCH_CTX_CACHE_MAX:
+            # FIFO bound: drop the oldest identity from both parallel dicts.
+            # Safe against wrongful eviction-on-death: the dropped tracker list
+            # no longer belongs to this cache, and a same-hash re-registration
+            # requires every old tracked array to be dead first (ids of live
+            # objects are unique), by which time its weakrefs are already gone.
+            old = next(iter(self._launch_ctx_cache))
+            self._launch_ctx_cache.pop(old, None)
+            self._launch_ctx_cache_tracker.pop(old, None)
 
     def populate_launch_ctx_from_cache(self, args_hash: "ArgsHash", launch_ctx: KernelLaunchContext) -> bool:
         if self._prog_weakref is None:
@@ -434,9 +476,15 @@ class Kernel(FuncBase):
         # C1a fast lane: args-identity tuple -> (t_kernel, cached_launch_ctx,
         # kernel_cpp, compiled_kernel_data). Populated only for kernels whose
         # guard chain is statically empty (no struct-ndarray args); every keyed
-        # ndarray registers a weakref finalizer to drop entries on death.
+        # ndarray is weakref-guarded to drop entries on death. The guards live
+        # in the parallel ``_c1_lane_refs`` dict (same keys, kept in lockstep)
+        # so the entry tuple's historical 6-slot layout is unchanged for
+        # downstream consumers that unpack it (mujoqo plan.py).
         # QD_LAUNCH_FAST=0 disables.
         self._c1_lane: dict | None = (
+            {} if os.environ.get("QD_LAUNCH_FAST", "1") != "0" else None
+        )
+        self._c1_lane_refs: dict | None = (
             {} if os.environ.get("QD_LAUNCH_FAST", "1") != "0" else None
         )
         self._c1_last_ctx_key = None
@@ -458,6 +506,9 @@ class Kernel(FuncBase):
         # runtime memory (Bus error, A58 regression package). The slow path is
         # the semantic authority: drop the whole lane and let it repopulate.
         self._c1_lane = (
+            {} if os.environ.get("QD_LAUNCH_FAST", "1") != "0" else None
+        )
+        self._c1_lane_refs = (
             {} if os.environ.get("QD_LAUNCH_FAST", "1") != "0" else None
         )
         lcbc = getattr(self, "launch_context_buffer_cache", None)
@@ -1084,6 +1135,20 @@ class Kernel(FuncBase):
                 else:
                     launch_ctx_buffer[_INT].append((arg_id, int(obj)))
 
+    def _c1_lane_pop_key(self, key) -> None:
+        # Single drop point for a lane entry so the parallel weakref-guard row
+        # (``_c1_lane_refs``, same keys) can never fall out of lockstep.
+        self._c1_lane.pop(key, None)
+        self._c1_lane_refs.pop(key, None)
+
+    def _c1_lane_pop_oldest(self) -> None:
+        # FIFO bound (QD_C1_LANE_MAX): the evicted guard row dies with the
+        # entry, so no death callback can fire on a newer entry that reused the
+        # same id hash (that requires all old keyed args dead first).
+        old = next(iter(self._c1_lane))
+        self._c1_lane.pop(old, None)
+        self._c1_lane_refs.pop(old, None)
+
     def _c1_maybe_populate(self, py_args, key, kernel_cpp, compiled_kernel_data):
         """Fill the C1a fast lane for this args identity, if fully eligible.
 
@@ -1118,7 +1183,7 @@ class Kernel(FuncBase):
         import weakref as _wk
         # Scalars are not weakrefable and their ids can be recycled with a
         # different value: store (id, value) pairs and re-validate on hit.
-        # Ref types register a finalizer that drops the entry on death.
+        # Ref types are weakref-guarded so entry death tracking is exact.
         scalars = []
         for a in py_args:
             if isinstance(a, (int, float, bool)):
@@ -1130,10 +1195,29 @@ class Kernel(FuncBase):
                 return  # unknown unweakrefable ref type: stay conservative
             scalars.append((None, None))
         args_hash = tuple(id(a) for a in py_args)
-        self._c1_lane[args_hash] = (t_kernel, cached_ctx, kernel_cpp, compiled_kernel_data, tuple(scalars), impl.get_runtime().prog)
-        for a in py_args:
-            if not isinstance(a, (int, float, bool)):
-                _wk.finalize(a, _c1_lane_pop, self._c1_lane, args_hash)
+        if _C1_LANE_STORE_REF:
+            # New default: plain weakrefs live in the parallel ``_c1_lane_refs``
+            # dict (same key) and pop both dicts via callback on arg death.
+            # Nothing enters the class-level global ``weakref.finalize._registry``,
+            # and FIFO eviction kills the weakrefs together with the entry, so a
+            # callback can never fire on a newer entry that reused the same id
+            # hash (that requires all old keyed args dead first -- live ids are
+            # unique). The lane entry tuple itself keeps its historical 6-slot
+            # layout: downstream consumers unpack it directly (mujoqo plan.py).
+            refs = []
+            for a in py_args:
+                if not isinstance(a, (int, float, bool)):
+                    refs.append(ReferenceType(a, partial(_c1_lane_evict, self._c1_lane, self._c1_lane_refs, args_hash)))
+            self._c1_lane[args_hash] = (t_kernel, cached_ctx, kernel_cpp, compiled_kernel_data, tuple(scalars), impl.get_runtime().prog)
+            self._c1_lane_refs[args_hash] = tuple(refs)
+        else:
+            # Pre-fix rollback: per-arg weakref.finalize in the global registry.
+            self._c1_lane[args_hash] = (t_kernel, cached_ctx, kernel_cpp, compiled_kernel_data, tuple(scalars), impl.get_runtime().prog)
+            for a in py_args:
+                if not isinstance(a, (int, float, bool)):
+                    _wk.finalize(a, _c1_lane_pop, self._c1_lane, args_hash)
+        if _C1_LANE_MAX > 0 and len(self._c1_lane) > _C1_LANE_MAX:
+            self._c1_lane_pop_oldest()
 
     def ensure_compiled(self, *py_args: tuple[Any, ...]) -> tuple[Callable, int, AutodiffMode]:
         try:
@@ -1153,7 +1237,7 @@ class Kernel(FuncBase):
         # launch for a previously-seen args identity tuple. Eligibility is
         # decided on the slow path (no struct-ndarray guard chain, no fuse
         # rewrite, no tensor unwrap, non-checkpoint, autodiff-free) and every
-        # ndarray in the key registers a weakref finalizer that drops the lane
+        # ndarray in the key is weakref-guarded so its death drops the lane
         # entry, so id reuse can never alias a dead binding. Runtime gates
         # (tape / fwd_mode / checkpoints / stream) are re-checked here each
         # call; any miss falls through to the full path below, which remains
@@ -1178,16 +1262,16 @@ class Kernel(FuncBase):
                 # that filled them. A hit under a different program (any path
                 # that swaps programs without reset()) must fall through.
                 if entry_prog is not impl.get_runtime().prog:
-                    self._c1_lane.pop(key_ids, None)
+                    self._c1_lane_pop_key(key_ids)
                     entry = None
             if entry is not None:
                 t_kernel, cached_ctx, kernel_cpp, ckd, scalars, _ = entry
                 for (sid, sval), a in zip(scalars, py_args):
                     if sid is None:
-                        continue  # ref-type arg, guarded by its weakref finalizer
+                        continue  # ref-type arg, guarded by its weakref death callback
                     if sid != id(a) or a != sval:
                         # scalar id recycled with a different value: stale lane
-                        self._c1_lane.pop(key_ids, None)
+                        self._c1_lane_pop_key(key_ids)
                         entry = None
                         break
                 if entry is not None:

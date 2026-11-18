@@ -1,3 +1,4 @@
+import os
 from functools import partial
 from typing import Any, TypeAlias
 from weakref import ReferenceType
@@ -25,6 +26,19 @@ from ._template_mapper_hotpath import (
 _arg_disposition: dict[type, object] = {}
 _SKIP = object()
 _PER_INSTANCE = object()
+
+
+def _env_int(name: str, default: int) -> int:
+    try:
+        return int(os.environ.get(name, default))
+    except (TypeError, ValueError):
+        return default
+
+
+# FIFO bound for ``_mapping_cache`` / ``_mapping_cache_tracker`` (perf/launch-channel-leak). Both are keyed by argument
+# identity and evicted only via weakref death of the args; a caller holding its arrays forever while minting fresh
+# identities every step grows them without bound. 0 disables the cap (pre-fix behavior).
+_MAPPING_CACHE_MAX = _env_int("QD_MAPPING_CACHE_MAX", 16384)
 
 
 def _classify_disposition(arg: Any) -> object:
@@ -196,6 +210,13 @@ class TemplateMapper:
                 ]
                 self._mapping_cache_tracker[args_hash] = mapping_cache_tracker_
                 self._mapping_cache[args_hash] = (count, key)
+                if _MAPPING_CACHE_MAX > 0 and len(self._mapping_cache) > _MAPPING_CACHE_MAX:
+                    # FIFO bound: drop the oldest identity from both parallel dicts. A same-hash re-registration
+                    # requires every old tracked arg to be dead first (ids of live objects are unique), and its
+                    # tracker list no longer belongs to this cache, so no evict callback can fire on the new entry.
+                    old = next(iter(self._mapping_cache))
+                    self._mapping_cache.pop(old, None)
+                    self._mapping_cache_tracker.pop(old, None)
             except TypeError as e:
                 warnings_helper.warn_once(f"{e}. Template mapper caching disabled.")
 
