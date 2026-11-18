@@ -3615,55 +3615,129 @@ void TaskCodegen::generate_range_for_kernel(OffloadedStmt *stmt) {
     // threads. Handles `end_stmt` itself being one shape-lookup, a BinaryOpStmt(Mul, ...) tree of shape-lookups, or
     // the same with ConstStmt(value=1) identity factors (Unit factors are common when `ndrange` has a batch dimension
     // of 1). Anything else -> leave the list empty and the advisory fallback keeps current behavior.
-    if (stmt->end_stmt) {
-      std::vector<TaskAttributes::RangeForAttributes::ArgShapeRef> refs;
-      std::function<bool(Stmt *)> walk = [&](Stmt *s) -> bool {
-        if (!s)
+    //
+    // M-line extension: scalar integer kernel arguments are accepted as leaves
+    // too (`for __t in range(__n0 * __n1)` - the launcher-arg materialization
+    // pattern mujoco_qd emits for every materialized kernel, including the
+    // reverse-mode grad tasks whose ranges the frontend derives from the same
+    // args). Each ArgLoadStmt leaf lands in `end_scalar_arg_product`; the
+    // runtime multiplies the launch-time values. Without this, a 21-iteration
+    // grad task inherits the 131072 advisory fallback and the per-thread
+    // adstack heap sizing below requests `rows(65536) x stride(S * slots)` -
+    // e.g. 14.36 GB for humanoid nw=1 at S=256, past Metal's maxBufferLength.
+    std::function<bool(Stmt *, std::vector<TaskAttributes::RangeForAttributes::ArgShapeRef> &,
+                       std::vector<TaskAttributes::RangeForAttributes::ArgScalarRef> &)>
+        walk = [&](Stmt *s, std::vector<TaskAttributes::RangeForAttributes::ArgShapeRef> &refs,
+                   std::vector<TaskAttributes::RangeForAttributes::ArgScalarRef> &scalar_refs) -> bool {
+      if (!s)
+        return false;
+      if (auto *shape = s->cast<ExternalTensorShapeAlongAxisStmt>()) {
+        TaskAttributes::RangeForAttributes::ArgShapeRef ref;
+        ref.arg_id = shape->arg_id;
+        ref.axis = shape->axis;
+        refs.push_back(std::move(ref));
+        return true;
+      }
+      if (auto *arg = s->cast<ArgLoadStmt>()) {
+        // Scalar integer args only: single-level index, not a pointer load,
+        // integer ret_type. The launch-arg index equals `arg_id[0]` here, so
+        // the runtime reads it with `get_arg<intN_t>({arg_id[0]})`.
+        if (arg->is_ptr || arg->arg_id.size() != 1)
           return false;
-        if (auto *shape = s->cast<ExternalTensorShapeAlongAxisStmt>()) {
-          TaskAttributes::RangeForAttributes::ArgShapeRef ref;
-          ref.arg_id = shape->arg_id;
-          ref.axis = shape->axis;
-          refs.push_back(std::move(ref));
-          return true;
-        }
-        if (auto *c = s->cast<ConstStmt>()) {
-          return c->val.val_int32() == 1;  // identity factor only
-        }
-        if (auto *binop = s->cast<BinaryOpStmt>()) {
-          // Mul distributes: cap is the product of children, each of which must itself reduce to a shape.
-          if (binop->op_type == BinaryOpType::mul) {
-            return walk(binop->lhs) && walk(binop->rhs);
-          }
-          // `qd.ndrange` wraps each axis in `max(X, 1)` to guarantee a positive iteration count even when
-          // the shape is zero. For capping purposes `max(X, 1)` is safe to approximate as just X: when X >= 1
-          // the max is X (exact), and when X == 0 the max is 1 (we overcap by one thread, which still
-          // dispatches a single-iteration kernel rather than 131072 idle threads). So if one operand is a
-          // ConstStmt(value=1), walk the other and accept.
-          if (binop->op_type == BinaryOpType::max) {
-            // `qd.ndrange` lowers each axis to `max(0, shape)` (and sometimes `max(1, shape)` on other code
-            // paths) to guarantee a non-negative iteration count - ndarray shapes are always >= 0, so
-            // max(0|1, X) == X on any input that actually reaches codegen. Treat either identity as
-            // pass-through so we can keep capping through the guard.
-            auto *lhs_const = binop->lhs->cast<ConstStmt>();
-            auto *rhs_const = binop->rhs->cast<ConstStmt>();
-            auto is_max_identity = [](ConstStmt *c) {
-              if (!c)
-                return false;
-              int v = c->val.val_int32();
-              return v == 0 || v == 1;
-            };
-            if (is_max_identity(lhs_const))
-              return walk(binop->rhs);
-            if (is_max_identity(rhs_const))
-              return walk(binop->lhs);
-          }
+        const DataType &dt = arg->ret_type;
+        if (!is_integral(dt))
           return false;
+        TaskAttributes::RangeForAttributes::ArgScalarRef ref;
+        ref.arg_id = arg->arg_id;
+        ref.width = data_type_size(dt) == 8 ? 8 : 4;
+        ref.is_signed = is_signed(dt) ? 1 : 0;
+        scalar_refs.push_back(std::move(ref));
+        return true;
+      }
+      if (auto *c = s->cast<ConstStmt>()) {
+        return c->val.val_int32() == 1;  // identity factor only
+      }
+      if (auto *binop = s->cast<BinaryOpStmt>()) {
+        // Mul distributes: cap is the product of children, each of which must itself reduce to a shape.
+        if (binop->op_type == BinaryOpType::mul) {
+          return walk(binop->lhs, refs, scalar_refs) && walk(binop->rhs, refs, scalar_refs);
+        }
+        // `qd.ndrange` wraps each axis in `max(X, 1)` to guarantee a positive iteration count even when
+        // the shape is zero. For capping purposes `max(X, 1)` is safe to approximate as just X: when X >= 1
+        // the max is X (exact), and when X == 0 the max is 1 (we overcap by one thread, which still
+        // dispatches a single-iteration kernel rather than 131072 idle threads). So if one operand is a
+        // ConstStmt(value=1), walk the other and accept.
+        if (binop->op_type == BinaryOpType::max) {
+          // `qd.ndrange` lowers each axis to `max(0, shape)` (and sometimes `max(1, shape)` on other code
+          // paths) to guarantee a non-negative iteration count - ndarray shapes are always >= 0, so
+          // max(0|1, X) == X on any input that actually reaches codegen. Treat either identity as
+          // pass-through so we can keep capping through the guard.
+          auto *lhs_const = binop->lhs->cast<ConstStmt>();
+          auto *rhs_const = binop->rhs->cast<ConstStmt>();
+          auto is_max_identity = [](ConstStmt *c) {
+            if (!c)
+              return false;
+            int v = c->val.val_int32();
+            return v == 0 || v == 1;
+          };
+          if (is_max_identity(lhs_const))
+            return walk(binop->rhs, refs, scalar_refs);
+          if (is_max_identity(rhs_const))
+            return walk(binop->lhs, refs, scalar_refs);
         }
         return false;
-      };
-      if (walk(stmt->end_stmt) && !refs.empty()) {
-        range_for_attribs.end_shape_product = std::move(refs);
+      }
+      return false;
+    };
+    if (stmt->end_stmt) {
+      std::vector<TaskAttributes::RangeForAttributes::ArgShapeRef> refs;
+      std::vector<TaskAttributes::RangeForAttributes::ArgScalarRef> scalar_refs;
+      if (walk(stmt->end_stmt, refs, scalar_refs)) {
+        if (!refs.empty()) {
+          range_for_attribs.end_shape_product = std::move(refs);
+        }
+        if (!scalar_refs.empty()) {
+          range_for_attribs.end_scalar_arg_product = std::move(scalar_refs);
+        }
+      }
+    } else if (!stmt->const_end) {
+      // M-line: gtmp-form range end. `cache_loop_invariant_global_vars` hoists
+      // the original `range(arg * arg)` end into a leading serial task
+      // (`global store [GlobalTmps(offset) <- mul-tree of ArgLoads]`) and the
+      // range-for reads it back - so `end_stmt` is null here even though the
+      // bound is launch-args-derivable. Scan the kernel root block's earlier
+      // tasks for the store to this exact offset and reuse the same walker on
+      // its value. First matching store wins (task order is the execution
+      // order; the hoisted writer always runs before the range task).
+      Block *root = stmt->parent;
+      if (root != nullptr) {
+        for (auto &task : root->statements) {
+          if (task.get() == stmt)
+            break;  // only tasks scheduled before the range task
+          auto *offloaded = task->cast<OffloadedStmt>();
+          if (offloaded == nullptr || offloaded->body == nullptr)
+            continue;
+          bool found = false;
+          for (auto &s : offloaded->body->statements) {
+            auto *store = s->cast<GlobalStoreStmt>();
+            if (store == nullptr)
+              continue;
+            auto *dest = store->dest ? store->dest->cast<GlobalTemporaryStmt>() : nullptr;
+            if (dest == nullptr || dest->offset != stmt->end_offset)
+              continue;
+            std::vector<TaskAttributes::RangeForAttributes::ArgShapeRef> refs;
+            std::vector<TaskAttributes::RangeForAttributes::ArgScalarRef> scalar_refs;
+            if (walk(store->val, refs, scalar_refs)) {
+              if (!scalar_refs.empty()) {
+                range_for_attribs.end_scalar_arg_product = std::move(scalar_refs);
+                found = true;
+              }
+            }
+            break;  // first store to this offset in this task decides
+          }
+          if (found)
+            break;
+        }
       }
     }
   }

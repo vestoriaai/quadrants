@@ -328,6 +328,16 @@ class MakeDual : public ADTransform {
 
     accumulate(stmt, origin_dual_ptr);
   }
+
+  // M-line companion of MakeAdjoint::visit(InternalFuncStmt): simt block-tier
+  // intrinsics (workgroupBarrier / block_barrier / *_mem_fence / grid_mem_fence
+  // and the block_barrier_{and,or,count}_i32 predicate reductions) carry no
+  // gradient. Forward mode keeps every primal statement in the kernel (dual
+  // code is inserted alongside), so the barrier keeps executing - only the
+  // dual-propagation visit was missing, and its (integer) result has no dual.
+  void visit(InternalFuncStmt *stmt) override {
+    // do nothing: primal statement stays in the dual kernel; no dual to propagate.
+  }
 };
 
 }  // namespace

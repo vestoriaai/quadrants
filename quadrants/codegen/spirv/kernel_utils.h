@@ -175,7 +175,23 @@ struct TaskAttributes {
     };
     std::vector<ArgShapeRef> end_shape_product;
 
-    QD_IO_DEF(begin, end, const_begin, const_end, end_shape_product);
+    // M-line companion of `end_shape_product`: same extraction, but for range
+    // ends expressed as a product of scalar integer kernel arguments (the
+    // `for __t in range(__n0 * __n1)` launcher-arg pattern mujoco_qd emits for
+    // its materialized kernels, including the reverse-mode grad tasks). Each
+    // ref is one scalar arg load; the launch-time iteration bound is the
+    // product of the referenced values. `width` is the arg slot width in bytes
+    // (4 or 8) and `is_signed` selects the integer family, mirroring the
+    // `ArgLoadStmt` ret_type at capture time.
+    struct ArgScalarRef {
+      std::vector<int> arg_id;
+      int width{4};
+      int is_signed{1};
+      QD_IO_DEF(arg_id, width, is_signed);
+    };
+    std::vector<ArgScalarRef> end_scalar_arg_product;
+
+    QD_IO_DEF(begin, end, const_begin, const_end, end_shape_product, end_scalar_arg_product);
   };
   std::vector<BufferBind> buffer_binds;
   // Only valid when |task_type| is range_for.

@@ -2,6 +2,9 @@
 #include "quadrants/common/exceptions.h"
 #include "quadrants/transforms/auto_diff/make_adjoint.h"
 
+#include <cstdlib>
+#include <string>
+
 namespace quadrants::lang {
 
 namespace {
@@ -30,12 +33,18 @@ class MakeAdjoint : public ADTransform {
   // iteration-trail stack with it and refuses to run in non-stack mode.
   int ad_stack_size_ = 0;
 
+  // M-line opt-out for visit(InternalFuncStmt): QD_AD_INTERNALFUNC=0 restores the
+  // historical QD_NOT_IMPLEMENTED hard-fail. Default (unset / non-"0") = fix enabled.
+  bool ad_internalfunc_enabled_;
+
   explicit MakeAdjoint(Block *block, int ad_stack_size = 0) {
     current_block = nullptr;
     alloca_block = block;
     forward_backup = block;
     ib_root = block;
     ad_stack_size_ = ad_stack_size;
+    const char *env = std::getenv("QD_AD_INTERNALFUNC");
+    ad_internalfunc_enabled_ = !(env != nullptr && std::string(env) == "0");
   }
 
   static void run(Block *block, int ad_stack_size = 0) {
@@ -816,7 +825,16 @@ class MakeAdjoint : public ADTransform {
   }
 
   void visit(AdStackPushStmt *stmt) override {
-    accumulate(stmt->v, insert<AdStackLoadTopAdjStmt>(stmt->stack));
+    // M-line: gate the adjoint read on the stack element type, mirroring
+    // visit(AdStackLoadTopStmt). The pushed value's dtype always equals the
+    // stack's element dtype, so for int/bool guard stacks (short-circuit
+    // lowering / ReplaceLocalVarWithStacks promotion in the metal coop/mega
+    // solver kernels) the LoadTopAdj was a dead statement on the LLVM path
+    // (accumulate() early-returns on non-real adjoints, DCE removed it) - but
+    // the SPIR-V int-heap layout has no adjoint slice at all, so the dead
+    // statement must not be emitted in the first place.
+    if (is_real(stmt->stack->ret_type.get_element_type()))
+      accumulate(stmt->v, insert<AdStackLoadTopAdjStmt>(stmt->stack));
     insert<AdStackPopStmt>(stmt->stack);
   }
 
@@ -1142,6 +1160,31 @@ class MakeAdjoint : public ADTransform {
 
       accumulate(stmt->values[i], load(matrix_ptr_stmt_i));
     }
+  }
+
+  // M-line (mujoqo BPTT Metal reverse chain): the simt block-tier intrinsics
+  // (`qd.simt.block.sync/SharedArray` -> `workgroupBarrier` / `block_barrier` /
+  // `*_mem_fence` / `grid_mem_fence`, plus the predicate-reduction forms
+  // `block_barrier_{and,or,count}_i32`) are lowered by the frontend into
+  // `InternalFuncStmt`. Reverse-mode must not abort on them: a barrier owns no
+  // data and its (integer) return value carries no gradient, so the adjoint
+  // contributes nothing (same treatment as `logic_not` / `cast_bits`). The
+  // reverse kernel never reads forward shared-memory windows - every consumed
+  // forward value is re-read through adstack snapshots or global loads - so
+  // dropping the barrier on the adjoint side is data-correct. Cross-thread
+  // coherence of the *forward* body is untouched: this visitor only decides
+  // what the adjoint kernel emits.
+  //
+  // Reachability note: these statements entered real reverse chains when
+  // mujoco_qd wired its metal coop/mega solver kernels (B0e mega, 2026-10-26)
+  // into `step`; before that no reverse-compiled kernel carried one, which is
+  // why the missing visitor stayed latent. Opt-out restores the historical
+  // hard-fail.
+  void visit(InternalFuncStmt *stmt) override {
+    if (!ad_internalfunc_enabled_) {
+      QD_NOT_IMPLEMENTED;
+    }
+    // do nothing: no gradient contribution (see note above).
   }
 };
 

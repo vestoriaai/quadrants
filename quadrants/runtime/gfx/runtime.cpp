@@ -700,6 +700,38 @@ void GfxRuntime::launch_kernel(KernelHandle handle, LaunchContextBuilder &host_c
       effective_advisory_threads =
           int(std::min<int64_t>(int64_t(effective_advisory_threads), std::max<int64_t>(1, iter_count)));
     }
+    // M-line companion cap: range ends expressed as a product of scalar integer
+    // kernel arguments (`RangeForAttributes::end_scalar_arg_product`, the
+    // `range(__n0 * __n1)` launcher-arg pattern). Same rationale as the shape
+    // cap above - a 21-iteration reverse-mode grad task otherwise inherits the
+    // 131072 advisory fallback and the adstack-heap sizing below requests
+    // rows(65536) x stride (14.36 GB for humanoid nw=1 at S=256, past Metal's
+    // maxBufferLength). The values are read straight from the launch args
+    // buffer (scalar args are host-visible in LaunchContextBuilder for SPIR-V
+    // launches). `QD_ADSTACK_ARG_CAP=0` rolls back to the worst-case advisory
+    // thread count (regression gate for this cap).
+    if (attribs.range_for_attribs && !attribs.range_for_attribs->end_scalar_arg_product.empty()) {
+      static const bool arg_cap_enabled = [] {
+        const char *env = std::getenv("QD_ADSTACK_ARG_CAP");
+        return !(env != nullptr && std::string(env) == "0");
+      }();
+      if (arg_cap_enabled) {
+        const auto &range = *attribs.range_for_attribs;
+        int64_t iter_end = 1;
+        for (const auto &ref : range.end_scalar_arg_product) {
+          if (ref.width == 8) {
+            iter_end *= ref.is_signed ? int64_t(host_ctx.get_arg<int64_t>(ref.arg_id))
+                                      : int64_t(host_ctx.get_arg<uint64_t>(ref.arg_id));
+          } else {
+            iter_end *= ref.is_signed ? int64_t(host_ctx.get_arg<int32_t>(ref.arg_id))
+                                      : int64_t(host_ctx.get_arg<uint32_t>(ref.arg_id));
+          }
+        }
+        int64_t iter_count = std::max<int64_t>(0, iter_end - int64_t(range.begin));
+        effective_advisory_threads =
+            int(std::min<int64_t>(int64_t(effective_advisory_threads), std::max<int64_t>(1, iter_count)));
+      }
+    }
     // Adstack-bearing tasks additionally cap at `kAdStackMaxConcurrentThreads`, matching the LLVM CUDA / AMDGPU
     // launchers' `kAdStackMaxConcurrentThreads = 65536` advisory cap. The per-thread int / float adstack heap rows
     // scale linearly with the dispatched thread count, so an uncapped 600k-thread MPM grid kernel would request
