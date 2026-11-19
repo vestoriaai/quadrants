@@ -3,7 +3,10 @@
 #include "quadrants/program/adstack_size_expr_eval.h"
 #include "quadrants/program/ndarray.h"
 #include "quadrants/program/program.h"
+#include "quadrants/rhi/alloc_log_hook.h"  // A1 移交① 'C'/'X' holder 生命周期事件
 #include "fp16.h"
+
+#include <cstdlib>
 
 #ifdef QD_WITH_LLVM
 #include "quadrants/runtime/llvm/llvm_context.h"
@@ -21,6 +24,48 @@ size_t flatten_index(const std::vector<int> &shapes, const std::vector<int> &ind
   }
   return ind;
 }
+
+// A1 移交①(perf/flush-island): Ndarray 持有者生命周期事件。
+//   'C' = holder 创建(ctor 尾): a=alloc_id, b=holder(&ndarray_alloc_, 即路由侧
+//         host_ctx.array_ptrs 存的指针), slot=(void*)nbytes, aux1=创建时探针
+//         (gen<<1)|live, aux2=owning(1=本 holder 负责 dealloc)。
+//   'X' = holder 释放(dtor, owning): a=alloc_id, b=holder, aux1=释放时探针。
+// 创建点 traceback 单独一行 [ndlife-tb](stderr; QD_ALLOC_LOG=stderr 时与事件流同序,
+// file sink 模式按 holder 值对账)。QD_PTR_LOG=1 门, 钩子未注册 = no-op。
+bool qd_ndlife_enabled() {
+  static const bool on = [] {
+    const char *v = std::getenv("QD_PTR_LOG");
+    return v != nullptr && std::string(v) == "1";
+  }();
+  return on;
+}
+
+void qd_ndlife_create(const Ndarray &arr, size_t nbytes, bool owning) {
+  if (!qd_ndlife_enabled()) return;
+  DeviceAllocation alloc = arr.get_device_allocation();
+  void *holder = (void *)(uintptr_t)arr.get_device_allocation_ptr_as_int();
+  unsigned long long probe = quadrants::lang::qd_alloc_probe(alloc.alloc_id);
+  quadrants::lang::qd_alloc_log_emit('C', alloc.alloc_id, (unsigned long long)(uintptr_t)holder,
+                                     (void *)(uintptr_t)nbytes, probe, owning ? 1 : 0);
+  const std::string &tb = arr.dbg_info.tb;
+  if (!tb.empty()) {
+    std::string one_line;
+    one_line.reserve(tb.size() < 4096 ? tb.size() : 4096);
+    for (char c : tb) {
+      if (one_line.size() >= 4096) break;
+      one_line.push_back(c == '\n' ? '|' : c);
+    }
+    std::fprintf(stderr, "[ndlife-tb] holder=%p owning=%d tb=%s\n", holder, owning ? 1 : 0, one_line.c_str());
+    std::fflush(stderr);
+  }
+}
+
+void qd_ndlife_free(DeviceAllocation &alloc, void *holder) {
+  if (!qd_ndlife_enabled()) return;
+  unsigned long long probe = quadrants::lang::qd_alloc_probe(alloc.alloc_id);
+  quadrants::lang::qd_alloc_log_emit('X', alloc.alloc_id, (unsigned long long)(uintptr_t)holder, nullptr, probe, 0);
+}
+
 }  // namespace
 
 Ndarray::Ndarray(Program *prog,
@@ -53,6 +98,7 @@ Ndarray::Ndarray(Program *prog,
                  "not supported yet.");
   }
   ndarray_alloc_ = prog->allocate_memory_on_device(nelement_ * element_size_, prog->result_buffer, host_visible);
+  qd_ndlife_create(*this, nelement_ * element_size_, /*owning=*/true);
 }
 
 Ndarray::Ndarray(DeviceAllocation &devalloc,
@@ -86,6 +132,7 @@ Ndarray::Ndarray(DeviceAllocation &devalloc,
                  "Ndarray index might be out of int32 boundary but int64 indexing is "
                  "not supported yet.");
   }
+  qd_ndlife_create(*this, nelement_ * element_size_, /*owning=*/false);
 }
 
 Ndarray::Ndarray(DeviceAllocation &devalloc,
@@ -100,6 +147,7 @@ Ndarray::Ndarray(DeviceAllocation &devalloc,
 
 Ndarray::~Ndarray() {
   if (prog_) {
+    qd_ndlife_free(ndarray_alloc_, (void *)(uintptr_t)get_device_allocation_ptr_as_int());
     // Drop any cached `ndarray_data_gen` entry keyed by `&ndarray_alloc_` before the holder address can be reused
     // by a future Ndarray allocation. Without this, a new Ndarray that happens to occupy the same heap address
     // would pick up the destroyed ndarray's last generation counter and could falsely match a cache snapshot.

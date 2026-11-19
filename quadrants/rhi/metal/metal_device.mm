@@ -1402,7 +1402,8 @@ RhiResult MetalStream::new_command_list(CommandList **out_cmdlist) noexcept {
   return RhiResult::success;
 }
 
-static void qd_alloc_log(char kind, MTLBuffer_id buf, size_t size, void *slot_id = nullptr);
+static void qd_alloc_log(char kind, MTLBuffer_id buf, size_t size, void *slot_id = nullptr,
+                         unsigned long long aux1 = 0, unsigned long long aux2 = 0);
 StreamSemaphore MetalStream::submit(CommandList *cmdlist, const std::vector<StreamSemaphore> &wait_semaphores) {
   MetalCommandList *cmdlist2 = (MetalCommandList *)cmdlist;
 
@@ -1696,35 +1697,74 @@ std::FILE *g_qd_alloc_log_file = nullptr;     // set once when QD_ALLOC_LOG=<pat
 std::FILE *g_qd_alloc_log_stderr_sink = nullptr;  // set once when QD_ALLOC_LOG=stderr
 std::once_flag g_qd_alloc_log_init;
 
-void qd_alloc_log_emit_line(char kind, unsigned long long addr, unsigned long long size, void *slot_id) {
+// A1 移交①(perf/flush-island): alloc_id 槽位世代注册表。alloc_id = MetalMemory 在
+// SyncedPtrStableObjectList(impl_support.h:119)中的槽位地址, release 后槽位可被
+// 新 acquire 复用(同地址 = ABA)。gen 在每次 acquire 时 +1; live 在 dealloc_memory
+// (guard drop)时清零, 'F'(槽位真实 release)后槽位可复用。探针
+// (rhi/alloc_log_hook.h AllocProbeFn)返回 (gen << 1) | live, 0 = 未知槽位。
+// 与 'A'(带 gen)/'C'(holder 创建时 gen)/'H'(路由时 gen)事件对账即可逐路由判定
+// "陈旧 alloc_id 是死槽位还是已复用槽位", 并把持有者精确到 Ndarray 创建点 traceback。
+std::mutex g_qd_slot_reg_mu;
+std::unordered_map<uint64_t, uint64_t> g_qd_slot_gen;
+std::unordered_set<uint64_t> g_qd_slot_live;
+
+uint64_t qd_slot_on_acquire(uint64_t slot) {
+  std::lock_guard<std::mutex> lock(g_qd_slot_reg_mu);
+  uint64_t &gen = ++g_qd_slot_gen[slot];
+  g_qd_slot_live.insert(slot);
+  return gen;
+}
+
+void qd_slot_on_dealloc(uint64_t slot) {
+  std::lock_guard<std::mutex> lock(g_qd_slot_reg_mu);
+  g_qd_slot_live.erase(slot);
+}
+
+uint64_t qd_slot_probe(uint64_t slot) {
+  std::lock_guard<std::mutex> lock(g_qd_slot_reg_mu);
+  auto it = g_qd_slot_gen.find(slot);
+  if (it == g_qd_slot_gen.end()) return 0;
+  return (it->second << 1) | (g_qd_slot_live.count(slot) ? 1 : 0);
+}
+
+void qd_alloc_log_emit_line(char kind, unsigned long long addr, unsigned long long size, void *slot_id,
+                            unsigned long long aux1 = 0, unsigned long long aux2 = 0) {
   std::FILE *sink = g_qd_alloc_log_stderr_sink ? g_qd_alloc_log_stderr_sink : g_qd_alloc_log_file;
   if (sink == nullptr) return;
   uint64_t seq = g_qd_alloc_seq.fetch_add(1, std::memory_order_relaxed);
   auto now_us =
       std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::system_clock::now().time_since_epoch())
           .count();
-  std::fprintf(sink, "%llu %llu %c %llu %llu %p\n", (unsigned long long)seq, (unsigned long long)now_us, kind, addr,
-               size, slot_id);
+  std::fprintf(sink, "%llu %llu %c %llu %llu %p %llu %llu\n", (unsigned long long)seq, (unsigned long long)now_us,
+               kind, addr, size, slot_id, aux1, aux2);
   std::fflush(sink);
 }
 
 void qd_alloc_log_init_once() {
+  // A1 移交①: 钩子注册与 sink 开设解耦 —— QD_PTR_LOG=1 单独开门时('H'/'C' 事件)
+  // 探针与发射钩子也必须注册; sink 为 null 时 emit_line 自然早退。
   const char *p = std::getenv("QD_ALLOC_LOG");
-  if (p == nullptr) return;
-  if (std::strcmp(p, "stderr") == 0) {
-    g_qd_alloc_log_stderr_sink = stderr;
-  } else {
-    g_qd_alloc_log_file = std::fopen(p, "a");
+  if (p != nullptr) {
+    if (std::strcmp(p, "stderr") == 0) {
+      g_qd_alloc_log_stderr_sink = stderr;
+    } else {
+      g_qd_alloc_log_file = std::fopen(p, "a");
+    }
   }
   // 注册 gfx runtime 的 'R' 事件发射钩子(见 rhi/alloc_log_hook.h)。
   quadrants::lang::alloc_log_hook() = [](char kind, unsigned long long gpu_addr, unsigned long long size,
-                                         void *slot_id) {
-    qd_alloc_log_emit_line(kind, gpu_addr, size, slot_id);
+                                         void *slot_id, unsigned long long aux1, unsigned long long aux2) {
+    qd_alloc_log_emit_line(kind, gpu_addr, size, slot_id, aux1, aux2);
+  };
+  // A1 移交①: 'H'/'C' 路由与 holder 生命周期事件的槽位存活探针。
+  quadrants::lang::alloc_probe_hook() = [](unsigned long long alloc_id) -> unsigned long long {
+    return (unsigned long long)qd_slot_probe((uint64_t)alloc_id);
   };
 }
 }  // namespace
 
-static void qd_alloc_log(char kind, MTLBuffer_id buf, size_t size, void *slot_id) {
+static void qd_alloc_log(char kind, MTLBuffer_id buf, size_t size, void *slot_id, unsigned long long aux1,
+                         unsigned long long aux2) {
   // S1 挂账②修复: init 必须先于 nil-guard。'S' 事件(submit 携带 frees 批)传 nil buf,
   // 旧 nil-guard 早退把整个 call_once 连同 'S' 行一起吞掉(S 标记在 QD_ALLOC_LOG 流零出现)。
   std::call_once(g_qd_alloc_log_init, qd_alloc_log_init_once);
@@ -1732,7 +1772,7 @@ static void qd_alloc_log(char kind, MTLBuffer_id buf, size_t size, void *slot_id
   if (buf != nil) {
     if (__builtin_available(macOS 13.0, *)) addr = [buf gpuAddress];
   }
-  qd_alloc_log_emit_line(kind, addr, (unsigned long long)size, slot_id);
+  qd_alloc_log_emit_line(kind, addr, (unsigned long long)size, slot_id, aux1, aux2);
 }
 
 MTLBuffer_id MetalDevice::place_va_reserve_buffer(size_t size) {
@@ -1815,7 +1855,9 @@ RhiResult MetalDevice::allocate_memory(const AllocParams &params, DeviceAllocati
   }
 
   MetalMemory &alloc = memory_allocs_.acquire(buffer, can_map);
-  qd_alloc_log('A', buffer, params.size, (void *)&alloc);
+  // A1 移交①: 槽位世代 +1 并登记存活; 'A' 行 aux1 = 本槽位第几代实例(ABA 对账锚)。
+  uint64_t slot_gen = qd_slot_on_acquire(reinterpret_cast<uint64_t>(&alloc));
+  qd_alloc_log('A', buffer, params.size, (void *)&alloc, slot_gen, 0);
 
   *out_devalloc = DeviceAllocation{};
   out_devalloc->device = this;
@@ -1827,6 +1869,7 @@ DeviceAllocation MetalDevice::import_mtl_buffer(MTLBuffer_id buffer) {
   bool can_map = [buffer contents] != nullptr;
   MetalMemory &alloc = memory_allocs_.acquire(buffer, can_map);
   alloc.dont_destroy();
+  qd_slot_on_acquire(reinterpret_cast<uint64_t>(&alloc));
 
   DeviceAllocation out{};
   out.device = this;
@@ -1835,6 +1878,9 @@ DeviceAllocation MetalDevice::import_mtl_buffer(MTLBuffer_id buffer) {
 }
 void MetalDevice::dealloc_memory(DeviceAllocation handle) {
   RHI_ASSERT(handle.device == this);
+  // A1 移交①: guard drop 即"alloc_id 陈旧化"时刻 —— 从此刻起任何仍持有该 alloc_id 的
+  // 侧本(DeviceAllocation 副本)经 get_memory 解析都不再受保护; 探针 live 位在此清零。
+  qd_slot_on_dealloc(reinterpret_cast<uint64_t>(&get_memory(handle.alloc_id)));
   if (std::getenv("QD_METAL_EAGER_FREE") != nullptr) {
     qd_alloc_log('F', get_memory(handle.alloc_id).mtl_buffer(), 0, (void *)&get_memory(handle.alloc_id));
     memory_allocs_.release(&get_memory(handle.alloc_id));

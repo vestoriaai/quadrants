@@ -534,6 +534,23 @@ void GfxRuntime::launch_kernel(KernelHandle handle, LaunchContextBuilder &host_c
             devalloc = *(DeviceAllocation *)(host_ctx.array_ptrs[key]);
           }
 
+          // A1 移交①(perf/flush-island): 'H' 路由对账事件。a=alloc_id(槽位地址),
+          // b=holder(宿主侧 DeviceAllocation 本体地址 = C++ Ndarray::ndarray_alloc_),
+          // slot=arg_id, aux1=探针 (gen<<1)|live, aux2=0=primal/1=grad 通道。
+          // 与 'C'(Ndarray 创建, 含创建代数)对账即可判定"本 launch 路由的 alloc_id
+          // 在路由时刻是否已死/已被复用", 并经 holder 反查创建点 traceback → 持有者
+          // 精确宿主结构(§五十二 挂账①)。QD_PTR_LOG=1 门, 钩子未注册 = no-op。
+          static const bool h_route_log = [] {
+            const char *v = std::getenv("QD_PTR_LOG");
+            return v != nullptr && std::string(v) == "1";
+          }();
+          if (h_route_log && devalloc.device != nullptr && host_ctx.array_ptrs.count(key)) {
+            unsigned long long probe = quadrants::lang::qd_alloc_probe(devalloc.alloc_id);
+            quadrants::lang::qd_alloc_log_emit('H', devalloc.alloc_id,
+                                               (unsigned long long)(uintptr_t)host_ctx.array_ptrs[key],
+                                               (void *)(uintptr_t)arg_id, probe, 0);
+          }
+
           if (host_ctx.device_allocation_type[arg_id] == LaunchContextBuilder::DevAllocType::kNdarray) {
             any_arrays[arg_id] = devalloc;
             ndarrays_in_use_.insert(devalloc.alloc_id);
@@ -548,6 +565,12 @@ void GfxRuntime::launch_kernel(KernelHandle handle, LaunchContextBuilder &host_c
             auto grad_it = host_ctx.array_ptrs.find(grad_key);
             if (grad_it != host_ctx.array_ptrs.end() && grad_it->second != nullptr) {
               DeviceAllocation grad_devalloc = *(DeviceAllocation *)(grad_it->second);
+              if (h_route_log) {
+                unsigned long long gprobe = quadrants::lang::qd_alloc_probe(grad_devalloc.alloc_id);
+                quadrants::lang::qd_alloc_log_emit('H', grad_devalloc.alloc_id,
+                                                   (unsigned long long)(uintptr_t)grad_it->second,
+                                                   (void *)(uintptr_t)arg_id, gprobe, 1);
+              }
               ext_array_grads[arg_id] = grad_devalloc;
               ndarrays_in_use_.insert(grad_devalloc.alloc_id);
             }
