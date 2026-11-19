@@ -21,10 +21,14 @@ class BackupSSA : public BasicStmtVisitor {
   Block *independent_block;
   std::map<Stmt *, Stmt *> backup_alloca;
   std::unordered_set<SNode *> mutated_snodes_;
+  // QD_ELIM_REMAT_EXT=1 admissions (pure-op interior set + LoopIndex leaves with reverse-twin remap). Mirrors the
+  // eliminate-pass gate so both halves of the rematerialization route see the same chain grammar.
+  RecomputableChainAnalyzer::ExtConfig ext_config_;
 
   explicit BackupSSA(Block *independent_block)
       : independent_block(independent_block),
-        mutated_snodes_(RecomputableChainAnalyzer::collect_mutated_snodes(independent_block)) {
+        mutated_snodes_(RecomputableChainAnalyzer::collect_mutated_snodes(independent_block)),
+        ext_config_(RecomputableChainAnalyzer::ExtConfig::from_env()) {
     allow_undefined_visitor = true;
     invoke_default_visitor = true;
     compute_forward_preorder();
@@ -94,25 +98,32 @@ class BackupSSA : public BasicStmtVisitor {
           // on), re-materialize it into a fresh alloca, and re-subscript at the same constant offset.
           auto *ll = op->as<LocalLoadStmt>();
           auto *mp = ll->src->as<MatrixPtrStmt>();
-          if (RecomputableChainAnalyzer::is_recomputable(top_val, recomputable_cache_, mutated_snodes_) &&
+          if (RecomputableChainAnalyzer::is_recomputable(top_val, recomputable_cache_, mutated_snodes_, nullptr,
+                                                         ext_config_) &&
               is_chain_clone_safe(top_val, stmt)) {
             std::unordered_map<Stmt *, Stmt *> clone_cache;
             Stmt *cloned_top = RecomputableChainCloner::clone_at(top_val, stmt, clone_cache);
-            auto tensor_type = mp->origin->ret_type.ptr_removed();
-            auto fresh_alloca = Stmt::make<AllocaStmt>(tensor_type);
-            auto *fresh_alloca_ptr = fresh_alloca.get();
-            fresh_alloca->ret_type = tensor_type;
-            fresh_alloca->ret_type.set_is_pointer(true);
-            auto cloned_offset = stmt->insert_before_me(mp->offset->clone());
-            stmt->insert_before_me(std::move(fresh_alloca));
-            stmt->insert_before_me(Stmt::make<LocalStoreStmt>(fresh_alloca_ptr, cloned_top));
-            auto new_mp = Stmt::make<MatrixPtrStmt>(fresh_alloca_ptr, cloned_offset);
-            new_mp->ret_type = ll->ret_type;
-            auto *new_mp_ptr = new_mp.get();
-            stmt->insert_before_me(std::move(new_mp));
-            auto new_load = Stmt::make<LocalLoadStmt>(new_mp_ptr);
-            new_load->ret_type = ll->ret_type;
-            stmt->set_operand(i, stmt->insert_before_me(std::move(new_load)));
+            if (cloned_top != nullptr) {
+              auto tensor_type = mp->origin->ret_type.ptr_removed();
+              auto fresh_alloca = Stmt::make<AllocaStmt>(tensor_type);
+              auto *fresh_alloca_ptr = fresh_alloca.get();
+              fresh_alloca->ret_type = tensor_type;
+              fresh_alloca->ret_type.set_is_pointer(true);
+              auto cloned_offset = stmt->insert_before_me(mp->offset->clone());
+              stmt->insert_before_me(std::move(fresh_alloca));
+              stmt->insert_before_me(Stmt::make<LocalStoreStmt>(fresh_alloca_ptr, cloned_top));
+              auto new_mp = Stmt::make<MatrixPtrStmt>(fresh_alloca_ptr, cloned_offset);
+              new_mp->ret_type = ll->ret_type;
+              auto *new_mp_ptr = new_mp.get();
+              stmt->insert_before_me(std::move(new_mp));
+              auto new_load = Stmt::make<LocalLoadStmt>(new_mp_ptr);
+              new_load->ret_type = ll->ret_type;
+              stmt->set_operand(i, stmt->insert_before_me(std::move(new_load)));
+            } else {
+              // Clone aborted (reverse-twin out of scope under ext_config_): production spill fallback.
+              auto alloca = load(op);
+              stmt->set_operand(i, stmt->insert_before_me(Stmt::make<LocalLoadStmt>(alloca)));
+            }
           } else {
             auto alloca = load(op);
             stmt->set_operand(i, stmt->insert_before_me(Stmt::make<LocalLoadStmt>(alloca)));
@@ -132,11 +143,18 @@ class BackupSSA : public BasicStmtVisitor {
           // `is_chain_clone_safe` adds a per-leaf check on top of `is_recomputable`: each `AdStackLoadTopStmt` chain
           // leaf must satisfy the consumer-aware ancestor predicate (same rule as the bare-`AdStackLoadTopStmt`
           // operand path). On rejection, fall back to the per-IB alloca spill.
-          if (RecomputableChainAnalyzer::is_recomputable(op, recomputable_cache_, mutated_snodes_) &&
+          if (RecomputableChainAnalyzer::is_recomputable(op, recomputable_cache_, mutated_snodes_, nullptr,
+                                                         ext_config_) &&
               is_chain_clone_safe(op, stmt)) {
             std::unordered_map<Stmt *, Stmt *> clone_cache;
             Stmt *cloned = RecomputableChainCloner::clone_at(op, stmt, clone_cache);
-            stmt->set_operand(i, cloned);
+            if (cloned != nullptr) {
+              stmt->set_operand(i, cloned);
+            } else {
+              // Clone aborted (reverse-twin out of scope under ext_config_): production spill fallback.
+              auto alloca = load(op);
+              stmt->set_operand(i, stmt->insert_before_me(Stmt::make<LocalLoadStmt>(alloca)));
+            }
           } else {
             auto alloca = load(op);
             stmt->set_operand(i, stmt->insert_before_me(Stmt::make<LocalLoadStmt>(alloca)));
@@ -269,9 +287,18 @@ class BackupSSA : public BasicStmtVisitor {
     if (op->is<AdStackAllocaStmt>() || op->is<ArgLoadStmt>() || op->is<ConstStmt>()) {
       return true;
     }
+    // QD_ELIM_REMAT_EXT loop_index leaf: safe iff the forward loop's reverse twin encloses the consumer - exactly the
+    // condition under which `RecomputableChainCloner::clone_at`'s twin remap succeeds.
+    if (ext_config_.loop_index && op->is<LoopIndexStmt>()) {
+      return RecomputableChainCloner::reverse_twin_loop_index(op, consumer) != nullptr;
+    }
     bool is_interior = op->is<UnaryOpStmt>() || op->is<BinaryOpStmt>() || op->is<TernaryOpStmt>() ||
                        op->is<MatrixPtrStmt>() || op->is<GlobalPtrStmt>() || op->is<ExternalPtrStmt>() ||
                        op->is<GlobalLoadStmt>();
+    if (!is_interior && ext_config_.pure_ops) {
+      is_interior = op->is<MatrixInitStmt>() || op->is<GetElementStmt>() || op->is<LinearizeStmt>() ||
+                    op->is<IntegerOffsetStmt>() || op->is<RangeAssumptionStmt>();
+    }
     if (!is_interior) {
       return false;
     }

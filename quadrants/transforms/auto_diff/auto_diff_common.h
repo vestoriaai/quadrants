@@ -132,6 +132,32 @@ inline Stmt *ad_stack_materialization_source(LocalLoadStmt *ll) {
 // `mutated_snodes` set produced by `collect_mutated_snodes(ib)`.
 class RecomputableChainAnalyzer {
  public:
+  // AD-recompute knife (QD_ELIM_REMAT_EXT=1): optional admissions that extend rematerialization coverage beyond the
+  // production-default chain grammar. Both flags default to false - zero behavior change unless the env gate is on.
+  struct ExtConfig {
+    // Admit pure data-shape ops as interior nodes: MatrixInitStmt (tensor constants / splats), GetElementStmt,
+    // LinearizeStmt, IntegerOffsetStmt, RangeAssumptionStmt. All are side-effect-free value ops whose adjoint-free
+    // forward semantics survive a verbatim clone (RecomputableChainCloner's generic path already clones them
+    // correctly); the production interior set simply predates them.
+    bool pure_ops;
+    bool loop_index;
+
+    ExtConfig(bool pure_ops_in = false, bool loop_index_in = false)
+        : pure_ops(pure_ops_in), loop_index(loop_index_in) {
+    }
+
+    static const ExtConfig &from_env() {
+      static const ExtConfig config = [] {
+        const char *env = std::getenv("QD_ELIM_REMAT_EXT");
+        return ExtConfig(env != nullptr && std::string(env) == "1", env != nullptr && std::string(env) == "1");
+      }();
+      return config;
+    }
+    bool any() const {
+      return pure_ops || loop_index;
+    }
+  };
+
   // Set of SNodes written somewhere in the IB. `GlobalStoreStmt`, `AtomicOpStmt`, and `SNodeOpStmt` destinations are
   // tracked; `MatrixPtrStmt` is chased one level to its origin so post-`lower_matrix_ptr` shapes are captured.
   static std::unordered_set<SNode *> collect_mutated_snodes(Block *ib) {
@@ -166,24 +192,40 @@ class RecomputableChainAnalyzer {
     return result;
   }
 
+  // Census hook (AD-recompute knife diagnostics): when non-null, receives the deepest stmt whose kind blocked the
+  // recomputability verdict. Only written on self-failure paths (never on the operand-recursion path), so the reported
+  // stmt is the leaf-level blocker, not its wrapper. Diagnostic only - never affects the verdict.
   static bool is_recomputable(Stmt *stmt,
                               std::unordered_map<Stmt *, bool> &cache,
-                              const std::unordered_set<SNode *> &mutated_snodes) {
+                              const std::unordered_set<SNode *> &mutated_snodes,
+                              Stmt **fail_reason = nullptr,
+                              const ExtConfig &ext = ExtConfig{}) {
     auto it = cache.find(stmt);
     if (it != cache.end())
       return it->second;
     // Tentatively false to break cycles in pathological IR (real SSA DAGs are acyclic, but the cache also serves as a
     // visited set during recursion).
     cache[stmt] = false;
-    bool result = check(stmt, cache, mutated_snodes);
+    bool result = check(stmt, cache, mutated_snodes, fail_reason, ext);
     cache[stmt] = result;
     return result;
   }
 
  private:
+  static bool is_ext_interior(Stmt *stmt, const ExtConfig &ext) {
+    if (ext.pure_ops) {
+      if (stmt->is<MatrixInitStmt>() || stmt->is<GetElementStmt>() || stmt->is<LinearizeStmt>() ||
+          stmt->is<IntegerOffsetStmt>() || stmt->is<RangeAssumptionStmt>())
+        return true;
+    }
+    return false;
+  }
+
   static bool check(Stmt *stmt,
                     std::unordered_map<Stmt *, bool> &cache,
-                    const std::unordered_set<SNode *> &mutated_snodes) {
+                    const std::unordered_set<SNode *> &mutated_snodes,
+                    Stmt **fail_reason,
+                    const ExtConfig &ext) {
     // Recomputable leaves: ConstStmt, ArgLoadStmt, AdStackLoadTopStmt, AdStackAllocaStmt. LoopIndexStmt is
     // intentionally excluded - cloning a LoopIndexStmt copies the reference to the forward RangeForStmt, but the cloned
     // consumer lives inside the reverse RangeForStmt (a separate stmt with its own loop index), so the cloned read
@@ -217,6 +259,13 @@ class RecomputableChainAnalyzer {
         stmt->is<ConstStmt>()) {
       return true;
     }
+    // QD_ELIM_REMAT_EXT loop_index: LoopIndexStmt is admitted as a leaf (its `loop` field is a scope reference, not a
+    // value operand to recurse into). Correctness of the reverse-side clone is enforced at clone time by the
+    // reverse-twin search in `RecomputableChainCloner::clone_at` and at elimination time by the load_top-enclosure
+    // guard in `EliminateRecomputableAdStackPushes`; both fall back to the production behavior on failure.
+    if (ext.loop_index && stmt->is<LoopIndexStmt>()) {
+      return true;
+    }
     // A `GlobalLoadStmt` chain leaf is recomputable only when its `GlobalPtrStmt` source resolves to an SNode the IB
     // never writes; a reverse-side re-clone of a write-aliased SNode read returns post-write state. Non-`GlobalPtrStmt`
     // sources (e.g. `ExternalPtrStmt`, `GlobalTemporaryStmt`) are rejected because their write set is not collected.
@@ -224,20 +273,24 @@ class RecomputableChainAnalyzer {
       auto *src = gl->src;
       auto *gp = src ? src->cast<GlobalPtrStmt>() : nullptr;
       if (gp == nullptr || gp->snode == nullptr || mutated_snodes.count(gp->snode)) {
+        if (fail_reason != nullptr)
+          *fail_reason = stmt;
         return false;
       }
     }
     bool is_interior = stmt->is<UnaryOpStmt>() || stmt->is<BinaryOpStmt>() || stmt->is<TernaryOpStmt>() ||
                        stmt->is<MatrixPtrStmt>() || stmt->is<GlobalPtrStmt>() || stmt->is<ExternalPtrStmt>() ||
-                       stmt->is<GlobalLoadStmt>();
+                       stmt->is<GlobalLoadStmt>() || is_ext_interior(stmt, ext);
     if (!is_interior) {
+      if (fail_reason != nullptr)
+        *fail_reason = stmt;
       return false;
     }
     auto operands = stmt->get_operands();
     for (auto *op : operands) {
       if (op == nullptr)
         continue;
-      if (!is_recomputable(op, cache, mutated_snodes))
+      if (!is_recomputable(op, cache, mutated_snodes, fail_reason, ext))
         return false;
     }
     return true;
@@ -258,6 +311,29 @@ class RecomputableChainAnalyzer {
 // production.
 class RecomputableChainCloner {
  public:
+  // Remap a forward `LoopIndexStmt(F)` to the reverse twin of F in scope at `insert_point`: the enclosing reversed
+  // RangeForStmt R whose begin/end operands are pointer-identical to F's (make_adjoint clones the forward loop
+  // wholesale, so the clone shares those operand stmts; the offload-level reversed loop is its own twin since it
+  // iterates the same domain in reverse order). Returns nullptr when no twin encloses the insert point - the consumer
+  // is outside the twin's scope and the chain must not be cloned.
+  static Stmt *reverse_twin_loop_index(Stmt *forward_loop_index, Stmt *insert_point) {
+    auto *li = forward_loop_index->cast<LoopIndexStmt>();
+    if (li == nullptr || li->index != 0)
+      return nullptr;
+    auto *forward_for = li->loop ? li->loop->cast<RangeForStmt>() : nullptr;
+    if (forward_for == nullptr)
+      return nullptr;
+    for (Block *b = insert_point->parent; b != nullptr; b = b->parent_block()) {
+      Stmt *container = b->parent_stmt();
+      auto *rf = container ? container->cast<RangeForStmt>() : nullptr;
+      if (rf == nullptr || !rf->reversed)
+        continue;
+      if (rf->begin == forward_for->begin && rf->end == forward_for->end)
+        return container;
+    }
+    return nullptr;
+  }
+
   static Stmt *clone_at(Stmt *src, Stmt *insert_point, std::unordered_map<Stmt *, Stmt *> &cache) {
     auto it = cache.find(src);
     if (it != cache.end())
@@ -271,6 +347,17 @@ class RecomputableChainCloner {
       cloned = insert_point->insert_before_me(std::move(cloned_unique));
       // For AdStackLoadTopStmt clones, the cloned stmt's `stack` operand still points at the original AdStackAllocaStmt
       // - that's the desired sharing.
+    } else if (src->is<LoopIndexStmt>()) {
+      // QD_ELIM_REMAT_EXT loop_index leaf: remap to the enclosing reverse twin of the forward loop. nullptr (twin out
+      // of scope) aborts the chain clone; callers fall back to the production spill path.
+      Stmt *twin = reverse_twin_loop_index(src, insert_point);
+      if (twin == nullptr) {
+        cache[src] = nullptr;
+        return nullptr;
+      }
+      auto cloned_unique = Stmt::make<LoopIndexStmt>(twin, src->as<LoopIndexStmt>()->index);
+      cloned_unique->ret_type = src->ret_type;
+      cloned = insert_point->insert_before_me(std::move(cloned_unique));
     } else {
       // Compound op: clone first, then walk operands and rewire each to a recursive clone.
       auto cloned_unique = src->clone();
@@ -280,6 +367,12 @@ class RecomputableChainCloner {
         auto *op = src->operand(i);
         if (op != nullptr) {
           Stmt *new_op = clone_at(op, cloned, cache);
+          if (new_op == nullptr) {
+            // Twin out of scope somewhere down the DAG: abort the chain. The partially-inserted orphan clones have no
+            // users and are removed by the post-adjoint simplify; the caller falls back to the production spill.
+            cache[src] = nullptr;
+            return nullptr;
+          }
           cloned->set_operand(i, new_op);
         }
       }

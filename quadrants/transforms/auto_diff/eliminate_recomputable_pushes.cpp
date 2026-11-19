@@ -2,9 +2,55 @@
 #include "quadrants/transforms/auto_diff/forward_state_spill.h"
 #include "quadrants/common/logging.h"
 
+#include <cstdlib>
+#include <map>
+#include <string>
+#include <typeinfo>
+
 namespace quadrants::lang {
 
 namespace {
+
+// AD-recompute knife diagnostics (QD_ELIM_CENSUS=1, default off): per-IB census of why each AdStackAllocaStmt is or is
+// not eliminated by the rematerialization pass. Purely observational - no behavior change when the env gate is off.
+struct ElimCensus {
+  bool enabled = false;
+  int entry_stacks = 0;
+  int eliminated = 0;
+  std::map<std::string, int> survivor_verdicts;  // verdict -> stacks (final fixed-point pass)
+  std::map<std::string, int> survivor_dtypes;    // "verdict | dtype" -> stacks
+  std::map<std::string, int> chain_blockers;     // blocker stmt kind -> count (final pass)
+  std::map<std::string, int> eliminated_dtypes;  // dtype -> stacks
+
+  static std::string stmt_kind(Stmt *s) {
+    if (s == nullptr)
+      return "null";
+    return cpp_demangle(typeid(*s).name());
+  }
+
+  static std::string stack_dtype(AdStackAllocaStmt *stack) {
+    return stack->ret_type.ptr_removed().to_string();
+  }
+
+  void record_survivor(const std::string &verdict, AdStackAllocaStmt *stack) {
+    survivor_verdicts[verdict] += 1;
+    survivor_dtypes[verdict + " | " + stack_dtype(stack)] += 1;
+  }
+};
+
+// Distinguish the two GlobalLoadStmt rejection modes in the census (mutated-SNode read vs non-GlobalPtr source).
+std::string census_globalload_variant(Stmt *blocker, const std::unordered_set<SNode *> &mutated_snodes) {
+  auto *gl = blocker ? blocker->cast<GlobalLoadStmt>() : nullptr;
+  if (gl == nullptr)
+    return ElimCensus::stmt_kind(blocker);
+  auto *src = gl->src;
+  auto *gp = src ? src->cast<GlobalPtrStmt>() : nullptr;
+  if (gp == nullptr || gp->snode == nullptr)
+    return "GlobalLoadStmt(non-globalptr-src)";
+  if (mutated_snodes.count(gp->snode))
+    return "GlobalLoadStmt(mutated-snode)";
+  return "GlobalLoadStmt(other)";
+}
 
 // Eliminate AdStackAllocaStmts whose pushed value is recomputable from already-stack-backed allocas, kernel args,
 // constants, and loop indices. Runs between `ReplaceLocalVarWithStacks` and `MakeAdjoint`, so the reverse pass is
@@ -38,13 +84,30 @@ namespace {
 class EliminateRecomputableAdStackPushes {
  public:
   static void run(Block *ib) {
+    ElimCensus census;
+    {
+      const char *census_env = std::getenv("QD_ELIM_CENSUS");
+      census.enabled = census_env != nullptr && std::string(census_env) == "1";
+    }
     // Iterate to fixed point. Each pass either eliminates at least one stack or terminates. The hard cap protects
     // against analysis bugs (e.g. an eligibility check that returns true on the same stmt twice in a row); under a
     // correct implementation each pass strictly reduces the AdStackAllocaStmt count, so the actual iteration bound is
     // the number of stacks at entry. 1024 is well above any realistic kernel.
     for (int i = 0; i < 1024; i++) {
-      if (!run_one_pass(ib))
-        return;
+      if (!run_one_pass(ib, &census))
+        break;
+    }
+    if (census.enabled) {
+      QD_INFO("[ad-elim-census] ib={:p} entry_stacks={} eliminated={}", (void *)ib, census.entry_stacks,
+              census.eliminated);
+      for (const auto &kv : census.survivor_verdicts)
+        QD_INFO("[ad-elim-census]   survivor {} x{}", kv.first, kv.second);
+      for (const auto &kv : census.survivor_dtypes)
+        QD_INFO("[ad-elim-census]   dtype {} x{}", kv.first, kv.second);
+      for (const auto &kv : census.chain_blockers)
+        QD_INFO("[ad-elim-census]   chain_blocker {} x{}", kv.first, kv.second);
+      for (const auto &kv : census.eliminated_dtypes)
+        QD_INFO("[ad-elim-census]   eliminated_dtype {} x{}", kv.first, kv.second);
     }
   }
 
@@ -79,13 +142,26 @@ class EliminateRecomputableAdStackPushes {
   }
 
   // Returns true if any stack was eliminated this pass.
-  static bool run_one_pass(Block *ib) {
+  static bool run_one_pass(Block *ib, ElimCensus *census = nullptr) {
+    // QD_ELIM_REMAT_EXT=1: extended rematerialization grammar (pure-op interior set + LoopIndex leaves). Must match
+    // BackupSSA's gate so the reverse-side clone machinery accepts every chain this pass forwards to it.
+    const RecomputableChainAnalyzer::ExtConfig ext = RecomputableChainAnalyzer::ExtConfig::from_env();
     // Collect every AdStackAllocaStmt anywhere within the IB. The IB is the root of a contiguous AD scope, so a single
     // walk is sufficient.
     std::vector<AdStackAllocaStmt *> stacks;
     auto collected = irpass::analysis::gather_statements(ib, [&](Stmt *s) { return s->is<AdStackAllocaStmt>(); });
     for (auto *s : collected) {
       stacks.push_back(s->as<AdStackAllocaStmt>());
+    }
+
+    if (census != nullptr && census->enabled) {
+      if (census->entry_stacks == 0)
+        census->entry_stacks = static_cast<int>(stacks.size());
+      // Survivor verdicts are only meaningful at the fixed point (the final pass that eliminates nothing); earlier
+      // passes would re-classify stacks that a later elimination in the same run removes anyway.
+      census->survivor_verdicts.clear();
+      census->survivor_dtypes.clear();
+      census->chain_blockers.clear();
     }
 
     // SNodes written in the IB; gates `GlobalLoadStmt` chain leaves in `is_recomputable`. The pass body only erases
@@ -122,6 +198,8 @@ class EliminateRecomputableAdStackPushes {
           if (lt->return_ptr) {
             // return_ptr=true returns a pointer into the slot; replacing with an SSA value loses the pointer-identity
             // contract. Keep the stack.
+            if (census != nullptr && census->enabled)
+              census->record_survivor("dq_return_ptr_consumer", stack);
             disqualified = true;
             break;
           }
@@ -130,11 +208,15 @@ class EliminateRecomputableAdStackPushes {
                    user->is<AdStackLoadTopAdjStmt>()) {
           // Pre-MakeAdjoint, pop / adj-acc / load-top-adj should not appear yet for this stack. If they do, some
           // upstream pass has already touched it - keep as-is to avoid double-rewrites.
+          if (census != nullptr && census->enabled)
+            census->record_survivor("dq_pre_adjoint_user", stack);
           disqualified = true;
           break;
         }
       }
       if (disqualified || pushes.empty()) {
+        if (!disqualified && census != nullptr && census->enabled)
+          census->record_survivor("dq_no_push", stack);
         continue;
       }
 
@@ -152,6 +234,8 @@ class EliminateRecomputableAdStackPushes {
           init_pushes.push_back(p);
         } else {
           if (body_push != nullptr) {
+            if (census != nullptr && census->enabled)
+              census->record_survivor("dq_multi_body_push", stack);
             disqualified = true;
             break;
           }
@@ -159,12 +243,90 @@ class EliminateRecomputableAdStackPushes {
         }
       }
       if (disqualified || body_push == nullptr) {
+        if (!disqualified && census != nullptr && census->enabled)
+          census->record_survivor("dq_init_push_only", stack);
         continue;
       }
 
       Stmt *pushed_val = body_push->v;
-      if (!RecomputableChainAnalyzer::is_recomputable(pushed_val, recomputable_cache, mutated_snodes)) {
+      // `chain_blocker` is a pure observer output of the analyzer (deepest self-failure stmt); verdict comes from the
+      // same single call.
+      Stmt *chain_blocker = nullptr;
+      if (!RecomputableChainAnalyzer::is_recomputable(pushed_val, recomputable_cache, mutated_snodes,
+                                                      census != nullptr && census->enabled ? &chain_blocker : nullptr,
+                                                      ext)) {
+        if (census != nullptr && census->enabled) {
+          census->record_survivor("chain_not_recomputable", stack);
+          census->chain_blockers[census_globalload_variant(chain_blocker, mutated_snodes)] += 1;
+        }
         continue;
+      }
+
+      // QD_ELIM_REMAT_EXT loop_index guard: every LoopIndexStmt(F) leaf in the chain must be scope-safe at every
+      // reverse consumer. The reverse consumers of the eliminated stack's value are generated exactly at the forward
+      // load_top sites (rewiring reroutes those sites to the pushed-value chain), so requiring every load_top to sit
+      // lexically inside F's body guarantees the reverse twin of F encloses every clone point - the condition
+      // `RecomputableChainCloner::reverse_twin_loop_index` needs at BackupSSA clone time.
+      if (ext.loop_index) {
+        std::vector<Stmt *> chain_loops;
+        std::unordered_set<Stmt *> walked_li;
+        std::function<void(Stmt *)> collect_loop_index_leaves = [&](Stmt *s) {
+          if (walked_li.count(s))
+            return;
+          walked_li.insert(s);
+          if (s->is<LoopIndexStmt>()) {
+            if (auto *rf = s->as<LoopIndexStmt>()->loop ? s->as<LoopIndexStmt>()->loop->cast<RangeForStmt>()
+                                                        : nullptr) {
+              chain_loops.push_back(rf);
+            } else {
+              chain_loops.push_back(nullptr);  // non-RangeFor loop source: unremappable, force rejection below
+            }
+            return;
+          }
+          if (s->is<AdStackLoadTopStmt>() || s->is<AdStackAllocaStmt>() || s->is<ArgLoadStmt>() ||
+              s->is<ConstStmt>())
+            return;
+          for (auto *op : s->get_operands()) {
+            if (op != nullptr)
+              collect_loop_index_leaves(op);
+          }
+        };
+        collect_loop_index_leaves(pushed_val);
+        if (!chain_loops.empty()) {
+          bool loop_index_scope_unsafe = false;
+          for (auto *rf : chain_loops) {
+            if (rf == nullptr) {
+              loop_index_scope_unsafe = true;
+              break;
+            }
+          }
+          if (!loop_index_scope_unsafe) {
+            for (auto *lt : load_tops) {
+              // Every chain loop must enclose the load_top (walk up the container chain from the load_top).
+              for (auto *rf : chain_loops) {
+                bool encloses = false;
+                for (Block *b = lt->parent; b != nullptr; b = b->parent_block()) {
+                  Stmt *container = b->parent_stmt();
+                  if (container == rf) {
+                    encloses = true;
+                    break;
+                  }
+                }
+                if (!encloses) {
+                  loop_index_scope_unsafe = true;
+                  break;
+                }
+              }
+              if (loop_index_scope_unsafe)
+                break;
+            }
+          }
+          if (loop_index_scope_unsafe) {
+            if (census != nullptr && census->enabled)
+              census->record_survivor("dq_loop_index_scope", stack);
+            continue;
+          }
+        }
       }
       // Loop-carried self-reference: when the pushed value's transitive operand DAG includes an AdStackLoadTopStmt of
       // the SAME stack we are about to eliminate, the value is `read prev iter from stack -> compute -> push next
@@ -240,6 +402,8 @@ class EliminateRecomputableAdStackPushes {
         }
       }
       if (!dominates_all_loads) {
+        if (census != nullptr && census->enabled)
+          census->record_survivor("dq_fails_dominance", stack);
         continue;
       }
 
@@ -330,6 +494,8 @@ class EliminateRecomputableAdStackPushes {
           break;
       }
       if (!reverse_safe) {
+        if (census != nullptr && census->enabled)
+          census->record_survivor("dq_fails_reverse_position", stack);
         continue;
       }
 
@@ -357,6 +523,8 @@ class EliminateRecomputableAdStackPushes {
       };
       walk(pushed_val);
       if (is_self_loaded) {
+        if (census != nullptr && census->enabled)
+          census->record_survivor("dq_self_loaded", stack);
         continue;
       }
 
@@ -429,6 +597,8 @@ class EliminateRecomputableAdStackPushes {
       };
       walk_block(ib);
       if (has_control_flow_consumer) {
+        if (census != nullptr && census->enabled)
+          census->record_survivor("dq_control_flow_consumer", stack);
         continue;
       }
 
@@ -446,6 +616,11 @@ class EliminateRecomputableAdStackPushes {
       }
       body_push->parent->erase(body_push);
       stack->parent->erase(stack);
+
+      if (census != nullptr && census->enabled) {
+        census->eliminated += 1;
+        census->eliminated_dtypes[ElimCensus::stack_dtype(stack)] += 1;
+      }
 
       // Invalidate the cache: the eliminated stack might have been referenced by other recomputable chains we evaluated
       // earlier in this pass, but those evaluations only matter for stacks we eliminate THIS pass; re-running from
