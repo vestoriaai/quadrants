@@ -72,6 +72,20 @@ void auto_diff(IRNode *root, const CompileConfig &config, AutodiffMode autodiff_
         }
         type_check(root, config);
 
+        // AD-IR-quality stage-0: demote single-push straight-line stacks back to plain allocas. Stacks whose
+        // per-iteration history machinery is provably dead weight (single dynamically-unique push, no conditional
+        // re-execution, every load_top dominated by the push) are pure overhead for the reverse kernel - and for
+        // wide tensor elements ([Tensor(102)] staging in the com_pos_mega chain) that overhead is the dominant
+        // scalarize-explosion driver (406MB SPIR-V, spirv-cross pre-death). Env-gated OFF by default for the
+        // stage-0 prototype; QD_DEMOTE_SINGLE_PUSH=1 enables.
+        {
+          const char *demote_env = std::getenv("QD_DEMOTE_SINGLE_PUSH");
+          if (demote_env != nullptr && std::string(demote_env) == "1") {
+            demote_single_push_straight_line_stacks(ib);
+            type_check(root, config);
+          }
+        }
+
         make_adjoint(ib, config.ad_stack_size);
         type_check(root, config);
         backup_ssa(ib);

@@ -1,5 +1,6 @@
 #include "quadrants/transforms/auto_diff/auto_diff_common.h"
 #include "quadrants/transforms/auto_diff/forward_state_spill.h"
+#include "quadrants/common/logging.h"
 
 namespace quadrants::lang {
 
@@ -460,6 +461,222 @@ class EliminateRecomputableAdStackPushes {
 
 void eliminate_recomputable_ad_stack_pushes(Block *ib) {
   EliminateRecomputableAdStackPushes::run(ib);
+}
+
+// ============================================================================
+// DemoteSinglePushStraightLineStacks (AD-IR-quality stage-0)
+//
+// The com_pos_mega D0 profile showed the AD reverse kernel's final size is
+// driven by wide-tensor AdStack elements: ReplaceLocalVarWithStacks promotes
+// [Tensor(102/162/170)] staging allocas to AdStackAllocaStmts even when the
+// stack's per-iteration history machinery is dead weight, and both the
+// whole-vector stack round-trip and the alloca+full-copy extraction scaffolding
+// it forces are exploded per-component by `scalarize` (155k -> 2.5M statements,
+// 406MB SPIR-V, spirv-cross dies).
+//
+// For a stack whose body push executes at most once dynamically and dominates
+// every load_top, the stack top at any reverse-side read equals the pushed
+// value, and nothing overwrites it afterwards (MakeAdjoint never re-executes
+// forward stores). Reading the value back through a plain alloca is therefore
+// exactly equivalent - but the reverse kernel is generated against the plain
+// alloca shape, the same shape every un-promoted alloca already takes, so the
+// whole existing non-stack AD machinery applies verbatim.
+//
+// This is the same single-push eligibility skeleton as
+// EliminateRecomputableAdStackPushes, minus the recomputability requirement
+// (we keep the pushed value in memory instead of re-executing its chain - no
+// A86-style read-after-mutation hazard) and with the extra static-single-
+// execution requirement (no dynamic loop / conditional container on the push).
+// ============================================================================
+namespace {
+
+class DemoteSinglePushStraightLineStacks {
+ public:
+  // Same prologue-push detector as EliminateRecomputableAdStackPushes::find_init_push (kept local: that one is a
+  // private member of its class).
+  static AdStackPushStmt *find_init_push_local(AdStackAllocaStmt *stack) {
+    Block *stack_block = stack->parent;
+    if (stack_block == nullptr)
+      return nullptr;
+    bool past_alloca = false;
+    for (auto &owned : stack_block->statements) {
+      Stmt *s = owned.get();
+      if (s == stack) {
+        past_alloca = true;
+        continue;
+      }
+      if (!past_alloca)
+        continue;
+      if (auto *p = s->cast<AdStackPushStmt>()) {
+        if (p->stack == stack)
+          return p;
+      }
+    }
+    return nullptr;
+  }
+
+  static void run(Block *ib) {
+    auto collected = irpass::analysis::gather_statements(ib, [](Stmt *s) { return s->is<AdStackAllocaStmt>(); });
+
+    auto block_position = [](Stmt *s) -> int {
+      Block *b = s->parent;
+      if (b == nullptr)
+        return -1;
+      for (size_t i = 0; i < b->statements.size(); i++) {
+        if (b->statements[i].get() == s)
+          return static_cast<int>(i);
+      }
+      return -1;
+    };
+
+    int demoted = 0;
+    for (auto *s : collected) {
+      auto *stack = s->as<AdStackAllocaStmt>();
+
+      std::vector<AdStackPushStmt *> pushes;
+      std::vector<AdStackLoadTopStmt *> load_tops;
+      bool disqualified = false;
+
+      auto users = irpass::analysis::gather_statements(ib, [&](Stmt *u) {
+        if (auto *p = u->cast<AdStackPushStmt>())
+          return p->stack == stack;
+        if (auto *lt = u->cast<AdStackLoadTopStmt>())
+          return lt->stack == stack;
+        if (auto *po = u->cast<AdStackPopStmt>())
+          return po->stack == stack;
+        if (auto *aa = u->cast<AdStackAccAdjointStmt>())
+          return aa->stack == stack;
+        if (auto *la = u->cast<AdStackLoadTopAdjStmt>())
+          return la->stack == stack;
+        return false;
+      });
+      for (auto *u : users) {
+        if (auto *p = u->cast<AdStackPushStmt>()) {
+          pushes.push_back(p);
+        } else if (auto *lt = u->cast<AdStackLoadTopStmt>()) {
+          if (lt->return_ptr) {
+            // pointer identity into the slot cannot be preserved by a value read-back
+            disqualified = true;
+            break;
+          }
+          load_tops.push_back(lt);
+        } else {
+          // Pop / AccAdjoint / LoadTopAdj: pre-MakeAdjoint these must not exist
+          disqualified = true;
+          break;
+        }
+      }
+      if (disqualified) {
+        continue;
+      }
+
+      AdStackPushStmt *init_push = find_init_push_local(stack);
+      AdStackPushStmt *body_push = nullptr;
+      for (auto *p : pushes) {
+        if (p == init_push) {
+          continue;
+        }
+        if (body_push != nullptr) {
+          disqualified = true;
+          break;
+        }
+        body_push = p;
+      }
+      if (disqualified) {
+        continue;
+      }
+
+      if (body_push != nullptr) {
+        // E2: static single execution - no RangeFor/While/If container between the push and the IB root.
+        bool dynamically_reexecuted = false;
+        for (Block *b = body_push->parent; b != nullptr && b != ib;) {
+          Stmt *container = b->parent_stmt();
+          if (container == nullptr) {
+            break;
+          }
+          if (container->is<RangeForStmt>() || container->is<WhileStmt>() || container->is<IfStmt>()) {
+            dynamically_reexecuted = true;
+            break;
+          }
+          b = container->parent;
+        }
+        if (dynamically_reexecuted) {
+          continue;
+        }
+
+        // E3: body push dominates every load_top (lexical approximation, same idiom as
+        // EliminateRecomputableAdStackPushes).
+        Block *push_block = body_push->parent;
+        int push_pos = block_position(body_push);
+        bool dominates_all_loads = true;
+        for (auto *lt : load_tops) {
+          Stmt *cursor = lt;
+          Block *cursor_block = cursor->parent;
+          while (cursor_block != nullptr && cursor_block != push_block) {
+            cursor = cursor_block->parent_stmt();
+            if (cursor == nullptr) {
+              break;
+            }
+            cursor_block = cursor->parent;
+          }
+          if (cursor_block != push_block) {
+            dominates_all_loads = false;
+            break;
+          }
+          if (block_position(cursor) <= push_pos) {
+            dominates_all_loads = false;
+            break;
+          }
+        }
+        if (!dominates_all_loads) {
+          continue;
+        }
+      } else if (load_tops.empty()) {
+        // init push only, nobody reads it: still demote (dead scaffolding), harmless.
+        // (pushes.size()==1 && init_push!=nullptr handled here; init_push==nullptr with 0 loads
+        //  means an unreferenced stack - also safe to demote.)
+      }
+
+      // Transformation: stack -> plain alloca; body push -> LocalStore; load_top -> LocalLoad.
+      DelayedIRModifier mod;
+      auto dtype = stack->ret_type.ptr_removed();
+      auto new_alloca = Stmt::make<AllocaStmt>(dtype);
+      new_alloca->ret_type = dtype;
+      new_alloca->ret_type.set_is_pointer(true);
+      Stmt *alloca_ptr = new_alloca.get();
+      mod.insert_before(stack, std::move(new_alloca));
+
+      for (auto *lt : load_tops) {
+        auto load = Stmt::make<LocalLoadStmt>(alloca_ptr);
+        load->ret_type = dtype;
+        mod.replace_with(lt, VecStatement(std::move(load)), /*replace_usages=*/true);
+      }
+
+      if (body_push != nullptr) {
+        auto store = Stmt::make<LocalStoreStmt>(alloca_ptr, body_push->v);
+        mod.insert_before(body_push, std::move(store));
+        mod.erase(body_push);
+      }
+
+      // The plain AllocaStmt is zero-initialized, which matches the init push's zero seed exactly.
+      if (init_push != nullptr) {
+        mod.erase(init_push);
+      }
+      mod.erase(stack);
+      mod.modify_ir();
+      demoted++;
+    }
+
+    if (demoted > 0) {
+      QD_INFO("[ad-ir-stage0] demoted {} single-push straight-line stacks to plain allocas", demoted);
+    }
+  }
+};
+
+}  // namespace
+
+void demote_single_push_straight_line_stacks(Block *ib) {
+  DemoteSinglePushStraightLineStacks::run(ib);
 }
 
 }  // namespace quadrants::lang

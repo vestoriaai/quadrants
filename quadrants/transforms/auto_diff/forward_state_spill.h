@@ -23,4 +23,14 @@ void replace_local_var_with_stacks(Block *block, int ad_stack_size);
 // pass is generated against the cleaned forward IR).
 void eliminate_recomputable_ad_stack_pushes(Block *ib);
 
+// AD-IR-quality stage-0 (com_pos_mega D0 profile): demote AdStackAllocaStmts whose stack mechanism is dead weight
+// back to plain AllocaStmt + LocalStore/LocalLoad. Eligibility: single body push executed at most once dynamically
+// (no RangeFor/While/If container between the push and the IB root), every load_top dominated by that push (lexical
+// approximation, same idiom as eliminate_recomputable_pushes), no return_ptr consumers. For such stacks the forward
+// value never changes between the push and any reverse-side read, so read-back through the plain alloca is exactly
+// equivalent to stack load_top - but the reverse kernel loses the whole-vector stack round-trip that, for wide
+// tensor elements ([Tensor(102)] staging), scalarize explodes into per-component memory ops (the 406MB SPIR-V
+// driver). Must run after `eliminate_recomputable_ad_stack_pushes` and before `make_adjoint`.
+void demote_single_push_straight_line_stacks(Block *ib);
+
 }  // namespace quadrants::lang
