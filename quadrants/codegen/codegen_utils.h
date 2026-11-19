@@ -1,4 +1,7 @@
 #pragma once
+#include <cstdlib>
+#include <string>
+
 #include "quadrants/program/program.h"
 #include "quadrants/util/lang_util.h"
 
@@ -6,6 +9,29 @@ namespace quadrants::lang {
 
 inline bool codegen_vector_type(const CompileConfig &config) {
   return !(config.real_matrix_scalarize || config.force_scalarize_matrix);
+}
+
+// V1 vector passthrough (perf/adj-vector-native stage-1): when
+// QD_SCALARIZE_VEC_EXEMPT=1, 1-D TensorType[3|4] x f32 values are typed as
+// LLVM vectors in codegen even though the scalarize pass ran (the exempt
+// class survives it un-split). Must match the exempt predicate in
+// transforms/scalarize.cpp. CPU-only: SPIR-V has no TensorType value path.
+inline bool scalarize_vec_exempt_enabled() {
+  static const bool enabled = [] {
+    const char *env = std::getenv("QD_SCALARIZE_VEC_EXEMPT");
+    return env != nullptr && std::string(env) == "1";
+  }();
+  return enabled;
+}
+
+inline bool codegen_vec_exempt_value_type(const CompileConfig &config, const Type *dt) {
+  if (!scalarize_vec_exempt_enabled() || !arch_is_cpu(config.arch))
+    return false;
+  const auto *tensor = dt->cast<TensorType>();
+  if (tensor == nullptr || tensor->get_shape().size() != 1)
+    return false;
+  const int n = tensor->get_num_elements();
+  return (n == 3 || n == 4) && tensor->get_element_type() == PrimitiveType::f32;
 }
 
 // Parses a C-style printf format string specifier into its constituent parts.

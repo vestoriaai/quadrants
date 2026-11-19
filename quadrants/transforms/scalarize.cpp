@@ -13,6 +13,69 @@
 
 namespace quadrants::lang {
 
+namespace {
+
+// V1 vector-passthrough prototype (perf/adj-vector-native stage-1).
+// QD_SCALARIZE_VEC_EXEMPT=1 exempts ONE class of small-vector elementwise
+// arithmetic from the stage-14 per-component split: TensorType[3|4] x f32
+// BinaryOp(add/sub/mul/div/min/max) and TernaryOp(select). Those statements
+// survive scalarize in tensor form and reach CPU LLVM codegen as whole-vector
+// ops (codegen_vector_type path; MatrixInitStmt already assembles LLVM
+// vectors). Default OFF: with the env unset every path is byte-identical to
+// the production pipeline.
+//
+// Scope notes (prototype, not general):
+//   - Chains must stay inside the exempt class: a non-exempt tensor consumer
+//     (e.g. a cast) still asserts MatrixInit operands and will reject mixed
+//     chains loudly instead of miscompiling.
+//   - SPIR-V/Metal has no TensorType value path yet (spirv_codegen emits
+//     primitive element types only), so this env is CPU-only by construction;
+//     Metal-arm kernels must not set it (the pass has no arch context here,
+//     the gate lives at the caller).
+//   - AdStack push/acc-adjoint/atomic consumers of a tensor value accept only
+//     MatrixInitStmt vals; when they meet an exempt (non-MatrixInit) tensor
+//     producer the value is parked in a temp alloca and read per element
+//     (same A42 shape as scalarize_store_stmt).
+bool vec_exempt_enabled() {
+  static const bool enabled = [] {
+    const char *env = std::getenv("QD_SCALARIZE_VEC_EXEMPT");
+    return env != nullptr && std::string(env) == "1";
+  }();
+  return enabled;
+}
+
+// The exempt class: 1-D TensorType of 3 or 4 f32 lanes.
+bool is_exempt_vec_type(const DataType &dt) {
+  if (!vec_exempt_enabled())
+    return false;
+  auto p = dt.ptr_removed();
+  if (!p->is<TensorType>())
+    return false;
+  auto *tensor = p->cast<TensorType>();
+  if (tensor->get_shape().size() != 1)
+    return false;
+  const int n = tensor->get_num_elements();
+  if (n != 3 && n != 4)
+    return false;
+  return tensor->get_element_type() == PrimitiveType::f32;
+}
+
+bool is_exempt_vec_value_stmt(Stmt *stmt) {
+  if (!is_exempt_vec_type(stmt->ret_type))
+    return false;
+  if (auto *bin = stmt->cast<BinaryOpStmt>()) {
+    return bin->op_type == BinaryOpType::add || bin->op_type == BinaryOpType::sub ||
+           bin->op_type == BinaryOpType::mul || bin->op_type == BinaryOpType::div ||
+           bin->op_type == BinaryOpType::min || bin->op_type == BinaryOpType::max;
+  }
+  if (auto *tern = stmt->cast<TernaryOpStmt>()) {
+    return tern->op_type == TernaryOpType::select;
+  }
+  return false;
+}
+
+}  // namespace
+
 class Scalarize : public BasicStmtVisitor {
  public:
   ImmediateIRModifier immediate_modifier_;
@@ -21,6 +84,39 @@ class Scalarize : public BasicStmtVisitor {
 
   explicit Scalarize(IRNode *node, bool half2_optimization)
       : immediate_modifier_(node), half2_optimization_enabled_(half2_optimization) {
+  }
+
+  // A42-style parking for tensor-typed vals that are not MatrixInitStmt (e.g.
+  // an exempt vector-op result consumed by a per-component AdStack / atomic
+  // site): park in a temp alloca, read back per element. Returns the
+  // per-element scalar stmts (already inserted before `stmt`).
+  std::vector<Stmt *> park_tensor_val(Stmt *val, Stmt *anchor) {
+    auto val_dtype = val->ret_type.ptr_removed();
+    auto *tensor_type = val_dtype->cast<TensorType>();
+    const int num_elements = tensor_type->get_num_elements();
+    auto primitive_type = tensor_type->get_element_type();
+
+    auto alloca = std::make_unique<AllocaStmt>(val_dtype);
+    alloca->ret_type.set_is_pointer(true);
+    auto *alloca_ptr = alloca.get();
+    auto store = std::make_unique<LocalStoreStmt>(alloca_ptr, val);
+    delayed_modifier_.insert_before(anchor, std::move(alloca));
+    delayed_modifier_.insert_before(anchor, std::move(store));
+
+    std::vector<Stmt *> elements;
+    for (int i = 0; i < num_elements; i++) {
+      auto const_stmt = std::make_unique<ConstStmt>(TypedConstant(get_data_type<int32>(), i));
+      auto element_ptr = std::make_unique<MatrixPtrStmt>(alloca_ptr, const_stmt.get());
+      element_ptr->ret_type = primitive_type;
+      element_ptr->ret_type.set_is_pointer(true);
+      auto element_load = std::make_unique<LocalLoadStmt>(element_ptr.get());
+      element_load->ret_type = primitive_type;
+      elements.push_back(element_load.get());
+      delayed_modifier_.insert_before(anchor, std::move(const_stmt));
+      delayed_modifier_.insert_before(anchor, std::move(element_ptr));
+      delayed_modifier_.insert_before(anchor, std::move(element_load));
+    }
+    return elements;
   }
 
   /*
@@ -275,6 +371,10 @@ class Scalarize : public BasicStmtVisitor {
       stmt->replace_all_usages_with(tmp)
   */
   void visit(BinaryOpStmt *stmt) override {
+    // V1 vector passthrough: exempt-class elementwise vector arithmetic keeps
+    // its tensor form (see vec_exempt_enabled notes at file top).
+    if (is_exempt_vec_value_stmt(stmt))
+      return;
     auto lhs_dtype = stmt->lhs->ret_type.ptr_removed();
     auto rhs_dtype = stmt->rhs->ret_type.ptr_removed();
     auto stmt_dtype = stmt->ret_type.ptr_removed();
@@ -521,11 +621,15 @@ class Scalarize : public BasicStmtVisitor {
       // irpass::type_check(), we only check for the shape here.
       QD_ASSERT(dest_dtype->cast<TensorType>()->get_shape() == val_dtype->cast<TensorType>()->get_shape());
       // Scalarization for LoadStmt should have already replaced val operand
-      // to MatrixInitStmt.
-      QD_ASSERT(stmt->val->is<MatrixInitStmt>());
-
-      auto val_matrix_init_stmt = stmt->val->cast<MatrixInitStmt>();
-      std::vector<Stmt *> val_values = val_matrix_init_stmt->values;
+      // to MatrixInitStmt. V1 vector passthrough: an exempt tensor producer is
+      // not a MatrixInitStmt - park it in a temp alloca and read per element.
+      std::vector<Stmt *> val_values;
+      if (stmt->val->is<MatrixInitStmt>()) {
+        val_values = stmt->val->cast<MatrixInitStmt>()->values;
+      } else {
+        QD_ASSERT(stmt->val->ret_type.ptr_removed()->is<TensorType>());
+        val_values = park_tensor_val(stmt->val, stmt);
+      }
 
       size_t num_elements = val_values.size();
       auto primitive_type = stmt->ret_type.get_element_type();
@@ -613,6 +717,9 @@ class Scalarize : public BasicStmtVisitor {
       stmt->replace_all_usages_with(tmp)
   */
   void visit(TernaryOpStmt *stmt) override {
+    // V1 vector passthrough: exempt-class vector select keeps its tensor form.
+    if (is_exempt_vec_value_stmt(stmt))
+      return;
     auto cond_dtype = stmt->op1->ret_type.ptr_removed();
     auto op2_dtype = stmt->op2->ret_type.ptr_removed();
     auto op3_dtype = stmt->op3->ret_type.ptr_removed();
@@ -818,11 +925,17 @@ class Scalarize : public BasicStmtVisitor {
       auto scalarized_ad_stack = scalarized_ad_stack_map_[stmt->stack];
       QD_ASSERT(num_elements == scalarized_ad_stack.size());
 
-      QD_ASSERT(stmt->v->is<MatrixInitStmt>());
-      auto matrix_init_stmt = stmt->v->as<MatrixInitStmt>();
+      // V1 vector passthrough: the pushed value may be an exempt tensor op
+      // (not a MatrixInitStmt). Park it in a temp alloca and push per element.
+      std::vector<Stmt *> val_values;
+      if (stmt->v->is<MatrixInitStmt>()) {
+        val_values = stmt->v->as<MatrixInitStmt>()->values;
+      } else {
+        QD_ASSERT(stmt->v->ret_type.ptr_removed()->is<TensorType>());
+        val_values = park_tensor_val(stmt->v, stmt);
+      }
       for (int i = 0; i < num_elements; i++) {
-        auto scalar_ad_stack_push =
-            std::make_unique<AdStackPushStmt>(scalarized_ad_stack[i], matrix_init_stmt->values[i]);
+        auto scalar_ad_stack_push = std::make_unique<AdStackPushStmt>(scalarized_ad_stack[i], val_values[i]);
         delayed_modifier_.insert_before(stmt, std::move(scalar_ad_stack_push));
       }
       delayed_modifier_.erase(stmt);
@@ -928,11 +1041,18 @@ class Scalarize : public BasicStmtVisitor {
       auto scalarized_ad_stack = scalarized_ad_stack_map_[stmt->stack];
       QD_ASSERT(num_elements == scalarized_ad_stack.size());
 
-      QD_ASSERT(stmt->v->is<MatrixInitStmt>());
-      auto matrix_init_stmt = stmt->v->as<MatrixInitStmt>();
+      // V1 vector passthrough: same non-MatrixInit tensor val handling as
+      // visit(AdStackPushStmt) above.
+      std::vector<Stmt *> val_values;
+      if (stmt->v->is<MatrixInitStmt>()) {
+        val_values = stmt->v->as<MatrixInitStmt>()->values;
+      } else {
+        QD_ASSERT(stmt->v->ret_type.ptr_removed()->is<TensorType>());
+        val_values = park_tensor_val(stmt->v, stmt);
+      }
       for (int i = 0; i < num_elements; i++) {
         auto scalar_ad_stack_push =
-            std::make_unique<AdStackAccAdjointStmt>(scalarized_ad_stack[i], matrix_init_stmt->values[i]);
+            std::make_unique<AdStackAccAdjointStmt>(scalarized_ad_stack[i], val_values[i]);
         delayed_modifier_.insert_before(stmt, std::move(scalar_ad_stack_push));
       }
       delayed_modifier_.erase(stmt);

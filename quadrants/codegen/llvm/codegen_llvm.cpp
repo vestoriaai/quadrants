@@ -3420,13 +3420,18 @@ void TaskCodeGenLLVM::visit(MatrixInitStmt *stmt) {
   auto tensor_ret = stmt->ret_type->as<TensorType>();
   auto type = tlctx->get_data_type(tensor_ret);
   llvm::Value *vec = llvm::UndefValue::get(type);
-  for (int i = 0; i < stmt->values.size(); ++i) {
-    auto *elem = llvm_val[stmt->values[i]];
-    if (codegen_vector_type(compile_config)) {
-      QD_ASSERT(llvm::dyn_cast<llvm::VectorType>(type));
+  // V1 vector passthrough: exempt shapes assemble as vectors even under
+  // scalarize-on (their LLVM type is a vector, see codegen_utils.h).
+  if (codegen_vector_type(compile_config) || codegen_vec_exempt_value_type(compile_config, tensor_ret)) {
+    QD_ASSERT(llvm::dyn_cast<llvm::VectorType>(type));
+    for (int i = 0; i < stmt->values.size(); ++i) {
+      auto *elem = llvm_val[stmt->values[i]];
       vec = builder->CreateInsertElement(vec, elem, i);
-    } else {
-      QD_ASSERT(llvm::dyn_cast<llvm::ArrayType>(type));
+    }
+  } else {
+    QD_ASSERT(llvm::dyn_cast<llvm::ArrayType>(type));
+    for (int i = 0; i < stmt->values.size(); ++i) {
+      auto *elem = llvm_val[stmt->values[i]];
       vec = builder->CreateInsertValue(vec, elem, i);
     }
   }

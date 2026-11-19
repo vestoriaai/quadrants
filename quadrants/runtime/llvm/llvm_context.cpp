@@ -156,7 +156,10 @@ llvm::Type *QuadrantsLLVMContext::get_data_type(DataType dt) {
     auto num_elements = tensor_type->get_num_elements();
     // Return type is <element_type * num_elements> if real matrix is used,
     // otherwise [element_type * num_elements].
-    if (codegen_vector_type(config_)) {
+    // V1 vector passthrough: the exempt shapes (1-D [3|4] x f32) are typed as
+    // vectors even under scalarize-on, because the exempt class survives the
+    // scalarize pass un-split and reaches codegen as whole-vector values.
+    if (codegen_vector_type(config_) || codegen_vec_exempt_value_type(config_, tensor_type)) {
       // CPU-10 (mujoqo §12.18): pad non-pow2 real vectors (<3 x f32>) to the
       // next power of two on CPU — ARM ISel aborts legalizing odd-lane
       // vectors.  CPU-only: GPU targets handle <3> natively.  Undef-padded
