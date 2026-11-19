@@ -9,6 +9,27 @@ namespace quadrants::lang {
 
 namespace {
 
+// Adjoint SSA accumulate (perf/adj-scatter-collapse): QD_ADJOINT_SSA=1 turns
+// `accumulate()`'s per-contribution local_load/add/local_store memory ring into a
+// pending-SSA chain per adjoint slot. Soundness rests on one codegen invariant:
+// TaskCodeGenLLVM::visit(AllocaStmt) emits the zero-init store AT THE ALLOCA
+// STATEMENT'S POSITION (codegen_llvm.cpp scalar branch - unconditional; the
+// TensorType branch under the vector-adstack env). A slot homed inside a
+// reversed-loop body is therefore re-zeroed at every iteration entry: the first
+// accumulate of each execution starts from exact 0 without reading memory, and
+// memory stores are only needed where the value crosses a block boundary
+// (loop backedge, address escape, post-block reader) - exactly the points
+// materialized below. Combined with read forwarding (adjoint_value) this
+// collapses the adjoint ring cascade (the post-vector-adstack t14 residual
+// bulk) while keeping env-off output bit-identical (predicate constant-false).
+bool env_adjoint_ssa_enabled() {
+  static const bool enabled = [] {
+    const char *env = std::getenv("QD_ADJOINT_SSA");
+    return env != nullptr && std::string(env) == "1";
+  }();
+  return enabled;
+}
+
 // Generate the adjoint version of an independent block
 // A65: first-touch classification of locals inside a loop body (program
 // order). A local whose first access is a READ (incl. atomic read-modify-write)
@@ -28,6 +49,149 @@ class MakeAdjoint : public ADTransform {
   Block *ib_root;
 
   std::map<Stmt *, Stmt *> adjoint_stmt;
+
+  // ===== Adjoint SSA accumulate state (perf/adj-scatter-collapse, QD_ADJOINT_SSA) =====
+  // Per adjoint slot (an AllocaStmt created by adjoint()): the pending SSA value
+  // of its content, the block that defines it (dominance bound for later uses),
+  // whether any emission has referenced the slot's MEMORY (a real load/store),
+  // and whether the slot's address escaped (MatrixPtr into it - external readers
+  // force memory coherence).
+  struct AdjSlotState {
+    Stmt *pending = nullptr;
+    Block *def_block = nullptr;
+    bool touched_memory = false;
+    bool escaped = false;
+  };
+  std::map<Stmt *, AdjSlotState> adj_slot_state_;
+  // slot alloca -> block hosting the alloca statement (its zero-init site).
+  std::map<Stmt *, Block *> adj_slot_home_;
+  bool adjoint_ssa_enabled_ = env_adjoint_ssa_enabled();
+
+  // Does block `a` statically dominate block `b` in the reverse-emission tree?
+  // True iff a == b or a is an ancestor of b (block ownership chain). Used to
+  // decide whether a pending SSA value defined in `a` may be referenced from
+  // emissions in `b`; anything else (sibling bodies, post-loop code) must read
+  // the slot through memory.
+  static bool block_dominates(Block *a, Block *b) {
+    for (Block *p = b; p != nullptr;) {
+      if (p == a)
+        return true;
+      Stmt *owner = p->parent_stmt();
+      if (owner == nullptr)
+        return false;
+      p = owner->parent;
+    }
+    return false;
+  }
+
+  // Store the pending SSA value into the slot at the CURRENT insert point
+  // (used when the slot's address escapes: MatrixPtr readers must observe the
+  // value at this point in this block).
+  void materialize_adj_slot(Stmt *slot) {
+    auto &st = adj_slot_state_[slot];
+    if (st.pending == nullptr)
+      return;
+    current_block->insert(Stmt::make<LocalStoreStmt>(slot, st.pending), -1);
+    st.pending = nullptr;
+    st.def_block = nullptr;
+    st.touched_memory = true;
+  }
+
+  // Lazy materialization for uses NOT dominated by the pending's definition
+  // (cross-block readers, loop backedges): flush the pending into the END of
+  // its defining block. Pendings consumed strictly within their own
+  // (sub)block never touch memory, so their slots DCE away entirely.
+  void materialize_adj_slot_at_def(Stmt *slot) {
+    auto &st = adj_slot_state_[slot];
+    if (st.pending == nullptr)
+      return;
+    Block *home = st.def_block != nullptr ? st.def_block : current_block;
+    home->insert(Stmt::make<LocalStoreStmt>(slot, st.pending), -1);
+    st.pending = nullptr;
+    st.def_block = nullptr;
+    st.touched_memory = true;
+  }
+
+  // Pending-aware read of an adjoint slot: every operand read in the AD
+  // formulas (mul(adjoint(x), ...), sel(cmp, adjoint(x), 0), ...) funnels
+  // through ADTransform::load - now virtual - so overriding here redirects ALL
+  // of them to the slot's pending SSA value; only untracked (non-adjoint)
+  // pointers fall back to a real LocalLoadStmt. This is what keeps the
+  // collapsed chains correct: the legacy ring always had the value in memory,
+  // the SSA chain only does at materialization points.
+  Stmt *load(Stmt *alloc) override {
+    if (adjoint_ssa_enabled_ && alloc != nullptr && alloc->is<AllocaStmt>()) {
+      auto it = adj_slot_state_.find(alloc);
+      if (it != adj_slot_state_.end()) {
+        auto &st = it->second;
+        if (st.pending != nullptr) {
+          if (st.def_block == nullptr || block_dominates(st.def_block, current_block)) {
+            return st.pending;
+          }
+          // Use site not dominated by the pending def: flush the pending into
+          // its defining block (executes before control reaches here) and read
+          // the slot through memory.
+          materialize_adj_slot_at_def(alloc);
+        }
+        auto *ld = insert<LocalLoadStmt>(alloc);
+        ld->ret_type = alloc->ret_type.ptr_removed();
+        st.touched_memory = true;
+        return ld;
+      }
+    }
+    return ADTransform::load(alloc);
+  }
+
+  // Forward-aware read of a primal's adjoint (drop-in replacement for
+  // `load(adjoint(primal))` at AD read sites): returns the pending SSA value
+  // when one exists, else a real LocalLoadStmt.
+  Stmt *load_adjoint_value(Stmt *primal) {
+    return load(adjoint(primal));
+  }
+
+  // SSA accumulate: adjoint(slot) += value, as an SSA chain. For a slot homed in
+  // the CURRENT emission block the alloca's positional zero-init re-runs at
+  // every entry of that block, so an empty pending means the content is exactly
+  // 0 - no base load. For slots homed elsewhere (or pre-touched), the carried
+  // content lives in memory and is loaded once per chain.
+  void accumulate_ssa(Stmt *slot, Stmt *value) {
+    // The pending value must be a value statement: defensively load any
+    // pointer-typed input that survived the resolution in accumulate().
+    if (value != nullptr && (value->is<AllocaStmt>() || value->is<MatrixPtrStmt>())) {
+      value = load(value);
+    }
+    auto &st = adj_slot_state_[slot];
+    Stmt *base;
+    if (st.pending != nullptr) {
+      if (st.def_block == nullptr || !block_dominates(st.def_block, current_block)) {
+        // Chaining across a block the def does not dominate (e.g. accumulate
+        // inside a reversed loop, then more accumulation after the loop):
+        // flush + read memory, exactly the legacy ring's carry semantics.
+        materialize_adj_slot_at_def(slot);
+        auto *ld = insert<LocalLoadStmt>(slot);
+        ld->ret_type = slot->ret_type.ptr_removed();
+        st.touched_memory = true;
+        base = ld;
+      } else {
+        base = st.pending;
+      }
+    } else if (adj_slot_home_[slot] == current_block) {
+      base = nullptr;
+    } else if (!st.touched_memory) {
+      base = nullptr;  // still the alloca-position zero-init
+    } else {
+      auto *ld = insert<LocalLoadStmt>(slot);
+      ld->ret_type = slot->ret_type.ptr_removed();
+      base = ld;
+      st.touched_memory = true;
+    }
+    st.pending = (base == nullptr) ? value : add(base, value);
+    st.def_block = current_block;
+    if (st.escaped) {
+      // MatrixPtr-holding readers must observe every update through memory.
+      materialize_adj_slot(slot);
+    }
+  }
 
   // Stack capacity (config.ad_stack_size). The WhileStmt reverse visitor sizes its synthetic
   // iteration-trail stack with it and refuses to run in non-stack mode.
@@ -118,6 +282,22 @@ class MakeAdjoint : public ADTransform {
     if (!alloca_ || alloca_->is<ConstStmt>()) {
       return;  // primal may be int variable
     }
+    if (adjoint_ssa_enabled_ && value != nullptr && value->is<AllocaStmt>()) {
+      // Callers like visit(BinaryOpStmt add/sub) pass `adjoint(bin)` - a raw
+      // adjoint slot - as `value`; the legacy ring's `add(local_load, value)`
+      // implicitly loaded it. Resolve it through the pending map instead so the
+      // SSA chain never reads a stale slot (and never stores a raw pointer as a
+      // pending value).
+      auto it = adj_slot_state_.find(value);
+      if (it != adj_slot_state_.end()) {
+        if (it->second.pending != nullptr) {
+          value = it->second.pending;
+        } else {
+          value = load(value);
+          it->second.touched_memory = true;
+        }
+      }
+    }
     if (alloca_->is<AdStackAllocaStmt>()) {
       auto alloca = alloca_->cast<AdStackAllocaStmt>();
       if (is_real(alloca->ret_type.get_element_type())) {
@@ -126,9 +306,13 @@ class MakeAdjoint : public ADTransform {
     } else {
       QD_ASSERT(alloca_->is<AllocaStmt>());
       auto alloca = alloca_->as<AllocaStmt>();
-      auto local_load = insert<LocalLoadStmt>(alloca);
-      local_load->ret_type = alloca->ret_type.ptr_removed();
-      insert<LocalStoreStmt>(alloca, add(local_load, value));
+      if (adjoint_ssa_enabled_) {
+        accumulate_ssa(alloca, value);
+      } else {
+        auto local_load = insert<LocalLoadStmt>(alloca);
+        local_load->ret_type = alloca->ret_type.ptr_removed();
+        insert<LocalStoreStmt>(alloca, add(local_load, value));
+      }
     }
   }
 
@@ -194,8 +378,12 @@ class MakeAdjoint : public ADTransform {
         // zeroed gradients); hard-assert instead so malformed IR surfaces loudly.
         QD_ASSERT(target != nullptr);
         target->insert(std::move(alloca), 0);
+        if (adjoint_ssa_enabled_)
+          adj_slot_home_[adjoint_stmt[stmt]] = target;
       } else {
         alloca_block->insert(std::move(alloca), 0);
+        if (adjoint_ssa_enabled_)
+          adj_slot_home_[adjoint_stmt[stmt]] = alloca_block;
       }
     }
     return adjoint_stmt[stmt];
@@ -211,6 +399,22 @@ class MakeAdjoint : public ADTransform {
   void accumulate_unary_operand_checked(UnaryOpStmt *stmt, Stmt *value) {
     if (NonLinearOps::unary_collections.find(stmt->op_type) != NonLinearOps::unary_collections.end()) {
       std::unordered_set<const Stmt *> visited;
+      // The adjoint-slot read is explicitly allowed ("only stmt->operand,
+      // adjoint(stmt), and constants"). In adjoint-SSA mode that read resolves
+      // to the slot's pending SSA chain, whose history legitimately references
+      // forward statements (consumer contributions like mul(adj(consumer),
+      // consumer->rhs) - exactly what the legacy ring held behind a
+      // LocalLoad). Treat the pending as opaque, like the load it replaces;
+      // only the formula's own direct reads of `stmt` are the hazard.
+      std::unordered_set<const Stmt *> opaque;
+      if (adjoint_ssa_enabled_) {
+        auto slot_it = adjoint_stmt.find(stmt);
+        if (slot_it != adjoint_stmt.end() && slot_it->second != nullptr) {
+          auto st_it = adj_slot_state_.find(slot_it->second);
+          if (st_it != adj_slot_state_.end() && st_it->second.pending != nullptr)
+            opaque.insert(st_it->second.pending);
+        }
+      }
       std::function<void(const Stmt *)> walk = [&](const Stmt *s) {
         if (!s || visited.count(s))
           return;
@@ -220,8 +424,11 @@ class MakeAdjoint : public ADTransform {
                        "must read `stmt->operand` (adstack-backed) instead - see the tan/tanh/exp branches "
                        "for the recompute pattern.",
                        unary_op_type_name(stmt->op_type));
-        for (auto *op : s->get_operands())
+        for (auto *op : s->get_operands()) {
+          if (opaque.count(op))
+            continue;
           walk(op);
+        }
       };
       walk(value);
     }
@@ -341,8 +548,8 @@ class MakeAdjoint : public ADTransform {
   void visit(TernaryOpStmt *stmt) override {
     QD_ASSERT(stmt->op_type == TernaryOpType::select);
     auto zero = insert_const_for_grad(stmt->ret_type, stmt, 0);
-    accumulate(stmt->op2, insert<TernaryOpStmt>(TernaryOpType::select, stmt->op1, load(adjoint(stmt)), zero));
-    accumulate(stmt->op3, insert<TernaryOpStmt>(TernaryOpType::select, stmt->op1, zero, load(adjoint(stmt))));
+    accumulate(stmt->op2, insert<TernaryOpStmt>(TernaryOpType::select, stmt->op1, load_adjoint_value(stmt), zero));
+    accumulate(stmt->op3, insert<TernaryOpStmt>(TernaryOpType::select, stmt->op1, zero, load_adjoint_value(stmt)));
   }
 
   void visit(IfStmt *if_stmt) override {
@@ -794,7 +1001,7 @@ class MakeAdjoint : public ADTransform {
   void visit(LocalLoadStmt *stmt) override {
     // QD_ASSERT(!needs_grad(stmt->ret_type));
     if (is_real(stmt->ret_type.get_element_type()))
-      accumulate(stmt->src, load(adjoint(stmt)));
+      accumulate(stmt->src, load_adjoint_value(stmt));
   }
 
   // Equivalent to AdStackPushStmt when no stack is needed
@@ -805,7 +1012,7 @@ class MakeAdjoint : public ADTransform {
     // here is unreliable - store-to-load forwarding + DCE remove init stores,
     // making per-iteration temporaries look read-first (false positives on
     // e.g. _small_cholesky_factorize_solve_block).
-    accumulate(stmt->val, load(adjoint(stmt->dest)));
+    accumulate(stmt->val, load_adjoint_value(stmt->dest));
 
     // Clear the adjoint of the dest after local store, because LocalStoreStmt overwrites the dest:
     // 1. If the alloca is inside a loop, the adjoint of this alloca for this iteration must be cleared once the
@@ -813,15 +1020,39 @@ class MakeAdjoint : public ADTransform {
     // 2. If the alloca serves as the dest of multiple LocalStoreStmts, only the last LocalStoreStmt counts.
     auto dest_type = stmt->dest->ret_type.ptr_removed();
     if (is_real(dest_type.get_element_type())) {
-      auto dtype = dest_type;
-      auto zero = insert_const_for_grad(dtype, stmt, 0);
-      insert<LocalStoreStmt>(adjoint(stmt->dest), zero);
+      bool cleared_via_ssa = false;
+      if (adjoint_ssa_enabled_) {
+        auto it = adjoint_stmt.find(stmt->dest);
+        if (it != adjoint_stmt.end() && it->second != nullptr && it->second->is<AllocaStmt>()) {
+          auto *slot = it->second;
+          auto &st = adj_slot_state_[slot];
+          if (st.escaped) {
+            // External (MatrixPtr) readers must observe the reset through memory.
+            materialize_adj_slot(slot);
+            auto zero_esc = insert_const_for_grad(dest_type, stmt, 0);
+            insert<LocalStoreStmt>(slot, zero_esc);
+            st.touched_memory = true;
+          } else {
+            // Pure-SSA kill: readers go through load_adjoint_value() (pending), and the
+            // slot's alloca-position zero-init already re-zeroes it for the next
+            // execution of its home block.
+            st.pending = insert_const_for_grad(dest_type, stmt, 0);
+            st.def_block = current_block;
+          }
+          cleared_via_ssa = true;
+        }
+      }
+      if (!cleared_via_ssa) {
+        auto dtype = dest_type;
+        auto zero = insert_const_for_grad(dtype, stmt, 0);
+        insert<LocalStoreStmt>(adjoint(stmt->dest), zero);
+      }
     }
   }
 
   void visit(AdStackLoadTopStmt *stmt) override {
     if (is_real(stmt->ret_type.get_element_type()))
-      insert<AdStackAccAdjointStmt>(stmt->stack, load(adjoint(stmt)));
+      insert<AdStackAccAdjointStmt>(stmt->stack, load_adjoint_value(stmt));
   }
 
   void visit(AdStackPushStmt *stmt) override {
@@ -866,7 +1097,7 @@ class MakeAdjoint : public ADTransform {
           adj_ptr->ret_type = stmt->src->ret_type;
           adj_ptr->ret_type.set_is_pointer(true);
         }
-        insert<AtomicOpStmt>(AtomicOpType::add, adj_ptr, load(adjoint(stmt)));
+        insert<AtomicOpStmt>(AtomicOpType::add, adj_ptr, load_adjoint_value(stmt));
       }
       return;
     }
@@ -898,7 +1129,7 @@ class MakeAdjoint : public ADTransform {
       if (is_ptr_offset) {
         adj_ptr = insert<MatrixPtrStmt>(adj_ptr, stmt->src->as<MatrixPtrStmt>()->offset);
       }
-      insert<AtomicOpStmt>(AtomicOpType::add, adj_ptr, load(adjoint(stmt)));
+      insert<AtomicOpStmt>(AtomicOpType::add, adj_ptr, load_adjoint_value(stmt));
       return;
     }
   }
@@ -1079,7 +1310,7 @@ class MakeAdjoint : public ADTransform {
       std::vector<Stmt *> values;
       for (int i = 0; i < num_elements; i++) {
         if (i == offset) {
-          values.push_back(load(adjoint(stmt)));
+          values.push_back(load_adjoint_value(stmt));
         } else {
           values.push_back(zero);
         }
@@ -1112,7 +1343,7 @@ class MakeAdjoint : public ADTransform {
       int num_elements = tensor_type->get_num_elements();
 
       auto zero = insert_const_for_grad(prim_dtype, stmt, 0);
-      auto stmt_adj = load(adjoint(stmt));
+      auto stmt_adj = load_adjoint_value(stmt);
 
       std::vector<Stmt *> zero_values(num_elements, zero);
       std::vector<Stmt *> stmt_adj_values(num_elements, stmt_adj);
@@ -1147,6 +1378,27 @@ class MakeAdjoint : public ADTransform {
 
   void visit(MatrixInitStmt *stmt) override {
     auto adjoint_ptr = adjoint(stmt);
+
+    // Only escape-mark MatrixInits with at least one non-constant lane: a pure
+    // constant broadcast (the [1,1,1]/[2,2,2] splats the frontend makes for
+    // scalar literals) has a meaningless adjoint - accumulating into it
+    // happens (mul's coefficient path) but nothing can ever read it back, so
+    // keeping such slots memory-coherent only produces dead stores.
+    bool all_const = true;
+    for (auto *v : stmt->values) {
+      if (v != nullptr && !v->is<ConstStmt>()) {
+        all_const = false;
+        break;
+      }
+    }
+    if (adjoint_ssa_enabled_ && !all_const && adjoint_ptr != nullptr && adjoint_ptr->is<AllocaStmt>()) {
+      // Address escape: the per-lane MatrixPtrs below read the slot through
+      // memory, so flush any pending SSA value and keep the slot
+      // memory-coherent for every later accumulate.
+      auto &st = adj_slot_state_[adjoint_ptr];
+      st.escaped = true;
+      materialize_adj_slot(adjoint_ptr);
+    }
 
     auto tensor_type = stmt->ret_type->as<TensorType>();
     int num_elements = tensor_type->get_num_elements();

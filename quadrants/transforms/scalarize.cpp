@@ -65,6 +65,21 @@ bool vector_adstack_enabled() {
 }
 
 // The exempt class: 1-D TensorType of 3 or 4 f32 lanes.
+// Adjoint-scatter-collapse (QD_ADJOINT_SSA): whole-tensor compares of the
+// exempt vec class (1-D Tensor[3|4] x f32, e.g. make_adjoint's max-adjoint
+// cmp_lt mask and the dynamic-scatter cmp_eq mask when its operands are
+// f32-laned) survive scalarize as ONE tensor cmp, and the exempt select
+// accepts such a tensor-cmp cond directly (codegen lowers it to a vector
+// select with an <n x i1> cond). Default OFF; measured together with
+// QD_ADJOINT_SSA.
+bool adj_scatter_cmp_exempt_enabled() {
+  static const bool enabled = [] {
+    const char *env = std::getenv("QD_ADJOINT_SSA");
+    return env != nullptr && std::string(env) == "1" && vec_exempt_enabled();
+  }();
+  return enabled;
+}
+
 bool is_exempt_vec_type(const DataType &dt) {
   if (!vec_exempt_enabled())
     return false;
@@ -87,6 +102,15 @@ bool is_vector_adstack_dtype(const DataType &dt) {
 }
 
 bool is_exempt_vec_value_stmt(Stmt *stmt) {
+  // adj-scatter-collapse: compares are judged by their OPERANDS (the result is
+  // a Tensor[n] u1, outside the f32 exempt typing), so the ret-type guard
+  // below must not reject them up front.
+  if (auto *bin_early = stmt->cast<BinaryOpStmt>()) {
+    if (is_comparison(bin_early->op_type)) {
+      return adj_scatter_cmp_exempt_enabled() && is_exempt_vec_type(bin_early->lhs->ret_type) &&
+             is_exempt_vec_type(bin_early->rhs->ret_type);
+    }
+  }
   if (!is_exempt_vec_type(stmt->ret_type))
     return false;
   if (auto *un = stmt->cast<UnaryOpStmt>()) {
@@ -121,7 +145,16 @@ bool is_exempt_vec_value_stmt(Stmt *stmt) {
     // per-lane compares (re-assembled as an <n x i1> at codegen). Anything
     // else falls back to per-lane scalarization.
     auto cond_dt = tern->op1->ret_type.ptr_removed();
-    return cond_dt->is<PrimitiveType>() || tern->op1->is<MatrixInitStmt>();
+    if (cond_dt->is<PrimitiveType>() || tern->op1->is<MatrixInitStmt>())
+      return true;
+    // adj-scatter-collapse: cond is an exempt tensor compare (Tensor[3|4] u1).
+    if (adj_scatter_cmp_exempt_enabled() && tern->op1->is<BinaryOpStmt>()) {
+      auto *cond_bin = tern->op1->cast<BinaryOpStmt>();
+      if (is_comparison(cond_bin->op_type) && is_exempt_vec_type(cond_bin->lhs->ret_type) &&
+          is_exempt_vec_type(cond_bin->rhs->ret_type))
+        return true;
+    }
+    return false;
   }
   return false;
 }

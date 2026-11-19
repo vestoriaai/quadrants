@@ -562,7 +562,10 @@ class ADTransform : public IRVisitor {
     // do nothing
   }
 
-  Stmt *load(Stmt *alloc) {
+  // Virtual so MakeAdjoint (adjoint-SSA mode) can forward reads of adjoint
+  // slots to their pending SSA value instead of stale memory - every formula
+  // helper (mul/div/sel/negate/...) routes its operand reads through here.
+  virtual Stmt *load(Stmt *alloc) {
     QD_ASSERT(alloc != nullptr);
     if (alloc->is<AllocaStmt>() || alloc->is<MatrixPtrStmt>()) {
       return insert<LocalLoadStmt>(alloc);

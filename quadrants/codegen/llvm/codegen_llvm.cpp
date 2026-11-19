@@ -966,6 +966,13 @@ void TaskCodeGenLLVM::visit(TernaryOpStmt *stmt) {
         assembled = builder->CreateInsertElement(assembled, to_i1(lane), i);
       }
       cond = assembled;
+    } else if (cond->getType()->isVectorTy()) {
+      // adj-scatter-collapse: the cond is an exempt tensor compare (one
+      // vectorized cmp_eq/cmp_lt on the f32 vec class) - already an
+      // <width x i1>; use it directly.
+      auto *fvt = llvm::cast<llvm::FixedVectorType>(cond->getType());
+      QD_ASSERT_INFO(fvt->getElementType()->isIntegerTy(1) && fvt->getNumElements() == width,
+                     "vec-exempt select: vector cond of unexpected shape");
     } else {
       QD_ASSERT_INFO(false, "vec-exempt select: unsupported cond LLVM type {}",
                      quadrants::lang::data_type_name(stmt->op1->ret_type));

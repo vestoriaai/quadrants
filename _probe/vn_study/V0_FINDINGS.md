@@ -121,3 +121,56 @@ env-off 不触发: 六算术在 env-off 全部拆成 MatrixInit, store 走 per-l
 
 **工程**: 离线 cache key 仍不含 env(双臂间必清 `~/.cache/quadrants`, 本刀两次再证);
 建议 env 入 key。构建: 移植树+直跑 pip wheel(build.py A29 stamp 会核销移植树, misc/build_direct.sh 绕开)。
+
+## S1 刀 (perf/adj-scatter-collapse, 2026-11-19): make_adjoint 散射/累加器链塌缩 — 主门达成 292→132
+
+**S0 定案 (本刀的语义基石)**: TaskCodeGenLLVM::visit(AllocaStmt) 在 **alloca 语句位置** 发射零初始化存
+(scalar 分支无条件 codegen_llvm.cpp:228-231; tensor 分支在 vector-adstack env 下 :215-225)。反向 IB 的
+17 个邻接槽 alloca 位于 reversed 循环体内 → **每次迭代入口重清零**: 环的 base-load 恒读 0(省 load/add),
+同块内消费的 store 全死(下迭代重清)。这就是无显式零存但梯度正确的机制(数值模拟仲裁过: 按字面
+carried 语义模拟得错误梯度 → 定位到 codegen 零存机制)。
+**上游对表 (fork-base bfa7d10f1 taichi/transforms/auto_diff.cpp)**: 动态 MatrixPtr 散射 (cmp_eq
+mask+splat+select) 与 accumulate (local_load+add+local_store 整张量) 与我们**逐字同源** — 上游无更好
+IR 形态; 塌缩是我们的增量。残余 292 构成: local_load 69 + local_store 38 + op_add 37 = 144 环类;
+alloca 37; 散射机器 ~20; 语义 IO/recompute 其余。
+
+**S1 实现 (QD_ADJOINT_SSA=1, 默认关, CPU-only 约定, 与 VEC_EXEMPT+VECTOR_ADSTACK 同开测量)**:
+1. **pending-SSA 累加器** (make_adjoint.cpp): accumulate() 对邻接槽建 pending SSA 链替代 per-贡献
+   load/add/store 环。首触 base=0 (IB 零存机制); 读点全转发 (ADTransform::load 变虚 + MakeAdjoint 覆写
+   为 pending 感知 — 一处修全公式路径, 包括 mul(adjoint(x),...) helper 内部读); **惰性物化**: 仅当
+   pending def 不支配使用点 (block_dominates 沿 block 祖先链) 才落存入 def 块尾 — 跨块读/循环回边/
+   地址逃逸 (MatrixInit per-lane MatrixPtr) 三类; visit(LocalStoreStmt) 清零 → pending=0 常量 (escaped
+   槽才物理存)。全常量 MatrixInit ([1,1,1]/[2,2,2] 字面量广播) 的邻接不逃逸标记 (无意义梯度, 死存)。
+2. **cmp 豁免** (scalarize.cpp+codegen): f32[3|4] 整张量 cmp 进入豁免 (谓词头部按操作数判, cmp 的 u1
+   张量 ret 不再被 f32-only 头闸拒); exempt select 接受张量 cmp cond (codegen 新增 <width x i1> 直通
+   分支)。max-邻接 mask 的 15-stmt remat park (scalarize 逐 lane 拆 cmp 的产物) 整体塌缩为 1 条张量
+   cmp_lt。i32 scatter-mask cmp 未豁免 (需 i32 向量 typing, 面大不本刀)。
+3. **公式检查器适配**: accumulate_unary_operand_checked 对 adjoint(stmt) 的 pending 视为不透明 (旧代码
+   同样的 fwd 引用藏在 LocalLoad 后; 检查器语义只禁公式自身直读 stmt)。
+4. **构建修复**: Apple clang 21 无条件打 probe-stack="__chkstk_darwin" (任何 -fno-* 都去不掉) →
+   LLVM 22.1.0 ORC JIT 拒收; runtime_module CMake 增加 strip_probe_stack.sh 后处理链 (llvm-dis→sed→
+   llvm-as 剥属性), 修死新配置构建 (移植树旧 .bc 无此属性故幸存)。
+
+**验收 (最终 wheel, 61c5f1aea 基线)**:
+- a env-off 逐位✓: vec3 grad sha 8ef201f1…bf20 = 台账三臂锚逐字; mujoqo humanoid T=3 nw=8 qvel
+  d0b503415e3859d37d6446a5 + ctrl ff7e87d8e1215431c5feb175 = 台账逐字 (norm 3.9262099266052246)。
+- b env-on 数值✓: **ssa 臂梯度与 vad 臂逐位相同** (sha ead755c5…, max|Δ|=0.0 — 塌缩对梯度逐位中性);
+  vs off max_rel 9.9e-08 = 1 ULP (第二类容差, 与 vadstack 线同签名)。
+- c **主门 t14 536→292→132**: 本刀 2.21×, **累计 4.06×** (预注册 ≤146 ✓ 超额); 全链 t14 总量
+  1065→797→620 (1.72×)。产线核 _flex_face_kinematics 反向 t1: 现树 multiflex/rope fixture 三臂
+  11698=11698=11698 (vadstack 线的 8796 在现树不复现 = fixture/协议漂移类, A/B 内比有效; 该核
+  regime-1 标量, 对本刀 env 结构性不敏感 — 如实)。
+- d test_return 46/46 双臂✓。
+- e 快层: env-off 11P✓零回归; env-on 9/11 (2 个 FD 仅逐位锚断言失败, 数值门过 — rel=1.413e-03
+  与 vadstack 线 env-on 同值, 签名连续)。
+- f asm 抽查✓: 反向核最终 LLVM 含 fmul/fadd <4 x float> (contract) ×多 + select <4 x i1> 整向量
+  散射; llc -O2 arm64 实际发射 **fmla.4s v1,v2,v0** NEON 4-lane 融合乘加 (.4s 向量指令 19 处)。
+
+**S2 外推**: (1) com_pos_mega 双开: regime-1 前端 99% 标量不变 (结构性上限在 mujoqo 前端重写);
+但 a4 750,924 中的环类 (scalar add 127k + local_load 113k + local_store 26k ≈ 266k/549k a5 ≈ 48%)
+属 make_adjoint 辖区且标量槽同样适用 pending-SSA — 预期反向 IR −30~45% (待 mega CPU 直接量, 挂账);
+(2) 与前端 vec3 化组合: 前端重写把 regime-1 转为 regime-2 后, 本刀+adstack 线的整向量机器全部生效
+  — 组合模型: 前端 vec3 化 (×N 值链合并) × 本刀 (环 3→1, 每邻接槽) × vector adstack (栈机器 3×)。
+
+**未决**: i32 张量 cmp 豁免 (散射 mask 再 −1/点, 需 i32 向量 typing); mega CPU 直接量; mujoqo 前端
+vec3 化 (周级); env 不入 offline cache key (A/B 必清 ~~/cache/quadrants, 本刀再证)。
