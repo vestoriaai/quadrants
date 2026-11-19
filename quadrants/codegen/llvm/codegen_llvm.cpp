@@ -920,6 +920,49 @@ void TaskCodeGenLLVM::visit(BinaryOpStmt *stmt) {
 
 void TaskCodeGenLLVM::visit(TernaryOpStmt *stmt) {
   QD_ASSERT(stmt->op_type == TernaryOpType::select);
+  // V1 vector passthrough (A42-park fix, cont.): an exempt-class select
+  // lowers as a whole-vector select. The cond is either a scalar u1
+  // (make_adjoint zero-init guards, e.g. select(is_first, v, acc + v)) or a
+  // Tensor[n] u1 MatrixInit assembled from per-lane compares by scalarize
+  // (the u1 lanes are outside the f32 exempt typing, so the MatrixInit emits
+  // an LLVM array). LLVM select needs an <n x i1> cond matching the padded
+  // vector width of the f32 operands: splat scalar conds, re-assemble array
+  // lanes (undef-padded to width, same convention as <3> -> <4>). env-off is
+  // inert: codegen_vec_exempt_value_type is constant-false without
+  // QD_SCALARIZE_VEC_EXEMPT=1.
+  if (codegen_vec_exempt_value_type(compile_config, stmt->ret_type.operator->())) {
+    auto *vec_ty = llvm::dyn_cast<llvm::FixedVectorType>(tlctx->get_data_type(stmt->ret_type));
+    QD_ASSERT(vec_ty != nullptr);
+    const auto width = vec_ty->getNumElements();
+    // Normalize a cond lane to i1 with the same semantics as the scalar path
+    // (CreateIsNotNull; C-truthiness float conds take the unordered compare,
+    // ledger A34).
+    auto to_i1 = [&](llvm::Value *v) -> llvm::Value * {
+      if (v->getType()->isIntegerTy(1))
+        return v;
+      if (v->getType()->isFloatingPointTy())
+        return builder->CreateFCmpUNE(v, llvm::ConstantFP::get(v->getType(), 0.0));
+      return builder->CreateIsNotNull(v);
+    };
+    llvm::Value *cond = llvm_val[stmt->op1];
+    if (!cond->getType()->isVectorTy() && !cond->getType()->isArrayTy()) {
+      cond = builder->CreateVectorSplat(width, to_i1(cond));
+    } else if (stmt->op1->is<MatrixInitStmt>() && cond->getType()->isArrayTy()) {
+      const int lanes = (int)stmt->op1->as<MatrixInitStmt>()->values.size();
+      auto *i1_vec_ty = llvm::FixedVectorType::get(llvm::Type::getInt1Ty(*llvm_context), width);
+      llvm::Value *assembled = llvm::UndefValue::get(i1_vec_ty);
+      for (int i = 0; i < std::min(lanes, (int)width); i++) {
+        auto *lane = builder->CreateExtractValue(cond, i);
+        assembled = builder->CreateInsertElement(assembled, to_i1(lane), i);
+      }
+      cond = assembled;
+    } else {
+      QD_ASSERT_INFO(false, "vec-exempt select: unsupported cond LLVM type {}",
+                     quadrants::lang::data_type_name(stmt->op1->ret_type));
+    }
+    llvm_val[stmt] = builder->CreateSelect(cond, llvm_val[stmt->op2], llvm_val[stmt->op3]);
+    return;
+  }
   llvm_val[stmt] =
       builder->CreateSelect(builder->CreateIsNotNull(llvm_val[stmt->op1]), llvm_val[stmt->op2], llvm_val[stmt->op3]);
 }

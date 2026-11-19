@@ -82,3 +82,42 @@ alloca/insertelement/fmul/fadd/splat 常量全部合法); **余 1 个 verifier �
    首跑后 stamp 才自洽; sccache 全量重编 ~13min 可接受。
 3. mujoqo HEAD 已前移 5c7c40e (§七十四 立案): mega 反向核在 tape 内被 `_ad_capture_active`
    让位, 复现 39.7MB 患者需探针内 monkey-patch (mujoqo 零改动)。
+
+## F0 收尾刀 (perf/adj-vec-exempt-fix, 2026-11-19): A42-park 阻点机制定案 + env-on 端到端闭环
+
+**A42-park 悬空机制 (verifier `store <4 x float> %x, <null operand!>` x2)**:
+park 在 `DelayedIRModifier` 里插入 `[tensor alloca][whole-vector LocalStore][MatrixPtr(i)+load 读回]`;
+后续 `GatherScalarizableLocalPointers` 只审查 MatrixPtr 用途 → park 槽(仅常量偏移)被判可拆;
+`ScalarizePointers::visit(AllocaStmt)` 拆成 3 个 f32 alloca 并**擦除原 alloca**, 读回 MatrixPtr 已被改写,
+但 whole-vector store 的 dest 仍指向被擦除语句 → 悬空 → codegen `llvm_val[dest]`=null。
+env-off 不触发: 六算术在 env-off 全部拆成 MatrixInit, store 走 per-lane 路径, park 仅在
+非 MatrixInit tensor 值(前端复合树)时出现。
+
+**修复四件套 (全部 env-off 惰性 — 谓词常假)**:
+1. `GatherScalarizableLocalPointers::visit(LocalStoreStmt)`: exempt 值的 whole-tensor store 目标槽不拆
+   (park 槽存活为 `<4 x float>` alloca + vector store + per-lane GEP 读回)。
+2. `codegen_llvm.cpp visit(TernaryOpStmt)`: exempt select 的 cond 归一 — 标量(u1/i32/f32)→IsNotNull/FCmpUNE
+   后 splat 到 `<4 x i1>`; Tensor[n] bool/int MatrixInit(数组型)→逐 lane extractvalue+归一+insertelement。
+   (裸 `CreateIsNotNull` 打在数组/向量 cond 上 = ICmp 断言崩溃, 第二个阻点。)
+3. 混合链 park: `visit(UnaryOpStmt)`/`visit(BinaryOpStmt)` 的非 MatrixInit tensor 操作数走 A42 park
+   (mujoqo `_flex_face_kinematics` 反向: cast 消费 exempt add → 断言)。
+4. 豁免谓词收紧: 二元要求两侧操作数均 exempt-typed(f32[3|4]) — make_adjoint 会造出
+   "ret=i32 但 lane 值是 f32" 的 MatrixInit(`[0,0,cast(i32)]` 形态), 混元豁免在 codegen 无法定型。
+
+**验收 (最终 wheel)**:
+- a-off 逐位: vec3 探针 grad sha `8ef201f1…bf20` = stage-1 基线 ✓; mujoqo qvel `d0b50341` + ctrl `ff7e87d8` ✓
+- a-on: vec3 max|Δ|=3.05e-05 (rel 9.9e-08 = 1 ULP, FMA 收缩类, §三十二 第二类容差过);
+  mujoqo T=3 放大至 max|Δ| 1.0e-3 (qvel)/1.2e-4, sha 翻转 — 如实非逐位
+- b **未达(如实)**: t14 IR env-on **反而增大**: vec3 反向 536→739 stmts (0.73x), 全链 1065→1301 (0.82x)
+  — adstack per-lane 机器 + load 拆分再装配 + park 插桩 > 六算术塌缩收益。
+  whole-vector store 直存试验(QD_VEC_EXEMPT_KEEP_STORE, 默认关)能把 739→672 但引入
+  反向梯度跨迭代累积错误(rel 132, 未根因, 挂账); ExtractLocalPointers 对未拆槽的 CSE 提升
+  会破支配(已加 env-on 跳过)。≥5× 门在现 IR 架构(scalar adstack/per-lane load split)下不成立。
+- c: test_return 46/46 双臂 ✓
+- e: env 默认关 ✓; 快层 bptt 11P env-off 零回归 ✓; env-on 9/11 — 2 个 FD 测试仅**逐位锚**断言失败
+  (数值门均过: 5.615e-08 ≤ 1e-06 门 18 倍裕度; 1.413e-03 ≤ 2e-03 门) = ULP 放大类签名
+- F2: 豁免扩展 unary neg/floor/ceil/round (LLVM intrinsic 向量直下) — 探针 on/off **逐位全等**
+  (sha 30f36e15…); rsqrt/emit_extra_unary 族(标量 runtime call 名)不入。
+
+**工程**: 离线 cache key 仍不含 env(双臂间必清 `~/.cache/quadrants`, 本刀两次再证);
+建议 env 入 key。构建: 移植树+直跑 pip wheel(build.py A29 stamp 会核销移植树, misc/build_direct.sh 绕开)。

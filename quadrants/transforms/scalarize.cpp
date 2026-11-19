@@ -1,5 +1,6 @@
 #include <variant>
 #include <iostream>
+#include <type_traits>
 #include <vector>
 #include <numeric>
 
@@ -63,13 +64,39 @@ bool is_exempt_vec_type(const DataType &dt) {
 bool is_exempt_vec_value_stmt(Stmt *stmt) {
   if (!is_exempt_vec_type(stmt->ret_type))
     return false;
+  if (auto *un = stmt->cast<UnaryOpStmt>()) {
+    // F2 extension: vector-capable unary ops only — neg lowers to CreateFNeg
+    // and floor/ceil/round to overloaded llvm.* intrinsics, which accept
+    // vector inputs unchanged. Every other unary (rsqrt needs a scalar
+    // constant of tensor type; the emit_extra_unary family calls scalar
+    // runtime functions by name) stays on the per-lane path.
+    return (un->op_type == UnaryOpType::neg || un->op_type == UnaryOpType::floor ||
+            un->op_type == UnaryOpType::ceil || un->op_type == UnaryOpType::round) &&
+           is_exempt_vec_type(un->operand->ret_type);
+  }
   if (auto *bin = stmt->cast<BinaryOpStmt>()) {
-    return bin->op_type == BinaryOpType::add || bin->op_type == BinaryOpType::sub ||
-           bin->op_type == BinaryOpType::mul || bin->op_type == BinaryOpType::div ||
-           bin->op_type == BinaryOpType::min || bin->op_type == BinaryOpType::max;
+    // Operands must themselves be exempt-typed (1-D f32 [3|4]). Mixed
+    // element-type operands occur in real AD IR (make_adjoint materializes
+    // e.g. a Tensor[n] i32-typed MatrixInit carrying f32 lane values —
+    // env-off per-lane scalarization launders the mismatch). Those stay on
+    // the per-lane path; exempting them would lower vector/array mixes the
+    // codegen cannot type.
+    return (bin->op_type == BinaryOpType::add || bin->op_type == BinaryOpType::sub ||
+            bin->op_type == BinaryOpType::mul || bin->op_type == BinaryOpType::div ||
+            bin->op_type == BinaryOpType::min || bin->op_type == BinaryOpType::max) &&
+           is_exempt_vec_type(bin->lhs->ret_type) && is_exempt_vec_type(bin->rhs->ret_type);
   }
   if (auto *tern = stmt->cast<TernaryOpStmt>()) {
-    return tern->op_type == TernaryOpType::select;
+    if (tern->op_type != TernaryOpType::select)
+      return false;
+    if (!is_exempt_vec_type(tern->op2->ret_type) || !is_exempt_vec_type(tern->op3->ret_type))
+      return false;
+    // The cond is either a scalar primitive (make_adjoint zero-init guards,
+    // splatted at codegen) or a Tensor[n] bool/int MatrixInit assembled from
+    // per-lane compares (re-assembled as an <n x i1> at codegen). Anything
+    // else falls back to per-lane scalarization.
+    auto cond_dt = tern->op1->ret_type.ptr_removed();
+    return cond_dt->is<PrimitiveType>() || tern->op1->is<MatrixInitStmt>();
   }
   return false;
 }
@@ -142,6 +169,19 @@ class Scalarize : public BasicStmtVisitor {
     auto dest_dtype = stmt->dest->ret_type.ptr_removed();
     auto val_dtype = stmt->val->ret_type.ptr_removed();
     if (dest_dtype->template is<TensorType>() && val_dtype->template is<TensorType>()) {
+      // V1 vector passthrough: an exempt-class value stored into an exempt
+      // LOCAL tensor slot keeps its whole-vector form — no park, no per-lane
+      // split (codegen: <4 x float> alloca + vector store; the gather pass
+      // keeps such slots un-split). Global stores keep the per-lane path
+      // below: global memory layout is array-typed, a vector store would
+      // write 16B into a 12B [3 x f32] slot. env-off inert (predicate is
+      // constant-false without QD_SCALARIZE_VEC_EXEMPT=1).
+      if constexpr (std::is_same_v<T, LocalStoreStmt>) {
+        if (is_exempt_vec_type(val_dtype) && is_exempt_vec_type(dest_dtype) &&
+            is_exempt_vec_value_stmt(stmt->val) && std::getenv("QD_VEC_EXEMPT_KEEP_STORE") != nullptr) {
+          return;
+        }
+      }
       // Needs scalarize
       auto dest_tensor_type = dest_dtype->template as<TensorType>();
       auto val_tensor_type = val_dtype->template as<TensorType>();
@@ -312,22 +352,34 @@ class Scalarize : public BasicStmtVisitor {
       stmt->replace_all_usages_with(tmp)
   */
   void visit(UnaryOpStmt *stmt) override {
+    // V1 vector passthrough (F2): exempt-class unary ops keep tensor form,
+    // same early return as visit(BinaryOpStmt).
+    if (is_exempt_vec_value_stmt(stmt))
+      return;
     auto operand_dtype = stmt->operand->ret_type.ptr_removed();
     auto stmt_dtype = stmt->ret_type.ptr_removed();
     if (operand_dtype->is<TensorType>()) {
       // Needs scalarize
       auto operand_tensor_type = operand_dtype->as<TensorType>();
 
-      QD_ASSERT(stmt->operand->is<MatrixInitStmt>());
-      auto operand_matrix_init_stmt = stmt->operand->cast<MatrixInitStmt>();
-
-      QD_ASSERT(operand_matrix_init_stmt->values.size() == operand_tensor_type->get_num_elements());
+      // V1 vector passthrough: the operand need not be a MatrixInitStmt — it
+      // can be an exempt-class vector op surviving in tensor form (mixed
+      // chain, e.g. a cast or neg consuming an exempt add). A42-park it and
+      // apply the unary per lane (env-off unchanged: exempt vals only exist
+      // with QD_SCALARIZE_VEC_EXEMPT=1).
+      std::vector<Stmt *> operand_values;
+      if (stmt->operand->is<MatrixInitStmt>()) {
+        operand_values = stmt->operand->cast<MatrixInitStmt>()->values;
+        QD_ASSERT(operand_values.size() == operand_tensor_type->get_num_elements());
+      } else {
+        operand_values = park_tensor_val(stmt->operand, stmt);
+      }
 
       std::vector<Stmt *> matrix_init_values;
       int num_elements = operand_tensor_type->get_num_elements();
       auto primitive_type = stmt_dtype.get_element_type();
       for (size_t i = 0; i < num_elements; i++) {
-        auto unary_stmt = std::make_unique<UnaryOpStmt>(stmt->op_type, operand_matrix_init_stmt->values[i]);
+        auto unary_stmt = std::make_unique<UnaryOpStmt>(stmt->op_type, operand_values[i]);
         if (stmt->is_cast()) {
           unary_stmt->cast_type = stmt->cast_type.get_element_type();
         }
@@ -386,15 +438,23 @@ class Scalarize : public BasicStmtVisitor {
       // irpass::type_check(), we only check for the shape here.
       QD_ASSERT(lhs_dtype->cast<TensorType>()->get_shape() == rhs_dtype->cast<TensorType>()->get_shape());
       // Scalarization for LoadStmt should have already replaced both operands
-      // to MatrixInitStmt.
-      QD_ASSERT(stmt->lhs->is<MatrixInitStmt>());
-      QD_ASSERT(stmt->rhs->is<MatrixInitStmt>());
-
-      auto lhs_matrix_init_stmt = stmt->lhs->cast<MatrixInitStmt>();
-      std::vector<Stmt *> lhs_vals = lhs_matrix_init_stmt->values;
-
-      auto rhs_matrix_init_stmt = stmt->rhs->cast<MatrixInitStmt>();
-      std::vector<Stmt *> rhs_vals = rhs_matrix_init_stmt->values;
+      // to MatrixInitStmt. V1 vector passthrough: with the exemption on, an
+      // operand can instead be an exempt-class vector op surviving in tensor
+      // form (mixed chain, e.g. a non-exempt binary like a compare consuming
+      // an exempt add). A42-park such operands and scalarize per lane.
+      std::vector<Stmt *> lhs_vals;
+      std::vector<Stmt *> rhs_vals;
+      if (stmt->lhs->is<MatrixInitStmt>() && stmt->rhs->is<MatrixInitStmt>()) {
+        lhs_vals = stmt->lhs->cast<MatrixInitStmt>()->values;
+        rhs_vals = stmt->rhs->cast<MatrixInitStmt>()->values;
+      } else {
+        QD_ASSERT(stmt->lhs->ret_type.ptr_removed()->is<TensorType>() &&
+                  stmt->rhs->ret_type.ptr_removed()->is<TensorType>());
+        lhs_vals = stmt->lhs->is<MatrixInitStmt>() ? stmt->lhs->cast<MatrixInitStmt>()->values
+                                                   : park_tensor_val(stmt->lhs, stmt);
+        rhs_vals = stmt->rhs->is<MatrixInitStmt>() ? stmt->rhs->cast<MatrixInitStmt>()->values
+                                                   : park_tensor_val(stmt->rhs, stmt);
+      }
 
       QD_ASSERT(rhs_vals.size() == lhs_vals.size());
 
@@ -1078,12 +1138,34 @@ class GatherScalarizableLocalPointers : public BasicStmtVisitor {
   using BasicStmtVisitor::visit;
 
   std::unordered_map<Stmt *, bool> is_alloca_scalarizable_;
+  // V1 vector passthrough (A42-park fix, perf/adj-vec-exempt-fix): allocas
+  // that must keep tensor storage because a whole-tensor LocalStoreStmt still
+  // targets them. See visit(LocalStoreStmt) below.
+  std::unordered_set<Stmt *> whole_vector_store_slots_;
 
  public:
   void visit(AllocaStmt *stmt) override {
     if (stmt->ret_type.ptr_removed()->is<TensorType>()) {
       QD_ASSERT(is_alloca_scalarizable_.count(stmt) == 0);
       is_alloca_scalarizable_[stmt] = !stmt->is_shared;
+    }
+  }
+
+  // V1 vector passthrough (A42-park fix): scalarize_store_stmt /
+  // park_tensor_val spill an exempt-class tensor value into a temp tensor
+  // alloca with a *whole-vector* LocalStoreStmt (the only IR-level lane
+  // extraction is store-then-MatrixPtr-load-back). Gather only inspects
+  // MatrixPtr uses, so such a park slot looks scalarizable; ScalarizePointers
+  // would then split it into per-element scalar allocas and erase the original
+  // alloca, leaving the parked whole-vector store's dest dangling — codegen
+  // emits `store <4 x float> %x, <null operand!>` and the LLVM verifier kills
+  // the compile (stage-1 terminal blocker). Keep park slots in tensor form:
+  // they lower to a `<4 x float>` alloca + vector store + per-lane GEP
+  // read-back (CPU-10 typing). env-off inert by construction:
+  // is_exempt_vec_type() is constant-false unless QD_SCALARIZE_VEC_EXEMPT=1.
+  void visit(LocalStoreStmt *stmt) override {
+    if (stmt->dest->is<AllocaStmt>() && is_exempt_vec_type(stmt->val->ret_type)) {
+      whole_vector_store_slots_.insert(stmt->dest);
     }
   }
 
@@ -1121,6 +1203,12 @@ class GatherScalarizableLocalPointers : public BasicStmtVisitor {
       if (v) {
         result.insert(k);
       }
+    }
+    // V1 vector passthrough (A42-park fix): drop park slots (see
+    // visit(LocalStoreStmt)). Kept out of is_alloca_scalarizable_ so the
+    // visit(AllocaStmt) double-visit assert cannot observe this side channel.
+    for (auto *stmt : pass.whole_vector_store_slots_) {
+      result.erase(stmt);
     }
     return result;
   }
@@ -1314,6 +1402,17 @@ void ExtractLocalPointers::visit(MatrixPtrStmt *stmt) {
     auto alloca_stmt = stmt->origin->cast<AllocaStmt>();
     auto tensor_type = alloca_stmt->ret_type.ptr_removed()->cast<TensorType>();
     QD_ASSERT(tensor_type != nullptr);
+    // V1 vector passthrough: un-split exempt slots (whole-vector stores and
+    // A42 park slots that ScalarizePointers left in tensor form) keep their
+    // MatrixPtrs in place. The extracted + CSE'd single MatrixPtr inserted
+    // after the alloca does not necessarily dominate later uses in sibling
+    // blocks (make_adjoint reversed loops), which the LLVM verifier rejects
+    // ("Instruction does not dominate all uses"). env-off inert: with the
+    // env unset is_exempt_vec_type is constant-false and every tensor
+    // alloca reachable here has already been split by ScalarizePointers.
+    if (is_exempt_vec_type(alloca_stmt->ret_type)) {
+      return;
+    }
     if (stmt->offset->is<ConstStmt>()) {
       int offset = stmt->offset->cast<ConstStmt>()->val.val_int32();
       if (first_const_.count(offset) == 0) {
