@@ -213,6 +213,16 @@ void TaskCodeGenLLVM::visit(AllocaStmt *stmt) {
       }
     } else {
       llvm_val[stmt] = create_entry_block_alloca(type);
+      // Vector adstack (perf/vector-adstack A1): the scalar branch below zero-initializes every
+      // non-pointer alloca; the TensorType branch historically skipped it because full
+      // scalarization always stores every lane before any read. Whole-tensor loads/stores (and
+      // lane reads of whole-stored exempt slots) can read before the first store - the reverse
+      // pass's adjoint accumulators read the slot on their very first iteration - so under the
+      // vector-adstack env, zero the tensor slot (all lanes incl. the pow2 pad lane) exactly
+      // like the scalar path would. env-off unchanged (predicate constant-false).
+      if (is_vector_adstack_slot_dtype(alloca_type)) {
+        builder->CreateStore(llvm::ConstantAggregateZero::get(type), llvm_val[stmt]);
+      }
     }
   } else {
     llvm_val[stmt] = create_entry_block_alloca(alloca_type);
@@ -1355,6 +1365,11 @@ void TaskCodeGenLLVM::visit(LocalLoadStmt *stmt) {
   // FIXME: get ptr_ty from quadrants instead of llvm.
   llvm::Type *ptr_ty = nullptr;
   auto *val = llvm_val[stmt->src];
+  // Vector adstack diagnostics (perf/vector-adstack A1): a null operand here is
+  // a dangling reference (erased statement) - surface the shape loudly instead
+  // of segfaulting inside LLVM.
+  QD_ASSERT_INFO(val != nullptr, "LocalLoadStmt src has null llvm_val (dangling stmt id {})",
+                 stmt->src->id);
   if (auto *alloc = llvm::dyn_cast<llvm::AllocaInst>(val))
     ptr_ty = alloc->getAllocatedType();
   if (!ptr_ty && stmt->src->element_type().is_pointer()) {
@@ -1365,6 +1380,9 @@ void TaskCodeGenLLVM::visit(LocalLoadStmt *stmt) {
 }
 
 void TaskCodeGenLLVM::visit(LocalStoreStmt *stmt) {
+  QD_ASSERT_INFO(llvm_val[stmt->val] != nullptr && llvm_val[stmt->dest] != nullptr,
+                 "LocalStoreStmt null operand: val id {} -> {}, dest id {} -> {}", stmt->val->id,
+                 llvm_val[stmt->val] != nullptr, stmt->dest->id, llvm_val[stmt->dest] != nullptr);
   builder->CreateStore(llvm_val[stmt->val], llvm_val[stmt->dest]);
 }
 
@@ -2303,7 +2321,12 @@ std::string TaskCodeGenLLVM::init_offloaded_task_function(OffloadedStmt *stmt, s
         alloca->stack_id = static_cast<int>(ad_stack_offsets_.size());
         ad_stack_offsets_.push_back(ad_stack_per_thread_stride_);
         ad_stack_per_thread_stride_ += align_up_8(alloca->size_in_bytes());
-        const bool is_float = alloca->ret_type == PrimitiveType::f32 || alloca->ret_type == PrimitiveType::f64;
+        const bool is_float = alloca->ret_type == PrimitiveType::f32 || alloca->ret_type == PrimitiveType::f64 ||
+                              // Vector adstack (perf/vector-adstack A1): exempt-class tensor slots hold f32
+                              // lanes; classify with the float heap (same predicate as visit(AdStackAllocaStmt)
+                              // and statements.h's is_vector_adstack_slot_dtype so the published metadata,
+                              // base routing, and stride accounting agree).
+                              is_vector_adstack_slot_dtype(alloca->dt);
         if (is_float) {
           ad_stack_per_thread_stride_float_ += align_up_8(alloca->size_in_bytes());
         } else {
@@ -3130,7 +3153,10 @@ void TaskCodeGenLLVM::visit(AdStackAllocaStmt *stmt) {
   // every push / load-top / load-top-adj / pop site recomputes the base as `heap_float + row_id_var * stride_float +
   // float_offset` at use time. Threads that never reach the LCA never claim a row and never reach a push / load-top by
   // definition of the LCA, so the unclaimed UINT32_MAX `row_id_var` is observed only at sites that do not execute.
-  const bool is_float = stmt->ret_type == PrimitiveType::f32 || stmt->ret_type == PrimitiveType::f64;
+  const bool is_float = stmt->ret_type == PrimitiveType::f32 || stmt->ret_type == PrimitiveType::f64 ||
+                        // Vector adstack (perf/vector-adstack A1): exempt-class tensor slots ride the float
+                        // heap (mirrors the pre-scan classification so offsets/strides agree).
+                        is_vector_adstack_slot_dtype(stmt->dt);
   if (is_float && ad_stack_static_bound_expr_.has_value()) {
     ad_stack_lazy_float_allocas_.insert(stmt);
     if (compile_config.debug) {
@@ -3321,8 +3347,35 @@ void TaskCodeGenLLVM::visit(AdStackPushStmt *stmt) {
 }
 
 void TaskCodeGenLLVM::visit(AdStackLoadTopStmt *stmt) {
-  QD_ASSERT(stmt->return_ptr == false);
   auto stack = stmt->stack->as<AdStackAllocaStmt>();
+  // Vector adstack (perf/vector-adstack A1): `return_ptr == true` is emitted by
+  // ReplaceLocalVarWithStacks::visit(MatrixPtrStmt) when the kernel subscripts a
+  // stack-backed tensor per lane (`c[j]`). Return the typed top-slot pointer
+  // itself; the downstream MatrixPtrStmt GEPs the lane out of the (padded)
+  // vector pointer. Only the exempt vector-adstack class reaches here - every
+  // other tensor stack was split by scalarize, and scalar stacks never take
+  // this form.
+  if (stmt->return_ptr) {
+    QD_ASSERT_INFO(is_vector_adstack_slot_dtype(stack->dt),
+                   "AdStackLoadTopStmt(return_ptr=true) reached CPU codegen on a non-vector-adstack stack; "
+                   "scalarize should have split it (real_matrix_scalarize=True).");
+    llvm::Value *primal_ptr;
+    if (compile_config.debug) {
+      primal_ptr = call("stack_top_primal", get_ad_stack_base_llvm(stack),
+                        tlctx->get_constant(stack->element_size_in_bytes()));
+    } else if (is_compile_time_single_slot(stack)) {
+      primal_ptr = emit_ad_stack_single_slot_ptr(stack, /*adjoint_offset_bytes=*/0);
+    } else {
+      auto *i64ty = llvm::Type::getInt64Ty(*llvm_context);
+      llvm::Value *count_alloca = ensure_ad_stack_count_alloca_llvm(stack);
+      llvm::Value *count = builder->CreateLoad(i64ty, count_alloca);
+      primal_ptr = emit_ad_stack_top_slot_ptr(stack, count, /*adjoint_offset_bytes=*/0);
+    }
+    auto primal_ty = tlctx->get_data_type(stmt->ret_type.ptr_removed());
+    primal_ptr = builder->CreateBitCast(primal_ptr, llvm::PointerType::get(primal_ty, 0));
+    llvm_val[stmt] = primal_ptr;
+    return;
+  }
   if (compile_config.debug) {
     auto primal_ptr =
         call("stack_top_primal", get_ad_stack_base_llvm(stack), tlctx->get_constant(stack->element_size_in_bytes()));
@@ -3386,7 +3439,9 @@ void TaskCodeGenLLVM::visit(AdStackAccAdjointStmt *stmt) {
   auto adjoint_ty = tlctx->get_data_type(stack->ret_type);
   adjoint_ptr = builder->CreateBitCast(adjoint_ptr, llvm::PointerType::get(adjoint_ty, 0));
   auto old_val = builder->CreateLoad(adjoint_ty, adjoint_ptr);
-  QD_ASSERT(is_real(stmt->v->ret_type));
+  // Vector adstack (perf/vector-adstack A1): a whole-tensor v accumulates with
+  // one vector fadd (is_real on the element type covers the TensorType case).
+  QD_ASSERT(is_real(stmt->v->ret_type.get_element_type()));
   auto new_val = builder->CreateFAdd(old_val, llvm_val[stmt->v]);
   builder->CreateStore(new_val, adjoint_ptr);
 }

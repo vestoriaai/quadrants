@@ -9,6 +9,8 @@
 #include "quadrants/ir/mesh.h"
 
 #include <optional>
+#include <cstdlib>
+#include <string>
 
 namespace quadrants::lang {
 
@@ -1700,6 +1702,64 @@ class InternalFuncStmt : public Stmt {
 };
 
 /**
+ * Vector adstack (perf/vector-adstack A1): when QD_VECTOR_ADSTACK=1 (requires
+ * QD_SCALARIZE_VEC_EXEMPT=1), an adstack whose element dtype is a 1-D
+ * Tensor[3|4] x f32 keeps its whole-tensor slot through scalarize, and CPU LLVM
+ * codegen types that slot as the CPU-10 pow2-padded vector (<4 x float> for
+ * n=3). The padded LLVM store is 16 bytes wide, so the runtime slot layout
+ * (entry = primal + adjoint, stride = 2 * element size, memset on push, runtime
+ * helper `stack_push/stack_top_primal` pointer math) must size the element by
+ * the LLVM type, not by `data_type_size` (12 for f32[3]) - otherwise the 16B
+ * vector store overruns the 12B primal slot into the adjoint slice. Every
+ * layout consumer (codegen slot math, pre-scan per-thread stride, host-side
+ * `AdStackAllocaInfo::entry_size_bytes`, runtime helpers) derives from
+ * `element_size_in_bytes()` below, so this is the single point of truth.
+ * Mirrors the shape predicate in transforms/scalarize.cpp
+ * (`is_vector_adstack_dtype`) and the typing predicate in
+ * codegen/codegen_utils.h (`codegen_vec_exempt_value_type`); CPU-only by
+ * convention (env must not be set on Metal/SPIR-V arms).
+ */
+inline bool vector_adstack_slot_enabled() {
+  static const bool enabled = [] {
+    const char *env_ad = std::getenv("QD_VECTOR_ADSTACK");
+    const char *env_v1 = std::getenv("QD_SCALARIZE_VEC_EXEMPT");
+    return env_ad != nullptr && std::string(env_ad) == "1" && env_v1 != nullptr &&
+           std::string(env_v1) == "1";
+  }();
+  return enabled;
+}
+
+inline bool is_vector_adstack_slot_dtype(const DataType &dt) {
+  if (!vector_adstack_slot_enabled())
+    return false;
+  auto p = dt.ptr_removed();
+  if (!p->is<TensorType>())
+    return false;
+  auto *tensor = p->cast<TensorType>();
+  if (tensor->get_shape().size() != 1)
+    return false;
+  const int n = tensor->get_num_elements();
+  if (n != 3 && n != 4)
+    return false;
+  return tensor->get_element_type() == PrimitiveType::f32;
+}
+
+// LLVM slot width for an adstack element: `data_type_size` except the
+// vector-adstack class, which pads n=3 up to the pow2 vector lane count
+// (4 * 4B = 16B; n=4 is 16B naturally).
+inline std::size_t adstack_element_llvm_bytes(const DataType &dt) {
+  const std::size_t raw = data_type_size(dt);
+  if (!is_vector_adstack_slot_dtype(dt))
+    return raw;
+  auto *tensor = dt.ptr_removed()->cast<TensorType>();
+  unsigned n = (unsigned)tensor->get_num_elements();
+  unsigned pow2 = 1;
+  while (pow2 < n)
+    pow2 <<= 1;
+  return pow2 * data_type_size(tensor->get_element_type());
+}
+
+/**
  * A local AD-stack.
  */
 class AdStackAllocaStmt : public Stmt {
@@ -1720,7 +1780,10 @@ class AdStackAllocaStmt : public Stmt {
   }
 
   std::size_t element_size_in_bytes() const {
-    return data_type_size(ret_type);
+    // Vector adstack (perf/vector-adstack A1): the LLVM store width (padded
+    // vector), not the raw data_type_size, so slot stride / memset / runtime
+    // pointer math all match the codegen-typed slot.
+    return adstack_element_llvm_bytes(ret_type);
   }
 
   std::size_t entry_size_in_bytes() const {

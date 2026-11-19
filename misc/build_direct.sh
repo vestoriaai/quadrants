@@ -1,6 +1,6 @@
 #!/bin/zsh
 set -e
-cd /Users/mini0/Code/quadrants/wt-vecfix
+cd /Users/mini0/Code/quadrants/wt-vadstack
 export LLVM_DIR=/Users/mini0/.cache/qd-build-cache/llvm-22.1.0-202603120808
 export VULKAN_SDK=/Users/mini0/.cache/qd-build-cache/vulkan-macos-1.4.321.0/macOS
 export MOLTENVK_DIR=$VULKAN_SDK/lib

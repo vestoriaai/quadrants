@@ -4,6 +4,7 @@
 #include <vector>
 #include <numeric>
 
+#include "quadrants/ir/analysis.h"
 #include "quadrants/ir/ir.h"
 #include "quadrants/ir/statements.h"
 #include "quadrants/ir/transforms.h"
@@ -45,6 +46,24 @@ bool vec_exempt_enabled() {
   return enabled;
 }
 
+// Vector adstack (perf/vector-adstack A1): QD_VECTOR_ADSTACK=1 (requires
+// QD_SCALARIZE_VEC_EXEMPT=1) keeps adstacks whose element dtype is in the
+// exempt vec class (1-D Tensor[3|4] x f32) as ONE whole-tensor slot - a single
+// push/pop/load_top/acc_adjoint statement manages the entire vec instead of
+// the per-lane scalar-stack fleet below. The V1 arithmetic exemption is a hard
+// prerequisite: without it the whole-tensor values crossing stack boundaries
+// (push vals, load-top parks) fall into the A42-park/dangling-store shapes the
+// Gather fix only guards under is_exempt_vec_type, so the combined gate is
+// enforced here rather than documented. Default OFF; CPU-only by convention
+// (SPIR-V/Metal have no tensor adstack path - see spirv_codegen's loud abort).
+bool vector_adstack_enabled() {
+  static const bool enabled = [] {
+    const char *env = std::getenv("QD_VECTOR_ADSTACK");
+    return env != nullptr && std::string(env) == "1" && vec_exempt_enabled();
+  }();
+  return enabled;
+}
+
 // The exempt class: 1-D TensorType of 3 or 4 f32 lanes.
 bool is_exempt_vec_type(const DataType &dt) {
   if (!vec_exempt_enabled())
@@ -59,6 +78,12 @@ bool is_exempt_vec_type(const DataType &dt) {
   if (n != 3 && n != 4)
     return false;
   return tensor->get_element_type() == PrimitiveType::f32;
+}
+
+// True when `dt` (an AdStackAllocaStmt::dt) belongs to the vector-adstack
+// exempt class (see vector_adstack_enabled above).
+bool is_vector_adstack_dtype(const DataType &dt) {
+  return vector_adstack_enabled() && is_exempt_vec_type(dt);
 }
 
 bool is_exempt_vec_value_stmt(Stmt *stmt) {
@@ -111,7 +136,32 @@ class Scalarize : public BasicStmtVisitor {
 
   explicit Scalarize(IRNode *node, bool half2_optimization)
       : immediate_modifier_(node), half2_optimization_enabled_(half2_optimization) {
+    // Vector adstack (perf/vector-adstack A1): pre-collect the allocas that
+    // receive at least one whole-tensor exempt store - these are exactly the
+    // slots `GatherScalarizableLocalPointers::whole_vector_store_slots_` will
+    // protect from ScalarizePointers splitting. The whole-load keep in
+    // scalarize_load_stmt may only fire on this set: a load-only exempt alloca
+    // (e.g. BackupSSA shapes with the store DCE'd away - the
+    // _flex_face_kinematics dangling-$338 class) is NOT protected, gets split
+    // with its defining alloca erased, and a kept whole load would reference
+    // the erased statement (codegen null operand). env-off: empty set, no
+    // behavioral change.
+    if (vector_adstack_enabled()) {
+      for (Stmt *s : irpass::analysis::gather_statements(node, [](Stmt *st) {
+             return st->is<LocalStoreStmt>();
+           })) {
+        auto *st = s->as<LocalStoreStmt>();
+        if (st->dest->is<AllocaStmt>() && is_exempt_vec_type(st->dest->ret_type.ptr_removed()) &&
+            is_exempt_vec_type(st->val->ret_type.ptr_removed())) {
+          whole_store_src_allocas_.insert(st->dest);
+        }
+      }
+    }
   }
+
+  // Vector adstack (perf/vector-adstack A1): allocas whose whole-tensor stores
+  // survive (see constructor). Whole loads are kept only on these.
+  std::unordered_set<Stmt *> whole_store_src_allocas_;
 
   // A42-style parking for tensor-typed vals that are not MatrixInitStmt (e.g.
   // an exempt vector-op result consumed by a per-component AdStack / atomic
@@ -185,6 +235,26 @@ class Scalarize : public BasicStmtVisitor {
       // Needs scalarize
       auto dest_tensor_type = dest_dtype->template as<TensorType>();
       auto val_tensor_type = val_dtype->template as<TensorType>();
+
+      // Vector adstack (perf/vector-adstack A1, move-2): a whole-tensor store
+      // into an exempt-class LOCAL tensor alloca stays whole (codegen: one
+      // <4 x float> store). This keeps adjoint accumulators and the
+      // ReplaceLocalVarWithStacks materialization parks in tensor form - the
+      // alloca itself then survives ScalarizePointers via the
+      // whole_vector_store_slots_ protection in Gather, and the matching
+      // whole-tensor load exemption below makes `adj = load adj; add; store
+      // adj` a 3-statement shape instead of a 3-lane split + MatrixInit
+      // reassembly + park + per-lane extract fleet. env-off inert
+      // (vector_adstack_enabled() is constant-false without both envs).
+      // Scope: LOCAL tensor slots only (global memory stays array-typed);
+      // LoadTop parks are covered by the same predicate via their fresh
+      // AllocaStmt.
+      if constexpr (std::is_same_v<T, LocalStoreStmt>) {
+        if (vector_adstack_enabled() && stmt->dest->template is<AllocaStmt>() &&
+            is_exempt_vec_type(dest_dtype) && is_exempt_vec_type(val_dtype)) {
+          return;
+        }
+      }
 
       QD_ASSERT(dest_tensor_type->get_shape() == val_tensor_type->get_shape());
 
@@ -271,6 +341,20 @@ class Scalarize : public BasicStmtVisitor {
   void scalarize_load_stmt(T *stmt) {
     auto src_dtype = stmt->src->ret_type.ptr_removed();
     if (src_dtype->template is<TensorType>()) {
+      // Vector adstack (perf/vector-adstack A1, move-2): a whole-tensor load
+      // directly off an exempt-class LOCAL tensor alloca stays whole (one
+      // <4 x float> load) - pairs with the whole-store keep in
+      // scalarize_store_stmt so adjoint accumulator cycles (`adj = load adj +
+      // grad; store adj`) and park read-backs keep tensor form. Only for
+      // allocas with a surviving whole store (whole_store_src_allocas_,
+      // constructor): load-only allocas stay on the split path or their erased
+      // definition would dangle. Per-lane reads (`LocalLoad(MatrixPtr(alloca,
+      // j))`) have a MatrixPtrStmt src and take the lane path below,
+      // unaffected. env-off inert.
+      if (vector_adstack_enabled() && stmt->src->template is<AllocaStmt>() &&
+          whole_store_src_allocas_.count(stmt->src) > 0 && is_exempt_vec_type(src_dtype)) {
+        return;
+      }
       // Needs scalarize
       auto src_tensor_type = src_dtype->template as<TensorType>();
 
@@ -914,6 +998,14 @@ class Scalarize : public BasicStmtVisitor {
       scalarized_ad_stack_map_[stack] = {stack0, stack1, stack2, stack3}
   */
   void visit(AdStackAllocaStmt *stmt) override {
+    // Vector adstack (perf/vector-adstack A1): exempt-class tensor stacks keep
+    // their whole-tensor slot - one alloca, one push/pop/load per spill site.
+    // Codegen (CPU LLVM) types the slot as the padded LLVM vector; slot byte
+    // sizing comes from AdStackAllocaStmt::element_size_in_bytes which carries
+    // the same padding.
+    if (is_vector_adstack_dtype(stmt->dt)) {
+      return;
+    }
     if (stmt->dt->is<TensorType>()) {
       auto tensor_type = stmt->dt->as<TensorType>();
       auto element_type = tensor_type->get_element_type();
@@ -952,6 +1044,10 @@ class Scalarize : public BasicStmtVisitor {
       AdStackPopStmt(scalarized_ad_stack_map_[stack][3])
   */
   void visit(AdStackPopStmt *stmt) override {
+    // Vector adstack (perf/vector-adstack A1): one pop manages the whole vec.
+    if (is_vector_adstack_dtype(stmt->stack->as<AdStackAllocaStmt>()->dt)) {
+      return;
+    }
     if (stmt->stack->as<AdStackAllocaStmt>()->dt->is<TensorType>()) {
       auto tensor_type = stmt->stack->as<AdStackAllocaStmt>()->dt->as<TensorType>();
       auto num_elements = tensor_type->get_num_elements();
@@ -978,6 +1074,11 @@ class Scalarize : public BasicStmtVisitor {
       AdStackPushStmt(scalarized_ad_stack_map_[stack][3], val->values[3])
   */
   void visit(AdStackPushStmt *stmt) override {
+    // Vector adstack (perf/vector-adstack A1): one push stores the whole vec
+    // (exempt arith val or MatrixInit); no per-lane fleet, no park.
+    if (is_vector_adstack_dtype(stmt->stack->as<AdStackAllocaStmt>()->dt)) {
+      return;
+    }
     if (stmt->stack->as<AdStackAllocaStmt>()->dt->is<TensorType>()) {
       auto tensor_type = stmt->stack->as<AdStackAllocaStmt>()->dt->as<TensorType>();
       auto num_elements = tensor_type->get_num_elements();
@@ -1017,6 +1118,11 @@ class Scalarize : public BasicStmtVisitor {
       replace_all_usages_with(val, matrix_init_stmt)
   */
   void visit(AdStackLoadTopStmt *stmt) override {
+    // Vector adstack (perf/vector-adstack A1): whole-tensor load (or, with
+    // return_ptr=true, the typed slot pointer for downstream lane GEPs).
+    if (is_vector_adstack_dtype(stmt->stack->as<AdStackAllocaStmt>()->dt)) {
+      return;
+    }
     if (stmt->stack->as<AdStackAllocaStmt>()->dt->is<TensorType>()) {
       auto tensor_type = stmt->stack->as<AdStackAllocaStmt>()->dt->as<TensorType>();
       auto num_elements = tensor_type->get_num_elements();
@@ -1057,6 +1163,10 @@ class Scalarize : public BasicStmtVisitor {
       replace_all_usages_with(val, matrix_init_stmt)
   */
   void visit(AdStackLoadTopAdjStmt *stmt) override {
+    // Vector adstack (perf/vector-adstack A1): whole-tensor adjoint load.
+    if (is_vector_adstack_dtype(stmt->stack->as<AdStackAllocaStmt>()->dt)) {
+      return;
+    }
     if (stmt->stack->as<AdStackAllocaStmt>()->dt->is<TensorType>()) {
       auto tensor_type = stmt->stack->as<AdStackAllocaStmt>()->dt->as<TensorType>();
       auto num_elements = tensor_type->get_num_elements();
@@ -1094,6 +1204,11 @@ class Scalarize : public BasicStmtVisitor {
       AdStackAccAdjointStmt(scalarized_ad_stack_map_[stack][3], val->values[3])
   */
   void visit(AdStackAccAdjointStmt *stmt) override {
+    // Vector adstack (perf/vector-adstack A1): one vector fadd accumulates the
+    // whole-vec adjoint into the slot.
+    if (is_vector_adstack_dtype(stmt->stack->as<AdStackAllocaStmt>()->dt)) {
+      return;
+    }
     if (stmt->stack->as<AdStackAllocaStmt>()->dt->is<TensorType>()) {
       auto tensor_type = stmt->stack->as<AdStackAllocaStmt>()->dt->as<TensorType>();
       auto num_elements = tensor_type->get_num_elements();
