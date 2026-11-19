@@ -72,6 +72,26 @@ void auto_diff(IRNode *root, const CompileConfig &config, AutodiffMode autodiff_
         }
         type_check(root, config);
 
+        // Multi-push stack knife (QD_ELIM_MULTIPUSH=1, default off): M0 census showed the surviving multi-push
+        // population is dominated by non-recurrence shapes (statically-covered reads of recomputable pushes).
+        // Per-push remat erases whole stacks; the dead-push-erase sub-transform is separately gated
+        // (QD_ELIM_MULTIPUSH_DEADPUSH=1, default OFF - corrupts gradients under the EXT production population,
+        // see EliminateMultiPushStacks). Stacks reduced to single-push shape are consumed by re-running the
+        // production knife; the pair iterates to a joint fixed point so cascades settle.
+        {
+          const char *mp_env = std::getenv("QD_ELIM_MULTIPUSH");
+          if (mp_env != nullptr && std::string(mp_env) == "1") {
+            for (int mp_iter = 0; mp_iter < 16; mp_iter++) {
+              bool a = eliminate_multipush_ad_stack_pushes(ib);
+              // Production knife consumes stacks reduced to single-push shape (void; runs to its own fixed point).
+              eliminate_recomputable_ad_stack_pushes(ib);
+              if (!a)
+                break;
+            }
+            type_check(root, config);
+          }
+        }
+
         // AD-IR-quality stage-0: demote single-push straight-line stacks back to plain allocas. Stacks whose
         // per-iteration history machinery is provably dead weight (single dynamically-unique push, no conditional
         // re-execution, every load_top dominated by the push) are pure overhead for the reverse kernel - and for

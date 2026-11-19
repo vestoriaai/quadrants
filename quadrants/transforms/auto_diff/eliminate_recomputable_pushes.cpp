@@ -21,6 +21,8 @@ struct ElimCensus {
   std::map<std::string, int> survivor_dtypes;    // "verdict | dtype" -> stacks
   std::map<std::string, int> chain_blockers;     // blocker stmt kind -> count (final pass)
   std::map<std::string, int> eliminated_dtypes;  // dtype -> stacks
+  // M0 multipush profiler aggregation (final fixed-point pass only).
+  std::map<std::string, int> multipush;  // profile dimension=value -> stacks
 
   static std::string stmt_kind(Stmt *s) {
     if (s == nullptr)
@@ -51,6 +53,309 @@ std::string census_globalload_variant(Stmt *blocker, const std::unordered_set<SN
     return "GlobalLoadStmt(mutated-snode)";
   return "GlobalLoadStmt(other)";
 }
+
+// ============================================================================
+// M0 multipush profiler (QD_ELIM_CENSUS=1 only, diagnostic): characterize each surviving multi-body-push stack so the
+// select-remat knife is driven by measured shapes, not guesses. Per stack we record:
+//   shape       loop | branch | straight | mixed - container class of the body pushes
+//               (loop: some push nested under RangeFor/While; branch: pushes under IfStmt branches;
+//                straight: all pushes in one non-loop non-if block; mixed: anything else)
+//   branch_pair yes - the body pushes are exactly 2, one in each branch of a single IfStmt
+//   self_load   yes - some body push value's chain reads a load_top of the SAME stack (loop-carried recurrence)
+//   dead_push   N - same-block pushes with no load_top reading them before the next push overwrites (sub-scheme 3)
+//   consumers   last | init | cover_n | dyn - what the load_tops read (sub-scheme 1 liveness evidence)
+//   recompute   all | partial | none - per-body-push RecomputableChainAnalyzer verdict (with the active EXT config)
+// ============================================================================
+struct MultipushProfiler {
+  static void profile(ElimCensus *census,
+                      Block *ib,
+                      AdStackAllocaStmt *stack,
+                      AdStackPushStmt *init_push,
+                      const std::vector<AdStackPushStmt *> &body_pushes,
+                      const std::vector<AdStackLoadTopStmt *> &load_tops,
+                      const std::unordered_map<Stmt *, int> &preorder,
+                      const RecomputableChainAnalyzer::ExtConfig &ext,
+                      const std::unordered_set<SNode *> &mutated_snodes,
+                      std::unordered_map<Stmt *, bool> &recompute_cache) {
+    auto &agg = census->multipush;
+    auto block_position = [](Stmt *s) -> int {
+      Block *b = s->parent;
+      if (b == nullptr)
+        return -1;
+      for (size_t i = 0; i < b->statements.size(); i++) {
+        if (b->statements[i].get() == s)
+          return static_cast<int>(i);
+      }
+      return -1;
+    };
+    // Container tags per body push.
+    bool any_loop = false, any_branch = false;
+    bool all_same_block = body_pushes.size() >= 2;
+    Block *first_block = body_pushes[0]->parent;
+    for (auto *p : body_pushes) {
+      if (p->parent != first_block)
+        all_same_block = false;
+      for (Block *b = p->parent; b != nullptr && b != ib; b = b->parent_block()) {
+        Stmt *container = b->parent_stmt();
+        if (container == nullptr)
+          break;
+        if (container->is<RangeForStmt>() || container->is<WhileStmt>()) {
+          any_loop = true;
+          break;
+        }
+        if (container->is<IfStmt>()) {
+          any_branch = true;  // keep walking: an if inside a loop is still loop-shaped
+        }
+      }
+    }
+    std::string shape;
+    if (any_loop)
+      shape = "loop";
+    else if (any_branch)
+      shape = "branch";
+    else if (all_same_block)
+      shape = "straight";
+    else
+      shape = "mixed";
+    agg["shape=" + shape] += 1;
+
+    // branch_pair: exactly two pushes, one per branch of one IfStmt.
+    bool branch_pair = false;
+    if (body_pushes.size() == 2) {
+      auto *b0 = body_pushes[0]->parent, *b1 = body_pushes[1]->parent;
+      if (b0 != b1 && b0->parent_stmt() != nullptr && b0->parent_stmt() == b1->parent_stmt() &&
+          b0->parent_stmt()->is<IfStmt>()) {
+        branch_pair = true;
+      }
+    }
+    if (branch_pair)
+      agg["branch_pair=yes"] += 1;
+
+    // self_load: any body push chain reads same-stack load_top.
+    bool self_load = false;
+    for (auto *p : body_pushes) {
+      std::unordered_set<Stmt *> walked;
+      std::function<void(Stmt *)> walk = [&](Stmt *s) {
+        if (self_load || walked.count(s))
+          return;
+        walked.insert(s);
+        if (auto *lt = s->cast<AdStackLoadTopStmt>()) {
+          if (lt->stack == stack) {
+            self_load = true;
+            return;
+          }
+          return;
+        }
+        if (s->is<AdStackAllocaStmt>() || s->is<ArgLoadStmt>() || s->is<ConstStmt>())
+          return;
+        for (auto *op : s->get_operands())
+          if (op != nullptr)
+            walk(op);
+      };
+      walk(p->v);
+      if (self_load)
+        break;
+    }
+    if (self_load)
+      agg["self_load=yes"] += 1;
+
+    // dead_push (same-block group): push i is dead when no load_top sits lexically between push i and push i+1 in
+    // the same block (including loads nested in containers located between them). The interval logic is
+    // container-agnostic: it applies to straight-line blocks and to pushes sharing an if-branch alike.
+    int dead_pushes = 0;
+    if (all_same_block) {
+      std::vector<std::pair<int, AdStackPushStmt *>> ordered;  // (position, push)
+      for (auto *p : body_pushes)
+        ordered.emplace_back(block_position(p), p);
+      std::sort(ordered.begin(), ordered.end());
+      for (size_t i = 0; i < ordered.size(); i++) {
+        int lo = ordered[i].first;
+        int hi = (i + 1 < ordered.size()) ? ordered[i + 1].first : (int)first_block->statements.size();
+        bool read = false;
+        for (auto *lt : load_tops) {
+          if (lt->parent == first_block) {
+            int lp = block_position(lt);
+            if (lp > lo && lp < hi) {
+              read = true;
+              break;
+            }
+          } else {
+            // nested container between lo and hi: conservatively treat as a potential reader
+            for (Block *b = lt->parent; b != nullptr && b != ib; b = b->parent_block()) {
+              Stmt *container = b->parent_stmt();
+              if (container == nullptr || container->parent != first_block)
+                continue;
+              int cp = block_position(container);
+              if (cp > lo && cp < hi) {
+                read = true;
+                break;
+              }
+            }
+          }
+          if (read)
+            break;
+        }
+        if (!read)
+          dead_pushes += 1;
+      }
+      if (dead_pushes > 0)
+        agg["dead_push>0"] += 1;
+      agg["dead_push_total"] += dead_pushes;
+    }
+
+    // consumers: classify what each load_top reads. cover = the push precedes the load at the lowest common ancestor
+    // block (LCA). When a loop or an if sits between the push and the LCA the cover is dynamic (conditional or
+    // per-iteration), so it cannot be treated as straight-line dominance.
+    int read_init = 0, read_covered_single = 0, read_covered_multi = 0, read_uncovered = 0, read_dyn = 0;
+    auto ancestors_of = [&](Stmt *s) {
+      // (block, position within block of the child stmt leading toward s) along the ancestor chain from s upward.
+      std::vector<std::pair<Block *, int>> chain;
+      Stmt *child = s;
+      Block *b = s->parent;
+      while (b != nullptr) {
+        chain.emplace_back(b, block_position(child));
+        Stmt *container = b->parent_stmt();
+        if (container == nullptr)
+          break;
+        child = container;
+        b = container->parent;
+      }
+      return chain;
+    };
+    for (auto *lt : load_tops) {
+      auto lt_chain = ancestors_of(lt);
+      int covered = 0;
+      bool dyn = false;
+      for (auto *p : body_pushes) {
+        // walk push ancestors to the lowest common ancestor block with the load
+        Block *lca = nullptr;
+        int push_pos_at_lca = -1;
+        bool loop_or_if_between = false;
+        for (Block *b = p->parent; b != nullptr; b = b->parent_block()) {
+          for (auto &pr : lt_chain) {
+            if (pr.first == b) {
+              lca = b;
+              Stmt *child = (b == p->parent) ? (Stmt *)p : b->parent_stmt();
+              push_pos_at_lca = block_position(child);
+              for (Block *b2 = p->parent; b2 != nullptr && b2 != b; b2 = b2->parent_block()) {
+                Stmt *c2 = b2->parent_stmt();
+                if (c2 && (c2->is<RangeForStmt>() || c2->is<WhileStmt>() || c2->is<IfStmt>()))
+                  loop_or_if_between = true;
+              }
+              break;
+            }
+          }
+          if (lca != nullptr)
+            break;
+        }
+        if (lca == nullptr) {
+          // push's subtree disjoint from the load's chain at every level: dynamic overlap unknown
+          dyn = true;
+          continue;
+        }
+        int load_pos_at_lca = -1;
+        for (auto &pr : lt_chain) {
+          if (pr.first == lca) {
+            load_pos_at_lca = pr.second;
+            break;
+          }
+        }
+        if (load_pos_at_lca >= 0 && push_pos_at_lca < load_pos_at_lca) {
+          covered += 1;
+          if (loop_or_if_between)
+            dyn = true;
+        }
+      }
+      if (covered == 0) {
+        read_uncovered += 1;  // reads init zero / pre-body top
+      } else if (dyn) {
+        read_dyn += 1;
+      } else if (covered == 1) {
+        read_covered_single += 1;
+      } else {
+        read_covered_multi += 1;
+      }
+    }
+    if (read_init > 0)
+      agg["consumers_has_init_read"] += 1;
+    if (read_dyn > 0)
+      agg["consumers_has_dyn"] += 1;
+    if (read_uncovered == 0 && read_dyn == 0 && read_covered_multi == 0 && read_covered_single > 0)
+      agg["consumers_single_cover_only"] += 1;
+    if (read_covered_single + read_covered_multi > 0 && read_init == 0 && read_dyn == 0)
+      agg["consumers_covered_only"] += 1;
+    // branch_pair cleanliness: every load_top sits after the common IfStmt in the if's own block (reads the join
+    // select), never inside a branch block.
+    if (branch_pair) {
+      auto *if_s = body_pushes[0]->parent->parent_stmt()->cast<IfStmt>();
+      Block *if_block = if_s->parent;
+      int if_pos = block_position(if_s);
+      bool clean = true;
+      for (auto *lt : load_tops) {
+        if (lt->parent == if_s->true_statements.get() || lt->parent == if_s->false_statements.get()) {
+          clean = false;
+          break;
+        }
+        // find lt's ancestor position in if_block (if the if block is on lt's chain)
+        int lt_pos_in_if_block = -1;
+        Stmt *child = lt;
+        for (Block *b = lt->parent; b != nullptr; b = b->parent_block()) {
+          if (b == if_block) {
+            lt_pos_in_if_block = block_position(child);
+            break;
+          }
+          Stmt *container = b->parent_stmt();
+          if (container == nullptr)
+            break;
+          child = container;
+        }
+        if (lt_pos_in_if_block < 0 || lt_pos_in_if_block <= if_pos) {
+          clean = false;
+          break;
+        }
+      }
+      // both pushes must be recomputable for the select-remat
+      int rec_ok = 0;
+      for (auto *p : body_pushes)
+        if (RecomputableChainAnalyzer::is_recomputable(p->v, recompute_cache, mutated_snodes, nullptr, ext))
+          rec_ok += 1;
+      if (clean && rec_ok == 2 && read_init == 0 && read_uncovered == 0)
+        agg["branch_pair_clean"] += 1;
+    }
+
+    // recompute verdict per body push with the active EXT config.
+    int rec_ok = 0, rec_no = 0;
+    for (auto *p : body_pushes) {
+      if (RecomputableChainAnalyzer::is_recomputable(p->v, recompute_cache, mutated_snodes, nullptr, ext))
+        rec_ok += 1;
+      else
+        rec_no += 1;
+    }
+    if (rec_no == 0 && rec_ok > 0)
+      agg["recompute=all"] += 1;
+    else if (rec_ok > 0)
+      agg["recompute=partial"] += 1;
+    else
+      agg["recompute=none"] += 1;
+
+    // npush histogram bucket.
+    agg["npush=" + std::to_string(body_pushes.size())] += 1;
+
+    // Cross-tab: one line per stack combining the actionable dimensions so the reachable groups are countable.
+    std::string consumer_class = "init";
+    if (read_dyn > 0)
+      consumer_class = "dyn";
+    else if (read_init > 0)
+      consumer_class = "initmix";
+    else if (read_covered_multi > 0)
+      consumer_class = "covermix";
+    else if (read_covered_single > 0)
+      consumer_class = "single";
+    agg["combo=" + shape + "|" + std::to_string(body_pushes.size()) + "|self=" + (self_load ? "y" : "n") +
+            "|rec=" + (rec_no == 0 ? "all" : (rec_ok > 0 ? "partial" : "none")) + "|cons=" + consumer_class +
+            "|dead=" + std::to_string(dead_pushes) + (branch_pair ? "|bp" : "")] += 1;
+  }
+};
 
 // Eliminate AdStackAllocaStmts whose pushed value is recomputable from already-stack-backed allocas, kernel args,
 // constants, and loop indices. Runs between `ReplaceLocalVarWithStacks` and `MakeAdjoint`, so the reverse pass is
@@ -108,6 +413,8 @@ class EliminateRecomputableAdStackPushes {
         QD_INFO("[ad-elim-census]   chain_blocker {} x{}", kv.first, kv.second);
       for (const auto &kv : census.eliminated_dtypes)
         QD_INFO("[ad-elim-census]   eliminated_dtype {} x{}", kv.first, kv.second);
+      for (const auto &kv : census.multipush)
+        QD_INFO("[ad-elim-census]   multipush {} x{}", kv.first, kv.second);
     }
   }
 
@@ -162,6 +469,7 @@ class EliminateRecomputableAdStackPushes {
       census->survivor_verdicts.clear();
       census->survivor_dtypes.clear();
       census->chain_blockers.clear();
+      census->multipush.clear();
     }
 
     // SNodes written in the IB; gates `GlobalLoadStmt` chain leaves in `is_recomputable`. The pass body only erases
@@ -229,13 +537,26 @@ class EliminateRecomputableAdStackPushes {
       AdStackPushStmt *init_push = find_init_push(stack);
       AdStackPushStmt *body_push = nullptr;
       std::vector<AdStackPushStmt *> init_pushes;
+      std::vector<AdStackPushStmt *> body_pushes;
       for (auto *p : pushes) {
         if (p == init_push) {
           init_pushes.push_back(p);
         } else {
+          body_pushes.push_back(p);
           if (body_push != nullptr) {
-            if (census != nullptr && census->enabled)
+            // Multi-body-push stack: profile its shape for the select-remat knife (M0), then keep the stack.
+            if (census != nullptr && census->enabled) {
               census->record_survivor("dq_multi_body_push", stack);
+              // Preorder index for position reasoning (shared with the reverse-position guard below).
+              std::unordered_map<Stmt *, int> preorder_mp;
+              {
+                auto all_mp = irpass::analysis::gather_statements(ib, [](Stmt *) { return true; });
+                for (size_t i = 0; i < all_mp.size(); i++)
+                  preorder_mp[all_mp[i]] = static_cast<int>(i);
+              }
+              MultipushProfiler::profile(census, ib, stack, init_push, body_pushes, load_tops, preorder_mp, ext,
+                                         mutated_snodes, recomputable_cache);
+            }
             disqualified = true;
             break;
           }
@@ -636,6 +957,568 @@ class EliminateRecomputableAdStackPushes {
 
 void eliminate_recomputable_ad_stack_pushes(Block *ib) {
   EliminateRecomputableAdStackPushes::run(ib);
+}
+
+// ============================================================================
+// EliminateMultiPushStacks (QD_ELIM_MULTIPUSH=1, default off).
+//
+// M0 census (humanoid full-chain AD, 2026-11-19): every surviving multi-push stack has exactly 2 body pushes, and the
+// dominant shapes are NOT loop-carried recurrences:
+//   - 518 stacks have a DEAD body push (no load_top reads it before the sibling push overwrites the top);
+//   - 582 stacks have all body-push chains recomputable (EXT grammar) with no self-load.
+// The production single-push knife rejects all of these wholesale (dq_multi_body_push), but the recurrence argument
+// behind that guard only holds when a push value reads the same stack's previous top. Without self-load, each
+// load_top reads a statically identifiable push - the nearest straight-line-dominating one (or the init zero for
+// loads before any push, outside all push containers) - and that push's SSA chain can replace the load exactly the
+// way the single-push knife replaces it with the one body push's chain.
+//
+// Two sub-transforms, both iterating inside the pass to fixed point:
+//
+//   A. Per-push remat (full stack elimination). Requirements, per stack S with >= 2 body pushes:
+//        1. no return_ptr / pre-adjoint users (same as production);
+//        2. no self-load (no body-push chain reads a load_top of S) - this is the recurrence guard;
+//        3. no control-flow consumer (bare load_top as IfStmt cond / RangeFor begin|end), same as production;
+//        4. every body push value + the init value pass RecomputableChainAnalyzer under the active EXT config;
+//        5. every load_top L has a static cover: exactly the set of body pushes that straight-line dominate L
+//           (same-block predecessor or ancestor-block predecessor with no loop/if between push and LCA). If any push
+//           covers L only dynamically (loop or if between push and LCA) the observed top is path-dependent and the
+//           stack is rejected. L maps to the LAST straight-line cover; loads with no straight cover map to the init
+//           value, allowed only when L sits outside every container that holds a body push;
+//        6. EXT loop-index scope: each chain LoopIndex leaf's loop must enclose the load it is rewritten at;
+//        7. reverse-position safety: for each chain leaf load_top(T) of each push's chain, no T body push may lie
+//           strictly between the leaf and the max consumer of S's load_tops (same preorder idiom as production).
+//      Action: replace every load_top with its cover push's SSA chain (or init value), erase all pushes + alloca.
+//      MakeAdjoint then generates reverse code for the surviving SSA chains directly (cloned per consumer by
+//      BackupSSA exactly as for the single-push knife).
+//
+//   B. Dead-push erase (traffic reduction fallback for stacks that fail A). For same-block body-push groups, erase
+//      push i when no load_top reads between it and push i+1 (loads in the block or nested in containers positioned
+//      in the interval). The stack keeps its observed top sequence; the erased push's reverse pop disappears with it.
+//      Stacks reduced to a single body push flow into the production knife on its next run (auto_diff.cpp re-invokes
+//      it after this pass).
+// ============================================================================
+namespace {
+
+class EliminateMultiPushStacks {
+ public:
+  // Returns true if any IR change was made.
+  static bool run(Block *ib) {
+    bool any = false;
+    for (int i = 0; i < 1024; i++) {
+      if (!run_one_pass(ib))
+        break;
+      any = true;
+    }
+    return any;
+  }
+
+ private:
+  // Diagnostic sub-gate (default off): QD_ELIM_MULTIPUSH_NOREMAT=1 restricts this pass to dead-push erase only
+  // (used for the arm bisection in the knife's verification; the remat path is the shippable default).
+  static bool remat_disabled() {
+    const char *e = std::getenv("QD_ELIM_MULTIPUSH_NOREMAT");
+    return e != nullptr && std::string(e) == "1";
+  }
+  // Dead-push erase is gated separately (QD_ELIM_MULTIPUSH_DEADPUSH=1, default OFF): on the humanoid EXT=1 arm it
+  // corrupts gradients (t1_restore fd_rel 2.28e16) while every per-push-remat arm stays bit-exact - individually
+  // clean at EXT=0, broken under the EXT production population. Root cause not pinned within the knife budget; the
+  // temporal-reader protection below (no-cover in-scope loads observe the cross-iteration top) is in but not
+  // sufficient. Blocked pending a reverse-unwind-window audit; per-push remat is the shippable path.
+  static bool deadpush_disabled() {
+    const char *e = std::getenv("QD_ELIM_MULTIPUSH_DEADPUSH");
+    return !(e != nullptr && std::string(e) == "1");
+  }
+
+  static AdStackPushStmt *find_init_push_local(AdStackAllocaStmt *stack) {
+    Block *stack_block = stack->parent;
+    if (stack_block == nullptr)
+      return nullptr;
+    bool past_alloca = false;
+    for (auto &owned : stack_block->statements) {
+      Stmt *s = owned.get();
+      if (s == stack) {
+        past_alloca = true;
+        continue;
+      }
+      if (!past_alloca)
+        continue;
+      if (auto *p = s->cast<AdStackPushStmt>()) {
+        if (p->stack == stack)
+          return p;
+      }
+    }
+    return nullptr;
+  }
+
+  static int block_position(Stmt *s) {
+    Block *b = s->parent;
+    if (b == nullptr)
+      return -1;
+    for (size_t i = 0; i < b->statements.size(); i++) {
+      if (b->statements[i].get() == s)
+        return static_cast<int>(i);
+    }
+    return -1;
+  }
+
+  // (block, position of the child stmt leading toward `s` within that block) along the ancestor chain from `s` up.
+  static std::vector<std::pair<Block *, int>> ancestors_of(Stmt *s) {
+    std::vector<std::pair<Block *, int>> chain;
+    Stmt *child = s;
+    Block *b = s->parent;
+    while (b != nullptr) {
+      chain.emplace_back(b, block_position(child));
+      Stmt *container = b->parent_stmt();
+      if (container == nullptr)
+        break;
+      child = container;
+      b = container->parent;
+    }
+    return chain;
+  }
+
+  // Cover relation between a body push and a load_top: locate their lowest common ancestor block, require the push
+  // side to precede the load side there, and require no loop/if container between the push and the LCA (a container
+  // in between makes the cover dynamic - the push may or may not execute before the load).
+  // Returns: 0 = no cover, 1 = straight-line cover, 2 = dynamic-only cover.
+  static int cover_class(AdStackPushStmt *push, AdStackLoadTopStmt *lt) {
+    auto lt_chain = ancestors_of(lt);
+    for (Block *b = push->parent; b != nullptr; b = b->parent_block()) {
+      int load_pos = -1;
+      for (auto &pr : lt_chain) {
+        if (pr.first == b) {
+          load_pos = pr.second;
+          break;
+        }
+      }
+      if (load_pos >= 0) {
+        Stmt *child = (b == push->parent) ? (Stmt *)push : b->parent_stmt();
+        int push_pos = block_position(child);
+        if (push_pos < 0 || push_pos >= load_pos)
+          return 0;
+        for (Block *b2 = push->parent; b2 != nullptr && b2 != b; b2 = b2->parent_block()) {
+          Stmt *c2 = b2->parent_stmt();
+          if (c2 && (c2->is<RangeForStmt>() || c2->is<WhileStmt>() || c2->is<IfStmt>()))
+            return 2;
+        }
+        return 1;
+      }
+    }
+    return 0;
+  }
+
+  // Is `lt` inside any container block that (transitively) contains one of `pushes`? Used to decide whether an
+  // uncovered load can safely read the init zero: allowed only outside all push containers - inside them the top is
+  // the previous dynamic value, an iteration shift we cannot express as SSA.
+  static bool load_inside_push_scope(AdStackLoadTopStmt *lt, const std::vector<AdStackPushStmt *> &pushes) {
+    std::unordered_set<Block *> push_blocks;
+    for (auto *p : pushes) {
+      for (Block *b = p->parent; b != nullptr; b = b->parent_block())
+        push_blocks.insert(b);
+    }
+    for (Block *b = lt->parent; b != nullptr; b = b->parent_block()) {
+      if (push_blocks.count(b))
+        return true;
+    }
+    return false;
+  }
+
+  static bool run_one_pass(Block *ib) {
+    const RecomputableChainAnalyzer::ExtConfig ext = RecomputableChainAnalyzer::ExtConfig::from_env();
+    auto mutated_snodes = RecomputableChainAnalyzer::collect_mutated_snodes(ib);
+    std::vector<AdStackAllocaStmt *> stacks;
+    auto collected = irpass::analysis::gather_statements(ib, [&](Stmt *s) { return s->is<AdStackAllocaStmt>(); });
+    for (auto *s : collected)
+      stacks.push_back(s->as<AdStackAllocaStmt>());
+
+    bool modified = false;
+    std::unordered_map<Stmt *, bool> recompute_cache;
+
+    for (auto *stack : stacks) {
+      std::vector<AdStackPushStmt *> pushes;
+      std::vector<AdStackLoadTopStmt *> load_tops;
+      bool disqualified = false;
+      auto users = irpass::analysis::gather_statements(ib, [&](Stmt *s) {
+        if (auto *p = s->cast<AdStackPushStmt>())
+          return p->stack == stack;
+        if (auto *lt = s->cast<AdStackLoadTopStmt>())
+          return lt->stack == stack;
+        if (auto *po = s->cast<AdStackPopStmt>())
+          return po->stack == stack;
+        if (auto *aa = s->cast<AdStackAccAdjointStmt>())
+          return aa->stack == stack;
+        if (auto *la = s->cast<AdStackLoadTopAdjStmt>())
+          return la->stack == stack;
+        return false;
+      });
+      for (auto *user : users) {
+        if (auto *p = user->cast<AdStackPushStmt>()) {
+          pushes.push_back(p);
+        } else if (auto *lt = user->cast<AdStackLoadTopStmt>()) {
+          if (lt->return_ptr) {
+            disqualified = true;
+            break;
+          }
+          load_tops.push_back(lt);
+        } else if (user->is<AdStackPopStmt>() || user->is<AdStackAccAdjointStmt>() ||
+                   user->is<AdStackLoadTopAdjStmt>()) {
+          disqualified = true;
+          break;
+        }
+      }
+      if (disqualified || pushes.empty())
+        continue;
+
+      AdStackPushStmt *init_push = find_init_push_local(stack);
+      std::vector<AdStackPushStmt *> body_pushes;
+      for (auto *p : pushes) {
+        if (p != init_push)
+          body_pushes.push_back(p);
+      }
+      if (body_pushes.size() < 2)
+        continue;  // production knife domain
+
+      // Preorder index over the IB for cross-container ordering (document order). No IR mutation happens until the
+      // end of this stack's processing, so a per-stack build is consistent.
+      std::unordered_map<Stmt *, int> preorder;
+      {
+        auto all = irpass::analysis::gather_statements(ib, [](Stmt *) { return true; });
+        preorder.reserve(all.size());
+        for (size_t i = 0; i < all.size(); i++)
+          preorder[all[i]] = static_cast<int>(i);
+      }
+      auto preorder_of = [&](Stmt *s) -> int {
+        auto it = preorder.find(s);
+        return it == preorder.end() ? -1 : it->second;
+      };
+
+      // Self-load: any body-push chain reading the same stack is a recurrence - the multi-push shape is then
+      // genuinely history-carrying (each iteration's push depends on the previous) and the stack stays.
+      bool is_self_loaded = false;
+      for (auto *p : body_pushes) {
+        std::unordered_set<Stmt *> walked;
+        std::function<void(Stmt *)> walk = [&](Stmt *s) {
+          if (is_self_loaded || walked.count(s))
+            return;
+          walked.insert(s);
+          if (auto *lt = s->cast<AdStackLoadTopStmt>()) {
+            if (lt->stack == stack) {
+              is_self_loaded = true;
+              return;
+            }
+            return;
+          }
+          if (s->is<AdStackAllocaStmt>() || s->is<ArgLoadStmt>() || s->is<ConstStmt>())
+            return;
+          for (auto *op : s->get_operands())
+            if (op != nullptr)
+              walk(op);
+        };
+        walk(p->v);
+        if (is_self_loaded)
+          break;
+      }
+      if (is_self_loaded) {
+        modified |= try_dead_push_erase(ib, body_pushes, load_tops, preorder_of);
+        continue;
+      }
+
+      // Control-flow consumers (bare cond / loop-bound loads) - same guard as the production knife.
+      bool has_control_flow_consumer = false;
+      std::function<void(Block *)> walk_block = [&](Block *b) {
+        if (has_control_flow_consumer)
+          return;
+        for (auto &owned : b->statements) {
+          Stmt *s = owned.get();
+          if (auto *if_s = s->cast<IfStmt>()) {
+            for (auto *lt : load_tops)
+              if (if_s->cond == lt) {
+                has_control_flow_consumer = true;
+                return;
+              }
+            if (if_s->true_statements)
+              walk_block(if_s->true_statements.get());
+            if (has_control_flow_consumer)
+              return;
+            if (if_s->false_statements)
+              walk_block(if_s->false_statements.get());
+          } else if (auto *rf = s->cast<RangeForStmt>()) {
+            for (auto *lt : load_tops)
+              if (rf->begin == lt || rf->end == lt) {
+                has_control_flow_consumer = true;
+                return;
+              }
+            if (rf->body)
+              walk_block(rf->body.get());
+          } else if (auto *sf = s->cast<StructForStmt>()) {
+            if (sf->body)
+              walk_block(sf->body.get());
+          } else if (auto *off = s->cast<OffloadedStmt>()) {
+            if (off->body)
+              walk_block(off->body.get());
+            if (off->tls_prologue)
+              walk_block(off->tls_prologue.get());
+            if (off->bls_prologue)
+              walk_block(off->bls_prologue.get());
+            if (off->bls_epilogue)
+              walk_block(off->bls_epilogue.get());
+            if (off->tls_epilogue)
+              walk_block(off->tls_epilogue.get());
+          }
+        }
+      };
+      walk_block(ib);
+      if (has_control_flow_consumer || remat_disabled()) {
+        modified |= try_dead_push_erase(ib, body_pushes, load_tops, preorder_of);
+        continue;
+      }
+
+      // Recomputability of every body push value and the init value under the active EXT config.
+      bool all_recomputable = init_push != nullptr;
+      if (init_push == nullptr) {
+        all_recomputable = false;  // no init seed: an init-covering load would have nothing to read
+      } else if (!RecomputableChainAnalyzer::is_recomputable(init_push->v, recompute_cache, mutated_snodes, nullptr,
+                                                             ext)) {
+        all_recomputable = false;
+      }
+      if (all_recomputable) {
+        for (auto *p : body_pushes) {
+          if (!RecomputableChainAnalyzer::is_recomputable(p->v, recompute_cache, mutated_snodes, nullptr, ext)) {
+            all_recomputable = false;
+            break;
+          }
+        }
+      }
+      if (!all_recomputable) {
+        modified |= try_dead_push_erase(ib, body_pushes, load_tops, preorder_of);
+        continue;
+      }
+
+      // Per-load static cover assignment: every load_top maps to the LAST straight-line covering push (max
+      // preorder), or to the init value when it has no straight cover and sits outside all push containers. Any
+      // dynamic-only cover (loop/if between push and load) makes the observed top path-dependent and rejects the
+      // stack.
+      bool cover_ok = true;
+      std::unordered_map<Stmt *, Stmt *> load_cover;  // load_top -> cover VALUE stmt (push value or init value)
+      for (auto *lt : load_tops) {
+        bool dyn_cover = false;
+        AdStackPushStmt *last_straight = nullptr;
+        for (auto *p : body_pushes) {
+          int cls = cover_class(p, lt);
+          if (cls == 2) {
+            dyn_cover = true;
+            break;
+          }
+          if (cls == 1 && (last_straight == nullptr || preorder_of(p) > preorder_of(last_straight)))
+            last_straight = p;
+        }
+        if (dyn_cover) {
+          cover_ok = false;
+          break;
+        }
+        if (last_straight != nullptr) {
+          load_cover[lt] = last_straight->v;
+        } else if (init_push != nullptr && !load_inside_push_scope(lt, body_pushes)) {
+          load_cover[lt] = init_push->v;
+        } else {
+          cover_ok = false;
+          break;
+        }
+      }
+      if (!cover_ok) {
+        modified |= try_dead_push_erase(ib, body_pushes, load_tops, preorder_of);
+        continue;
+      }
+
+      // EXT loop-index scope: each cover chain's LoopIndex leaf loop must enclose the load it will be rewritten at
+      // (the reverse twin of the loop must be in scope at the reverse clone point, same contract as production).
+      if (ext.loop_index) {
+        bool loop_index_scope_unsafe = false;
+        for (auto &kv : load_cover) {
+          auto *lt = kv.first;
+          Stmt *cover_val = kv.second;
+          std::unordered_set<Stmt *> walked_li;
+          std::function<void(Stmt *)> collect_li = [&](Stmt *s) {
+            if (loop_index_scope_unsafe || walked_li.count(s))
+              return;
+            walked_li.insert(s);
+            if (s->is<LoopIndexStmt>()) {
+              auto *rf = s->as<LoopIndexStmt>()->loop ? s->as<LoopIndexStmt>()->loop->cast<RangeForStmt>() : nullptr;
+              if (rf == nullptr) {
+                loop_index_scope_unsafe = true;
+                return;
+              }
+              bool encloses = false;
+              for (Block *b = lt->parent; b != nullptr; b = b->parent_block()) {
+                Stmt *container = b->parent_stmt();
+                if (container == rf) {
+                  encloses = true;
+                  break;
+                }
+              }
+              if (!encloses)
+                loop_index_scope_unsafe = true;
+              return;
+            }
+            if (s->is<AdStackLoadTopStmt>() || s->is<AdStackAllocaStmt>() || s->is<ArgLoadStmt>() ||
+                s->is<ConstStmt>())
+              return;
+            for (auto *op : s->get_operands())
+              if (op != nullptr)
+                collect_li(op);
+          };
+          collect_li(cover_val);
+          if (loop_index_scope_unsafe)
+            break;
+        }
+        if (loop_index_scope_unsafe) {
+          modified |= try_dead_push_erase(ib, body_pushes, load_tops, preorder_of);
+          continue;
+        }
+      }
+
+      // Reverse-position safety: for each chain leaf load_top(T) of each cover value, no T body push may lie
+      // strictly between the leaf and the max consumer of this stack's load_tops (same preorder idiom as production;
+      // a T push in between would let the reverse-time re-read observe a different T top than the forward chain).
+      int max_consumer_preorder = -1;
+      for (auto *u : irpass::analysis::gather_statements(ib, [&](Stmt *s) {
+             for (auto *op : s->get_operands())
+               for (auto &kv : load_cover)
+                 if (op == kv.first)
+                   return true;
+             return false;
+           })) {
+        int p = preorder_of(u);
+        if (p > max_consumer_preorder)
+          max_consumer_preorder = p;
+      }
+      bool reverse_safe = true;
+      std::unordered_set<Stmt *> leaves_seen;
+      for (auto &kv : load_cover) {
+        Stmt *cover_val = kv.second;
+        std::unordered_set<Stmt *> walked_leaves;
+        std::function<void(Stmt *)> collect_leaves = [&](Stmt *s) {
+          if (!reverse_safe || walked_leaves.count(s))
+            return;
+          walked_leaves.insert(s);
+          if (auto *lt = s->cast<AdStackLoadTopStmt>()) {
+            if (!leaves_seen.insert(lt).second)
+              return;
+            auto *T = lt->stack ? lt->stack->cast<AdStackAllocaStmt>() : nullptr;
+            if (T == nullptr) {
+              reverse_safe = false;
+              return;
+            }
+            int lt_pre = preorder_of(lt);
+            AdStackPushStmt *T_init = find_init_push_local(T);
+            for (auto *p : irpass::analysis::gather_statements(ib, [&](Stmt *s) {
+                   auto *ps = s->cast<AdStackPushStmt>();
+                   return ps != nullptr && ps->stack == T && ps != T_init;
+                 })) {
+              int p_pre = preorder_of(p);
+              if (p_pre > lt_pre && p_pre <= max_consumer_preorder) {
+                reverse_safe = false;
+                break;
+              }
+            }
+            return;
+          }
+          if (s->is<AdStackAllocaStmt>() || s->is<ArgLoadStmt>() || s->is<ConstStmt>())
+            return;
+          for (auto *op : s->get_operands())
+            if (op != nullptr)
+              collect_leaves(op);
+        };
+        collect_leaves(cover_val);
+        if (!reverse_safe)
+          break;
+      }
+      if (!reverse_safe) {
+        modified |= try_dead_push_erase(ib, body_pushes, load_tops, preorder_of);
+        continue;
+      }
+
+      // Eligible: rewrite each load_top to its cover value, erase all pushes and the alloca.
+      for (auto &kv : load_cover) {
+        irpass::replace_all_usages_with(ib, kv.first, kv.second);
+        kv.first->parent->erase(kv.first);
+      }
+      if (init_push != nullptr)
+        init_push->parent->erase(init_push);
+      for (auto *p : body_pushes)
+        p->parent->erase(p);
+      stack->parent->erase(stack);
+      recompute_cache.clear();
+      modified = true;
+    }
+    return modified;
+  }
+
+  // Sub-transform B: erase body pushes that no load_top can observe. A push is observable iff some load_top has it
+  // as its nearest straight-line cover, or has a dynamic cover from it (the push may execute before the load on some
+  // path). Iterating the exact cover relation (not the positional-interval approximation) keeps loads that read the
+  // stack from outside the pushes' containers safe. Same-block-group restriction from the census is dropped: the
+  // cover relation is container-agnostic, so conditional branches benefit too.
+  static bool try_dead_push_erase(Block *ib,
+                                  const std::vector<AdStackPushStmt *> &body_pushes,
+                                  const std::vector<AdStackLoadTopStmt *> &load_tops,
+                                  const std::function<int(Stmt *)> &preorder_of) {
+    if (deadpush_disabled() || body_pushes.size() < 2 || load_tops.empty())
+      return false;
+    // Which pushes are observable? Three reader classes:
+    //   - nearest straight-line cover: exactly that push;
+    //   - dynamic cover (loop/if between push and load): any push - path-dependent top;
+    //   - no cover at all but inside the pushes' container scope: the reader observes the PREVIOUS dynamic top
+    //     (last iteration's last push, or init on entry) - a temporal dependency every push participates in, so
+    //     nothing may be erased on such a stack.
+    std::unordered_set<Stmt *> observed;
+    bool temporal_reader = false;
+    for (auto *lt : load_tops) {
+      AdStackPushStmt *last_straight = nullptr;
+      bool dyn = false;
+      for (auto *p : body_pushes) {
+        int cls = cover_class(p, lt);
+        if (cls == 2) {
+          dyn = true;
+          break;
+        }
+        if (cls == 1 && (last_straight == nullptr || preorder_of(p) > preorder_of(last_straight)))
+          last_straight = p;
+      }
+      if (dyn) {
+        // path-dependent top: every push is potentially observable
+        for (auto *p : body_pushes)
+          observed.insert(p);
+        continue;
+      }
+      if (last_straight != nullptr) {
+        observed.insert(last_straight);
+      } else if (load_inside_push_scope(lt, body_pushes)) {
+        // previous-dynamic-top reader: its value is the stack's cross-iteration state - protect every push
+        temporal_reader = true;
+        break;
+      }
+    }
+    if (temporal_reader) {
+      for (auto *p : body_pushes)
+        observed.insert(p);
+    }
+    bool erased_any = false;
+    for (auto *p : body_pushes) {
+      if (!observed.count(p)) {
+        p->parent->erase(p);
+        erased_any = true;
+      }
+    }
+    return erased_any;
+  }
+};
+
+}  // namespace
+
+// QD_ELIM_MULTIPUSH=1 (default off): see EliminateMultiPushStacks above. Returns true when the IR changed.
+bool eliminate_multipush_ad_stack_pushes(Block *ib) {
+  return EliminateMultiPushStacks::run(ib);
 }
 
 // ============================================================================

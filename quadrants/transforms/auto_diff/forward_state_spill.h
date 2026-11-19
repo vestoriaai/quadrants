@@ -23,6 +23,14 @@ void replace_local_var_with_stacks(Block *block, int ad_stack_size);
 // pass is generated against the cleaned forward IR).
 void eliminate_recomputable_ad_stack_pushes(Block *ib);
 
+// Multi-push stack knife (QD_ELIM_MULTIPUSH=1, default off): per-push rematerialization for multi-body-push stacks
+// whose shape is not a recurrence (no self-load): every load_top is rewritten to the SSA chain of its statically
+// identifiable covering push and the stack is erased; stacks that fail the guard suite fall back to dead-push erase
+// (unobserved body pushes removed, cutting stack traffic; reduction to a single body push re-enters the production
+// knife on its next run). Runs after `eliminate_recomputable_ad_stack_pushes`; re-run that pass afterwards so
+// reduced stacks are consumed. Returns true when the IR changed.
+bool eliminate_multipush_ad_stack_pushes(Block *ib);
+
 // AD-IR-quality stage-0 (com_pos_mega D0 profile): demote AdStackAllocaStmts whose stack mechanism is dead weight
 // back to plain AllocaStmt + LocalStore/LocalLoad. Eligibility: single body push executed at most once dynamically
 // (no RangeFor/While/If container between the push and the IB root), every load_top dominated by that push (lexical
