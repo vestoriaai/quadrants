@@ -856,9 +856,13 @@ void GfxRuntime::launch_kernel(KernelHandle handle, LaunchContextBuilder &host_c
         // both slots, raises with `Program::diagnose_adstack_overflow_message(task_id)`, and zeros both
         // for the next window.
         if (!adstack_overflow_buffer_) {
+          // P2 (perf/flush-revival): resident_class -- A1 定案的旗 buffer clobber 通道硬化(§五十二):
+          // 旗 gpuAddress 在 QD_METAL_VA_RESERVE 门下来自独占 VA 堆, 短命 args/metadata VA 复用池
+          // 不可能再与它交叠(陈旧 PSB 指针值路由外来写 → 旗值 16B {ptr,grad_ptr} 对的通道封死)。
           auto [buf, res] =
               device_->allocate_memory_unique({4 * sizeof(uint32_t), /*host_write=*/true, /*host_read=*/true,
-                                               /*export_sharing=*/false, AllocUsage::Storage});
+                                               /*export_sharing=*/false, AllocUsage::Storage,
+                                               /*bypass_pooled_allocator=*/false, /*resident_class=*/true});
           QD_ASSERT_INFO(res == RhiResult::success, "Failed to allocate adstack overflow buffer");
           adstack_overflow_buffer_ = std::move(buf);
           current_cmdlist_->buffer_fill(adstack_overflow_buffer_->get_ptr(0), kBufferSizeEntireSize, /*data=*/0);
@@ -875,8 +879,11 @@ void GfxRuntime::launch_kernel(KernelHandle handle, LaunchContextBuilder &host_c
         // the prior allocation.
         const size_t needed_size = std::max<size_t>(task_attribs.size(), 1) * sizeof(uint32_t);
         if (!adstack_row_counter_buffer_ || adstack_row_counter_buffer_size_ < needed_size) {
+          // P2 resident_class: 同旗 buffer 的 VA 预留硬化(QD_METAL_VA_RESERVE)。
           auto [buf, res] = device_->allocate_memory_unique({needed_size, /*host_write=*/true, /*host_read=*/true,
-                                                             /*export_sharing=*/false, AllocUsage::Storage});
+                                                             /*export_sharing=*/false, AllocUsage::Storage,
+                                                             /*bypass_pooled_allocator=*/false,
+                                                             /*resident_class=*/true});
           QD_ASSERT_INFO(res == RhiResult::success, "Failed to allocate adstack row counter buffer (needed_size={})",
                          needed_size);
           adstack_row_counter_buffer_ = std::move(buf);
@@ -1654,9 +1661,13 @@ void GfxRuntime::add_root_buffer(size_t root_buffer_size) {
   if (root_buffer_size == 0) {
     root_buffer_size = 4;  // there might be empty roots
   }
+  // P2 resident_class: root buffer 为 launch 间常驻对象(args 根结构); >1MB 的超限分配在
+  // Metal 侧自动回退常规分配(metal_device.mm), 行为与旧版一致。
   auto [new_buffer, res_buffer] = device_->allocate_memory_unique({root_buffer_size,
                                                                    /*host_write=*/false, /*host_read=*/false,
-                                                                   /*export_sharing=*/false, AllocUsage::Storage});
+                                                                   /*export_sharing=*/false, AllocUsage::Storage,
+                                                                   /*bypass_pooled_allocator=*/false,
+                                                                   /*resident_class=*/true});
   QD_ASSERT_INFO(res_buffer == RhiResult::success, "Failed to allocate root buffer");
   Stream *stream = device_->get_compute_stream();
   auto [cmdlist, res_cmdlist] = device_->get_compute_stream()->new_command_list_unique();

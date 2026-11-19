@@ -109,10 +109,13 @@ std::unordered_map<int, uint32_t> GfxRuntime::dispatch_adstack_bound_reducers(
   const size_t needed_capacity_bytes = std::max<size_t>(task_attribs.size(), 1) * sizeof(uint32_t);
   if (!adstack_bound_row_capacity_buffer_ || adstack_bound_row_capacity_buffer_size_ < needed_capacity_bytes) {
     size_t new_size = std::max(needed_capacity_bytes, 2 * adstack_bound_row_capacity_buffer_size_);
+    // P2 resident_class: bound row capacity 为 launch 间常驻对象, 同旗 buffer 的 VA 预留硬化。
     auto [buf, res] = device_->allocate_memory_unique({new_size,
                                                        /*host_write=*/true,
                                                        /*host_read=*/false,
-                                                       /*export_sharing=*/false, AllocUsage::Storage});
+                                                       /*export_sharing=*/false, AllocUsage::Storage,
+                                                       /*bypass_pooled_allocator=*/false,
+                                                       /*resident_class=*/true});
     QD_ASSERT_INFO(res == RhiResult::success, "Failed to allocate adstack bound row capacity buffer (size={})",
                    new_size);
     if (adstack_bound_row_capacity_buffer_) {

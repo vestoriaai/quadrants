@@ -6,6 +6,7 @@
 
 #include "quadrants/program/adstack/cache.h"
 #include "quadrants/program/program.h"
+#include "quadrants/rhi/alloc_log_hook.h"  // P0 'N' 事件(见 set_ndarray_ptrs)
 
 namespace quadrants::lang {
 
@@ -164,6 +165,19 @@ void LaunchContextBuilder::set_struct_arg(const std::vector<int> &arg_indices, T
 }
 
 void LaunchContextBuilder::set_ndarray_ptrs(int arg_id, uint64 data_ptr, uint64 grad_ptr) {
+  // P0 (perf/flush-revival) S1 对账扩展: 'N' 事件 = 本 launch 实际路由的 ndarray 指针对。
+  // 编码: addr=data_ptr, size 字段=grad_ptr, slot_id=arg_id。QD_PTR_LOG=1 且 Metal RHI 已在
+  // QD_ALLOC_LOG 门下注册钩子时生效(未注册 = no-op, 其他后端/未开门 = 零成本)。
+  // 用途: 与 A/D/S/F/R/V 事件同一 seq-时间流对账, 钉死"陈旧 device 指针值被哪个 launch
+  // 路由进 args"(宿主侧 stale 指针值审计, §五十二 挂账①)。
+  static const bool ptr_log = [] {
+    const char *v = std::getenv("QD_PTR_LOG");
+    return v != nullptr && std::string(v) == "1";
+  }();
+  if (ptr_log) {
+    quadrants::lang::qd_alloc_log_emit('N', (unsigned long long)data_ptr, (unsigned long long)grad_ptr,
+                                       (void *)(uintptr_t)arg_id);
+  }
   set_struct_arg(std::array{arg_id, TypeFactory::DATA_PTR_POS_IN_NDARRAY}, data_ptr);
   if (kernel_->nested_parameters[arg_id].needs_grad) {
     set_struct_arg(std::array{arg_id, TypeFactory::GRAD_PTR_POS_IN_NDARRAY}, grad_ptr);

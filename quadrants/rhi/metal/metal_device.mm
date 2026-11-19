@@ -1657,10 +1657,25 @@ void MetalDevice::destroy() {
   if (!is_destroyed_) {
     compute_stream_.reset();
     memory_allocs_.clear();
+    [va_reserve_heap_ release];
+    va_reserve_heap_ = nil;
     [mtl_device_ release];
     is_destroyed_ = true;
   }
 }
+
+// P2 (perf/flush-revival) A1 挂账③: resident-class VA 预留占位(QD_METAL_VA_RESERVE)。
+//
+// §五十二 定案的损坏通道 = 短命 args/metadata buffer(112/256B)在 flush 期释放 → VA 即刻复用
+// → 常驻类 buffer(flaggpu 16B)创建时落在被 481 次循环使用过的 VA 上 → 陈旧 PSB 指针值路由的
+// 16B {ptr,grad_ptr} 外来写恰好落在旗 buffer。A1 线实证: VA 稳定后 5 轮零旗损坏。
+//
+// 机制: 设备生命期一个 16MB 专用 MTLHeap, 其 VA 在创建时一次性预留, 常规 newBufferWithLength
+// 分配永不进入该区间。resident-class 且 ≤1MB 的分配从堆内放置 → 常驻 gpuAddress 与短命 VA
+// 复用池结构性隔离。堆满/创建失败回退常规分配(nil 返回, 零硬失败面)。QD_METAL_VA_RESERVE=0
+// 逐字回退旧行为(验收门 f)。
+static constexpr size_t kVaReserveHeapBytes = 16ull << 20;      // 16 MB 专用堆
+static constexpr size_t kVaReserveMaxAllocBytes = 1ull << 20;   // 单块放置上限 1 MB
 
 std::unique_ptr<Surface> MetalDevice::create_surface(const SurfaceConfig &config) {
   return std::make_unique<MetalSurface>(this, config);
@@ -1710,12 +1725,48 @@ void qd_alloc_log_init_once() {
 }  // namespace
 
 static void qd_alloc_log(char kind, MTLBuffer_id buf, size_t size, void *slot_id) {
-  if (buf == nil) return;
+  // S1 挂账②修复: init 必须先于 nil-guard。'S' 事件(submit 携带 frees 批)传 nil buf,
+  // 旧 nil-guard 早退把整个 call_once 连同 'S' 行一起吞掉(S 标记在 QD_ALLOC_LOG 流零出现)。
   std::call_once(g_qd_alloc_log_init, qd_alloc_log_init_once);
   uint64_t addr = 0;
-  if (__builtin_available(macOS 13.0, *)) addr = [buf gpuAddress];
+  if (buf != nil) {
+    if (__builtin_available(macOS 13.0, *)) addr = [buf gpuAddress];
+  }
   qd_alloc_log_emit_line(kind, addr, (unsigned long long)size, slot_id);
 }
+
+MTLBuffer_id MetalDevice::place_va_reserve_buffer(size_t size) {
+  std::lock_guard<std::mutex> lock(va_reserve_mu_);
+  if (va_reserve_heap_ == nil) {
+    MTLHeapDescriptor *desc = [[MTLHeapDescriptor alloc] init];
+    desc.storageMode = MTLStorageModeShared;  // 统一内存: 常驻类 host_read/write 全兼容
+    desc.cpuCacheMode = MTLCPUCacheModeDefaultCache;
+    desc.size = kVaReserveHeapBytes;
+    va_reserve_heap_ = [mtl_device_ newHeapWithDescriptor:desc];
+    [desc release];
+    if (va_reserve_heap_ == nil) {
+      QD_WARN("QD_METAL_VA_RESERVE: MTLHeap creation failed; resident-class buffers fall back to the regular allocator");
+      return nil;
+    }
+  }
+  MTLResourceOptions options = (MTLStorageModeShared << MTLResourceStorageModeShift) |
+                               (MTLCPUCacheModeDefaultCache << MTLResourceCPUCacheModeShift);
+  MTLBuffer_id placed = [va_reserve_heap_ newBufferWithLength:size options:options];
+  // S1 取证: 'V' 事件 = 预留 VA 区间(首个 placed buffer 的 gpuAddress ~ +堆容量; MTLHeap 自身无
+  // gpuAddress 属性)。与 'A' 事件对账可证常驻类分配全部落在该区间内、短命 args 全部落在区间外。
+  static bool va_range_logged = false;  // va_reserve_mu_ 已持锁
+  if (placed != nil && !va_range_logged) {
+    va_range_logged = true;
+    if (std::getenv("QD_ALLOC_LOG") != nullptr) {
+      std::call_once(g_qd_alloc_log_init, qd_alloc_log_init_once);
+      uint64_t heap_addr = 0;
+      if (__builtin_available(macOS 13.0, *)) heap_addr = [placed gpuAddress];
+      qd_alloc_log_emit_line('V', heap_addr, (unsigned long long)kVaReserveHeapBytes, nil);
+    }
+  }
+  return placed;
+}
+
 
 RhiResult MetalDevice::allocate_memory(const AllocParams &params, DeviceAllocation *out_devalloc) {
   if (params.export_sharing) {
@@ -1734,7 +1785,19 @@ RhiResult MetalDevice::allocate_memory(const AllocParams &params, DeviceAllocati
   MTLResourceOptions resource_options =
       (storage_mode << MTLResourceStorageModeShift) | (cpu_cache_mode << MTLResourceCPUCacheModeShift);
 
-  MTLBuffer_id buffer = [mtl_device_ newBufferWithLength:params.size options:resource_options];
+  // P2 (perf/flush-revival): resident-class 且 ≤1MB 的分配走 QD_METAL_VA_RESERVE 预留堆放置;
+  // nil 回退常规分配。QD_METAL_VA_RESERVE=0 或非 Metal 后端 = 逐字旧路径。
+  static const bool va_reserve_enabled = [] {
+    const char *v = std::getenv("QD_METAL_VA_RESERVE");
+    return v == nullptr || std::string(v) != "0";  // 默认开
+  }();
+  MTLBuffer_id buffer = nil;
+  if (params.resident_class && va_reserve_enabled && params.size <= kVaReserveMaxAllocBytes) {
+    buffer = place_va_reserve_buffer((size_t)params.size);
+  }
+  if (buffer == nil) {
+    buffer = [mtl_device_ newBufferWithLength:params.size options:resource_options];
+  }
 
   // `newBufferWithLength:` returns nil on allocation failure (most commonly
   // when `params.size` exceeds `mtl_device_.maxBufferLength`, which on Apple

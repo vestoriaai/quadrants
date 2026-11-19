@@ -39,6 +39,7 @@ DEFINE_METAL_ID_TYPE(MTLComputeCommandEncoder);
 DEFINE_METAL_ID_TYPE(MTLRenderCommandEncoder);
 DEFINE_METAL_ID_TYPE(CAMetalDrawable);
 DEFINE_METAL_ID_TYPE(MTLDepthStencilState);
+DEFINE_METAL_ID_TYPE(MTLHeap);
 DEFINE_OBJC_TYPE(CAMetalLayer);
 DEFINE_OBJC_TYPE(MTLVertexDescriptor);
 DEFINE_OBJC_TYPE(MTLRenderPassDescriptor);
@@ -561,6 +562,12 @@ class MetalDevice final : public GraphicsDevice {
   DeviceAllocation import_mtl_buffer(MTLBuffer_id buffer);
   void dealloc_memory(DeviceAllocation handle) override;
 
+  // P2 (perf/flush-revival) A1 挂账③: resident-class VA 预留占位。从 QD_METAL_VA_RESERVE 门下的
+  // 设备生命期专用 MTLHeap 放置一块 buffer; 堆 VA 与常规 newBufferWithLength 分配永不交叠, 使常驻类
+  // gpuAddress 免于短命 args/metadata buffer 的 VA 复用(§五十二 stale PSB 指针路由通道的 VA 侧封死)。
+  // 堆满/创建失败返回 nil, 调用方回退常规分配(零硬失败面)。实现见 metal_device.mm。
+  MTLBuffer_id place_va_reserve_buffer(size_t size);
+
   uint64_t get_memory_physical_pointer(DeviceAllocation handle) override;
 
   DeviceAllocation create_image(const ImageParams &params) override;
@@ -635,6 +642,10 @@ class MetalDevice final : public GraphicsDevice {
   // 均已完成)。
   std::mutex deferred_free_mu_;
   std::vector<MetalMemory *> deferred_frees_;
+  // P2 (perf/flush-revival): resident-class 专用 VA 预留堆(QD_METAL_VA_RESERVE, 默认开)。
+  // 设备生命期持有一个小 MTLHeap; 堆 VA 一次性预留, 常规分配永不进入该区间。惰性创建。
+  std::mutex va_reserve_mu_;
+  MTLHeap_id va_reserve_heap_{nullptr};
   rhi_impl::SyncedPtrStableObjectList<MetalImage> image_allocs_;
   std::unique_ptr<MetalStream> compute_stream_;
   std::unique_ptr<MetalStream> graphics_stream_;
