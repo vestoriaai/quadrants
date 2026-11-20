@@ -524,6 +524,34 @@ void Program::delete_ndarray(Ndarray *ndarray) {
 // Visibility contract is the one MetalDevice::readback_data (R2) already relies
 // on: `contents` are valid after waitUntilCompleted; host writes made before a
 // command buffer is enqueued are visible to it.
+// [launch-batching] Epoch-gated drain for the R5 host-visible bridges. The unconditional
+// per-call `synchronize()` costs a full submit->drain round trip on Metal (~300µs measured
+// for one tiny in-flight kernel, ~2.6ms when the drain wakes an idle GPU); the reverse
+// chain's host units cross this bridge per `to_numpy`/`from_numpy` call, so the RTT recurs
+// ~100x per BPTT cycle and dominates the adj wall's host gap.
+//
+// Epoch invariant (GfxRuntime): `ndarrays_in_use_` accumulates the DeviceAllocationId of
+// every ndarray + grad allocation each launch binds (any_arrays / ext_array_grads - the
+// same set PSB address publishing derives from) and is cleared only inside
+// GfxRuntime::synchronize(), i.e. exactly after wait_idle completes. Therefore
+// "allocation not in the set" <=> no kernel submitted since the last completed drain
+// binds this allocation <=> no in-flight GPU work can be reading or writing its Shared
+// memory, and the host-side map+memcpy cannot race the device. Touched allocations keep
+// the full drain. `delete_ndarray` already defers erasure while `used_in_kernel`, so an
+// in-flight allocation can never be recycled into a fresh ndarray that would then pass
+// the epoch check unsoundly. Restrict the elision to the async-queue gfx backends that
+// implement the epoch (metal/vulkan); CUDA/AMDGPU/CPU keep the unconditional drain.
+// QD_BRIDGE_DRAIN_ELIDE=0 restores the per-call drain bit-for-bit.
+namespace {
+bool bridge_drain_elide_enabled(const Arch arch) {
+  static const bool env_on = [] {
+    const char *v = std::getenv("QD_BRIDGE_DRAIN_ELIDE");
+    return !(v != nullptr && std::string(v) == "0");
+  }();
+  return env_on && (arch == Arch::metal || arch == Arch::vulkan);
+}
+}  // namespace
+
 void Program::ndarray_copy_to_host(const Ndarray *ndarray, void *dst, std::size_t dst_bytes) {
   const std::size_t nbytes = ndarray->get_element_size() * ndarray->get_nelement();
   if (dst == nullptr || dst_bytes != nbytes) {
@@ -535,8 +563,11 @@ void Program::ndarray_copy_to_host(const Ndarray *ndarray, void *dst, std::size_
         "ndarray_copy_to_host requires an ndarray created with host_visible=True (default ndarrays are "
         "GPU-private on Metal and need the bridge-kernel readback)");
   }
-  synchronize();
-  DeviceAllocation alloc = ndarray->get_device_allocation();
+  const DeviceAllocation alloc = ndarray->get_device_allocation();
+  if (!bridge_drain_elide_enabled(compile_config().arch) ||
+      program_impl_->used_in_kernel(alloc.alloc_id)) {
+    synchronize();
+  }
   void *mapped{nullptr};
   RhiResult res = alloc.device->map_range(alloc.get_ptr(0), nbytes, &mapped);
   if (res != RhiResult::success || mapped == nullptr) {
@@ -557,9 +588,14 @@ void Program::ndarray_copy_from_host(Ndarray *ndarray, const void *src, std::siz
         "ndarray_copy_from_host requires an ndarray created with host_visible=True (default ndarrays are "
         "GPU-private on Metal and need the bridge-kernel upload)");
   }
-  // Drain first: no pending kernel may race the host write into this buffer.
-  synchronize();
-  DeviceAllocation alloc = ndarray->get_device_allocation();
+  // Drain only when an in-flight kernel can race the host write into this buffer
+  // ([launch-batching] epoch gate - see ndarray_copy_to_host above); the subsequent
+  // map+memcpy lands in Shared memory that every later-recorded kernel observes.
+  const DeviceAllocation alloc = ndarray->get_device_allocation();
+  if (!bridge_drain_elide_enabled(compile_config().arch) ||
+      program_impl_->used_in_kernel(alloc.alloc_id)) {
+    synchronize();
+  }
   void *mapped{nullptr};
   RhiResult res = alloc.device->map_range(alloc.get_ptr(0), nbytes, &mapped);
   if (res != RhiResult::success || mapped == nullptr) {

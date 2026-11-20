@@ -407,7 +407,18 @@ class Ndarray:
         from quadrants._kernels import ndarray_to_ndarray  # pylint: disable=C0415
 
         ndarray_to_ndarray(self, other)
-        impl.get_runtime().sync()
+        # [launch-batching] The historical per-call drain serialized the whole
+        # pipeline at every `qd.copy` (the reverse window's euler-snapshot
+        # refresh + restore pairs pay ~21 drains/cycle, each a full
+        # submit->wait_idle round trip). Kernel-to-kernel consumers are ordered
+        # by the single FIFO compute queue; every host reader/writer drains
+        # through the epoch gate in `ndarray_copy_to_host/from_host` (which
+        # waits whenever this allocation was bound by a launch since the last
+        # drain) or through the bridge-kernel path's own sync; `to_dlpack`
+        # carries its own metal sync. Keep the unconditional drain on non-gfx
+        # archs and when QD_BRIDGE_DRAIN_ELIDE=0 rolls the elision back.
+        if impl.current_cfg().arch != _arch_metal or os.environ.get("QD_BRIDGE_DRAIN_ELIDE", "1") == "0":
+            impl.get_runtime().sync()
 
     def _set_grad(self, grad: "TensorNdarray"):
         """Sets the gradient ndarray.
