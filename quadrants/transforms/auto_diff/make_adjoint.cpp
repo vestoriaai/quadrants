@@ -10,9 +10,16 @@ namespace quadrants::lang {
 
 namespace {
 
-// Adjoint SSA accumulate (perf/adj-scatter-collapse): QD_ADJOINT_SSA=1 turns
-// `accumulate()`'s per-contribution local_load/add/local_store memory ring into a
-// pending-SSA chain per adjoint slot. Soundness rests on one codegen invariant:
+// Adjoint SSA accumulate (perf/adj-scatter-collapse, perf/ad-guard-elide):
+// DEFAULT ON since perf/ad-guard-elide - `accumulate()`'s per-contribution
+// local_load/add/local_store memory ring becomes a pending-SSA chain per
+// adjoint slot. QD_ADJOINT_SSA=0 restores the legacy ring form bit-for-bit.
+// G0 profile (humanoid, kinematics_tree_reverse): the ring bookkeeping is the
+// dynamic-chain bulk - local_load 30.3% + local_store 20.2% + alloca 17.6%;
+// flipping this flag alone: static IR 15268 -> 4070 (-73%), dynamic chain
+// 218989 -> 70456 (-68%), SPIR-V 2.01MB -> 0.82MB (OpLoad -64% / OpStore
+// -68%); transmission_while_pw -65%, geom_local_to_global -68%, apply_ft
+// -70% static. Soundness rests on one codegen invariant:
 // TaskCodeGenLLVM::visit(AllocaStmt) emits the zero-init store AT THE ALLOCA
 // STATEMENT'S POSITION (codegen_llvm.cpp scalar branch - unconditional; the
 // TensorType branch under the vector-adstack env). A slot homed inside a
@@ -22,11 +29,11 @@ namespace {
 // (loop backedge, address escape, post-block reader) - exactly the points
 // materialized below. Combined with read forwarding (adjoint_value) this
 // collapses the adjoint ring cascade (the post-vector-adstack t14 residual
-// bulk) while keeping env-off output bit-identical (predicate constant-false).
+// bulk) while keeping QD_ADJOINT_SSA=0 output bit-identical (legacy ring).
 bool env_adjoint_ssa_enabled() {
   static const bool enabled = [] {
     const char *env = std::getenv("QD_ADJOINT_SSA");
-    return env != nullptr && std::string(env) == "1";
+    return !(env != nullptr && std::string(env) == "0");
   }();
   // perf/vec-selective (P2a): per-kernel suppression - the SSA collapse arms
   // only for latency-chain reverse kernels under QD_VEC_SELECTIVE.
