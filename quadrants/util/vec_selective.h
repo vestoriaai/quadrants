@@ -71,6 +71,11 @@ inline const std::vector<std::string> &latency_chain_names() {
       "next_activation",
       "next_position",
       "apply_ft",
+      // per-task rows the first S0 parse (t00/t01 median-mix bug) hid:
+      // geom_local_to_global t00 0.044-0.084 -> 0.003, next_time t00
+      // 0.031-0.059 -> 0.003 (serial state-chain preambles, both windows)
+      "geom_local_to_global",
+      "next_time",
   };
   return names;
 }
