@@ -299,6 +299,25 @@ class QD_DLL_EXPORT GfxRuntime {
   std::unordered_map<DeviceAllocationId, size_t> args_pending_ids_;
   static constexpr size_t kArgsBufCacheCapBytes = size_t{16} << 20;  // 16 MiB
 
+  // [island-ctx-resident] QD_ARGS_FORENSIC=1: per-launch ctx args buffer integrity
+  // watch. args_forensic_ records the FNV hash of the first N bytes of each args buffer
+  // right after the last record-time write of its launch; the next pool fetch /
+  // drain-point harvest re-hashes and emits a 'G' event on mismatch. Nothing legitimately
+  // writes an args buffer between encode and drain, so a mismatch pins a foreign write
+  // inside the (encode, execution] window. key = gpuAddress, value = (hash, marker,
+  // alloc_id) -- alloc_id must also match so a VA recycled to a different buffer does not
+  // produce a false positive.
+  struct ArgsForensicEntry {
+    uint64_t hash{0};
+    uint64_t marker{0};
+    uint64_t alloc_id{0};
+  };
+  std::unordered_map<uint64_t, ArgsForensicEntry> args_forensic_;
+  uint64_t args_forensic_seq_{0};
+  // [island-ctx-resident] QD_ARGS_FORENSIC=1 helpers (see launch_kernel for the protocol).
+  uint64_t args_forensic_hash(DeviceAllocation *alloc, size_t size);
+  void args_forensic_verify(DeviceAllocation *alloc, size_t size, uint64_t launch_seq_marker, const char *where);
+
   // Moves every parked mirror from `ctx_buffers_` into `ext_mirror_cache_` (subject to
   // the capacity policy) and frees the rest. MUST only be called at points where the
   // compute stream has drained -- that is the safety invariant that makes pooled buffers

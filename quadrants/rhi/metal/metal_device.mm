@@ -1792,6 +1792,23 @@ MTLBuffer_id MetalDevice::place_va_reserve_buffer(size_t size) {
   MTLResourceOptions options = (MTLStorageModeShared << MTLResourceStorageModeShift) |
                                (MTLCPUCacheModeDefaultCache << MTLResourceCPUCacheModeShift);
   MTLBuffer_id placed = [va_reserve_heap_ newBufferWithLength:size options:options];
+  // [island-ctx-resident] Heap-exhaustion observability (memory-cost gate): a nil placement
+  // silently falls back to the regular allocator, which re-opens the stale-VA replay window
+  // for that buffer -- surface it once with the heap budget so a fallback never goes
+  // unnoticed. Placement counter powers a low-noise periodic utilization line.
+  static std::atomic<uint64_t> s_placements{0};
+  if (placed == nil) {
+    static std::once_flag s_exhaust_warn;
+    std::call_once(s_exhaust_warn, [] {
+      QD_WARN("QD_METAL_VA_RESERVE: heap exhausted; resident-class buffers (incl. per-launch ctx args under "
+              "QD_ARGS_VA_RESERVE) fall back to the regular allocator");
+    });
+  } else if (++s_placements % 4096 == 0 && std::getenv("QD_ALLOC_LOG") != nullptr) {
+    std::call_once(g_qd_alloc_log_init, qd_alloc_log_init_once);
+    qd_alloc_log_emit_line('V', (unsigned long long)[placed gpuAddress],
+                           (unsigned long long)[va_reserve_heap_ currentAllocatedSize],
+                           (void *)(uintptr_t)s_placements.load());
+  }
   // S1 取证: 'V' 事件 = 预留 VA 区间(首个 placed buffer 的 gpuAddress ~ +堆容量; MTLHeap 自身无
   // gpuAddress 属性)。与 'A' 事件对账可证常驻类分配全部落在该区间内、短命 args 全部落在区间外。
   static bool va_range_logged = false;  // va_reserve_mu_ 已持锁

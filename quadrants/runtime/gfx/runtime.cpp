@@ -467,11 +467,35 @@ void GfxRuntime::launch_kernel(KernelHandle handle, LaunchContextBuilder &host_c
 
   std::unique_ptr<DeviceAllocationGuard> args_buffer{nullptr}, ret_buffer{nullptr};
 
+  // [island-ctx-resident] QD_ARGS_FORENSIC=1: see GfxRuntime::args_forensic_verify.
+  static const bool args_forensic_on = [] {
+    const char *v = std::getenv("QD_ARGS_FORENSIC");
+    return v != nullptr && std::string(v) == "1";
+  }();
+  const uint64_t args_forensic_marker = args_forensic_on ? ++args_forensic_seq_ : 0;
+
   // [R3b] Fetch args/ret buffers from the pool (first-fit >= size) before falling back
   // to a fresh allocation. Pooled buffers are GPU-idle by construction (they only enter
   // the pool at drain points), so the per-launch record-time host memcpy cannot race a
   // previous consumer.
+  //
+  // [island-ctx-resident] QD_ARGS_VA_RESERVE (default 0 = bit-identical old path; 1 =
+  // study arm, NEGATIVE RESULT): placing fresh args/ret buffers in the QD_METAL_VA_RESERVE
+  // heap made the island probe WORSE (deterministic whole-trial failures; Q0 forensics
+  // 111->548 stale-args replay hits) -- the replay writer resolves through recycled
+  // alloc_id SLOTS, not through stale VA values, so VA isolation does not keep it off
+  // heap-placed args buffers while heap space reuse makes collisions likelier. The
+  // operative fix for the §九十六 residual is QD_METAL_RETAINED_PARK_CTX (park-until-
+  // drain under flush=1, see metal_retained_park_ctx). The env stays for bisect/study.
+  static const bool args_va_reserve = [] {
+    const char *v = std::getenv("QD_ARGS_VA_RESERVE");
+    return v != nullptr && std::string(v) == "1";  // default off (negative result)
+  }();
   auto fetch_args_buf = [this](size_t size, AllocUsage usage) -> DeviceAllocationUnique {
+    static const bool args_va_reserve_local = [] {
+      const char *v = std::getenv("QD_ARGS_VA_RESERVE");
+      return v != nullptr && std::string(v) == "1";  // default off (negative result)
+    }();
     for (auto it = args_buf_cache_.begin(); it != args_buf_cache_.end(); ++it) {
       if (it->size >= size) {
         DeviceAllocationUnique out = std::move(it->buf);
@@ -480,8 +504,14 @@ void GfxRuntime::launch_kernel(KernelHandle handle, LaunchContextBuilder &host_c
         return out;
       }
     }
-    auto [fresh, res] = device_->allocate_memory_unique(
-        {size, /*host_write=*/true, /*host_read=*/false, /*export_sharing=*/false, usage});
+    Device::AllocParams params{};
+    params.size = size;
+    params.host_write = true;
+    params.host_read = false;
+    params.export_sharing = false;
+    params.usage = usage;
+    params.resident_class = args_va_reserve_local;
+    auto [fresh, res] = device_->allocate_memory_unique(params);
     QD_ASSERT_INFO(res == RhiResult::success, "Failed to allocate args buffer");
     // C++17: structured bindings cannot be moved -- transfer ownership via the raw pointer.
     DeviceAllocationUnique out{fresh.get()};
@@ -491,10 +521,16 @@ void GfxRuntime::launch_kernel(KernelHandle handle, LaunchContextBuilder &host_c
 
   if (qd_kernel->get_args_buffer_size()) {
     args_buffer = fetch_args_buf(qd_kernel->get_args_buffer_size(), AllocUsage::Uniform | AllocUsage::Storage);
+    args_forensic_verify(args_buffer.get(), qd_kernel->get_args_buffer_size(), args_forensic_marker, "pool_fetch");
   }
 
   if (qd_kernel->get_ret_buffer_size()) {
     ret_buffer = fetch_args_buf(qd_kernel->get_ret_buffer_size(), AllocUsage::Storage);
+    if (args_forensic_on && ret_buffer) {
+      // Ret buffers are legitimately written by their kernel (ret outputs), so the
+      // args-integrity watch must stop tracking a buffer that changes role.
+      args_forensic_.erase(device_->get_memory_physical_pointer(*ret_buffer));
+    }
   }
   auto __lp_t_alloc = __lp_now();
   if (__lp_on) { __lp.alloc += std::chrono::duration<double, std::micro>(__lp_t_alloc - __lp_t0).count(); }
@@ -1155,8 +1191,17 @@ void GfxRuntime::launch_kernel(KernelHandle handle, LaunchContextBuilder &host_c
         QD_ASSERT_INFO(!ad_stack_metadata.empty(),
                        "AdStackMetadata bind requested for a task that recorded no adstack allocas");
         const size_t required = ad_stack_metadata.size() * sizeof(uint32_t);
-        auto [metadata_buf, res] = device_->allocate_memory_unique(
-            {required, /*host_write=*/true, /*host_read=*/false, /*export_sharing=*/false, AllocUsage::Storage});
+        // [island-ctx-resident] Same per-launch short-lived ctx class as args/ret: place
+        // in the QD_ARGS_VA_RESERVE heap so stale-VA replay writes cannot land on it
+        // (§九十六 channel; see fetch_args_buf above).
+        Device::AllocParams metadata_params{};
+        metadata_params.size = required;
+        metadata_params.host_write = true;
+        metadata_params.host_read = false;
+        metadata_params.export_sharing = false;
+        metadata_params.usage = AllocUsage::Storage;
+        metadata_params.resident_class = args_va_reserve;
+        auto [metadata_buf, res] = device_->allocate_memory_unique(metadata_params);
         QD_ASSERT_INFO(res == RhiResult::success, "Failed to allocate adstack metadata buffer (size={})", required);
         void *mapped = nullptr;
         RhiResult map_res = device_->map_range(metadata_buf->get_ptr(0), required, &mapped);
@@ -1254,6 +1299,30 @@ void GfxRuntime::launch_kernel(KernelHandle handle, LaunchContextBuilder &host_c
 
   // Keep context buffers used in this dispatch
   if (qd_kernel->get_args_buffer_size()) {
+    if (args_forensic_on) {
+      // Snapshot AFTER the last record-time write (host_to_device blit, max reducers,
+      // adstack metadata all precede this point); execution has not happened yet.
+      uint64_t va = device_->get_memory_physical_pointer(*args_buffer);
+      uint64_t h = args_forensic_hash(args_buffer.get(), qd_kernel->get_args_buffer_size());
+      args_forensic_[va] = {h, args_forensic_marker, args_buffer->alloc_id};
+      // Encode-bytes log: on a later mismatch the corrupted bytes can be matched back to
+      // the launch whose record produced them, identifying the writer by content.
+      {
+        void *mapped = nullptr;
+        if (device_->map(*args_buffer, &mapped) == RhiResult::success) {
+          const unsigned char *p = reinterpret_cast<const unsigned char *>(mapped);
+          std::fprintf(stderr, "[args_forensic] ENCODE marker=%llu va=0x%llx size=%llu bytes:",
+                       (unsigned long long)args_forensic_marker, (unsigned long long)va,
+                       (unsigned long long)qd_kernel->get_args_buffer_size());
+          for (size_t i = 0; i < std::min<size_t>(qd_kernel->get_args_buffer_size(), 32); ++i) {
+            std::fprintf(stderr, " %02x", p[i]);
+          }
+          std::fprintf(stderr, "\n");
+          std::fflush(stderr);
+          device_->unmap(*args_buffer);
+        }
+      }
+    }
     args_pending_ids_.emplace(args_buffer->alloc_id, qd_kernel->get_args_buffer_size());
     ctx_buffers_.push_back(std::move(args_buffer));
   }
@@ -1286,6 +1355,68 @@ void GfxRuntime::launch_kernel(KernelHandle handle, LaunchContextBuilder &host_c
   }
 
   submit_current_cmdlist_if_timeout();
+}
+
+// [island-ctx-resident] QD_ARGS_FORENSIC=1 member helpers. Protocol: launch_kernel
+// hashes the args buffer after its last record-time write and stores (hash, marker) in
+// args_forensic_; every later observation (pool fetch, drain-point harvest) re-hashes
+// and reports a mismatch as a 'G' event -- an args buffer has no legitimate writer
+// between record and drain, so any mismatch is a foreign write in the
+// (encode, execution] window.
+uint64_t GfxRuntime::args_forensic_hash(DeviceAllocation *alloc, size_t size) {
+  void *mapped = nullptr;
+  // NOTE: map (not map_range): a pooled buffer may be larger than the caller's logical
+  // args size but the assert inside map_range would fire on any (size > memory.size())
+  // mismatch; hashing reads at most 128 bytes of a Shared-mode buffer, which is mapped
+  // contiguously in the unified address space.
+  if (device_->map(*alloc, &mapped) != RhiResult::success) {
+    return 0xdeadULL;
+  }
+  uint64_t h = 1469598103934665603ULL;
+  const unsigned char *p = reinterpret_cast<const unsigned char *>(mapped);
+  for (size_t i = 0; i < std::min(size, size_t{128}); ++i) {
+    h = (h ^ p[i]) * 1099511628211ULL;
+  }
+  device_->unmap(*alloc);
+  return h;
+}
+
+void GfxRuntime::args_forensic_verify(DeviceAllocation *alloc, size_t size, uint64_t launch_seq_marker,
+                                       const char *where) {
+  static const bool on = [] {
+    const char *v = std::getenv("QD_ARGS_FORENSIC");
+    return v != nullptr && std::string(v) == "1";
+  }();
+  if (!on || alloc == nullptr) return;
+  uint64_t va = device_->get_memory_physical_pointer(*alloc);
+  auto it = args_forensic_.find(va);
+  if (it == args_forensic_.end()) return;
+  if (it->second.alloc_id != alloc->alloc_id) return;  // VA recycled to a different buffer
+  uint64_t now = args_forensic_hash(alloc, size);
+  if (now != it->second.hash) {
+    quadrants::lang::qd_alloc_log_emit('G', va, size, (void *)(uintptr_t)it->second.marker, now, it->second.hash);
+    std::fprintf(stderr,
+                 "[args_forensic] MISMATCH %s encode_marker=%llu observed_marker=%llu va=0x%llx encode_hash=0x%llx now=0x%llx\n",
+                 where, (unsigned long long)it->second.marker, (unsigned long long)launch_seq_marker,
+                 (unsigned long long)va, (unsigned long long)it->second.hash, (unsigned long long)now);
+    // Hex dump of the first 64 bytes to identify the writer by content pattern.
+    {
+      void *mapped = nullptr;
+      if (device_->map(*alloc, &mapped) == RhiResult::success) {
+        const unsigned char *p = reinterpret_cast<const unsigned char *>(mapped);
+        std::fprintf(stderr, "[args_forensic]   bytes0_32:");
+        for (size_t i = 0; i < 32; ++i) std::fprintf(stderr, " %02x", p[i]);
+        std::fprintf(stderr, "\n[args_forensic]   bytes32_64:");
+        for (size_t i = 32; i < 64; ++i) std::fprintf(stderr, " %02x", p[i]);
+        std::fprintf(stderr, "\n");
+        device_->unmap(*alloc);
+      }
+    }
+    std::fflush(stderr);
+    // Re-baseline so the same foreign write is not re-reported at every observation.
+    it->second.hash = now;
+    it->second.marker = launch_seq_marker;
+  }
 }
 
 int GfxRuntime::get_num_tasks(KernelHandle handle) const {
@@ -1350,7 +1481,12 @@ void GfxRuntime::retire_ctx_buffers() {
     }
     const size_t size = it->second;
     args_pending_ids_.erase(it);
+    // [island-ctx-resident] Post-drain integrity check: the stream has drained, so a
+    // mismatch vs the encode-time snapshot is a foreign write that landed inside the
+    // (record, execution] window of the launch that encoded this buffer.
+    args_forensic_verify(buf.get(), size, 0, "harvest");
     if (size > kArgsBufCacheCapBytes) {
+      args_forensic_.erase(device_->get_memory_physical_pointer(*buf));
       continue;
     }
     while (!args_buf_cache_.empty() && args_buf_cache_bytes_ + size > kArgsBufCacheCapBytes) {
@@ -1359,6 +1495,11 @@ void GfxRuntime::retire_ctx_buffers() {
                                        return a.size < b.size;
                                      });
       args_buf_cache_bytes_ -= victim->size;
+      // [island-ctx-resident] Evicted buffers are freed; drop the forensic baseline so a
+      // recycled VA (likely an ndarray that kernels legitimately write) is not reported.
+      if (!args_forensic_.empty()) {
+        args_forensic_.erase(device_->get_memory_physical_pointer(*victim->buf));
+      }
       args_buf_cache_.erase(victim);
     }
     args_buf_cache_bytes_ += size;
@@ -1480,12 +1621,45 @@ void GfxRuntime::synchronize() {
 // completion); the precise recycling site is not yet pinned - the default flips to the safe model here and the fast
 // path stays available opt-in for bisecting/perf work.
 static bool metal_retained_flush(const ProgramImpl *program_impl) {
+  // Q2 (perf/island-ctx-resident, §九十六 残留收尾): DEFAULT FLIP 0 -> 1. The retained
+  // fast path replaces the per-33-launch safety-valve GPU drain with a plain flush
+  // (measured fwd 3.10 -> 2.63 ms/step at pendula nw=64 T=3 = 1.18x, metal_fwd/mjx_fwd
+  // 1.81-1.84). The historical blocker -- the island ~1/30 silent wrong-physics residual
+  // traced to the S2 release-at-flush recycling per-launch ctx buffers into the
+  // stale-args replay window (see metal_retained_park_ctx) -- is closed by parking those
+  // buffers until the drain-point harvest, verified by the island idempotency probe
+  // (30 trials x 10 rounds zero failures under flush=1), flex trajectory 5 rounds x 2
+  // clean, and the AD canary 10/10 x 3 (max_err 1.19e-07). QD_METAL_RETAINED_FLUSH=0
+  // restores the drain-per-valve model bit-for-bit (rollback valve).
   static const bool enabled = [] {
     const char *v = std::getenv("QD_METAL_RETAINED_FLUSH");
-    return v != nullptr && std::string(v) == "1";
+    return v == nullptr || std::string(v) != "0";  // default on; =0 = rollback
   }();
   return enabled && program_impl != nullptr && program_impl->config != nullptr &&
          program_impl->config->arch == Arch::metal;
+}
+
+// [island-ctx-resident] QD_METAL_RETAINED_PARK_CTX (default 1; =0 restores the S2
+// release-at-flush model bit-for-bit). Under flush=1 the S2 drop releases each launch's
+// per-launch ctx args/ret/metadata buffers into the deferred-free chain at every flush;
+// those frees fire at cmdbuf-completion handlers, and the freed VAs/slots recycle back
+// into the allocator while stale holders (the §九十六 / §七十二 P0 stale-args replay
+// channel, confirmed by QD_ARGS_FORENSIC) re-write old recorded-args bytes through the
+// recycled identities. When a replay lands inside a live launch's (record, execution]
+// window the kernel reads corrupted pointers/scalars -- the island ~1/30 residual
+// (nefc transiently 0 / efc_type garbage, post-hoc buffers clean). Parking the ctx
+// buffers until the drain-point harvest (`retire_ctx_buffers`, only reachable after the
+// stream has drained) keeps them out of the mid-window free/recycle churn entirely --
+// the same buffer lifecycle that flush=0 (park-until-drain) runs clean under, while
+// retaining flush=1's no-per-flush-drain submit model (the perf point of the fast path).
+// Memory cost: ctx_buffers_ grows by (launches-between-drains x per-launch ctx bytes)
+// and is capped by the R3b/R3a pool harvest at the next drain.
+static bool metal_retained_park_ctx() {
+  static const bool enabled = [] {
+    const char *v = std::getenv("QD_METAL_RETAINED_PARK_CTX");
+    return v == nullptr || std::string(v) != "0";  // default on; =0 = S2 drop restored
+  }();
+  return enabled;
 }
 
 // S1 取证: 'R' 事件发射经 rhi/alloc_log_hook.h 的注册钩子(Metal RHI 在 QD_ALLOC_LOG 门下
@@ -1512,7 +1686,7 @@ StreamSemaphore GfxRuntime::flush() {
     // be unsound (deterministic GPU-side corruption/hang at the same launch with
     // RETAINED_FLUSH=1, clean 3/3 with the safe park-until-drain model). Ext-array mirrors
     // stay parked either way (R3a pool inputs; reuse needs GPU idle).
-    if (retained && !retained_unsafe) {
+    if (retained && !retained_unsafe && !metal_retained_park_ctx()) {
       for (auto &buf : ctx_buffers_) {
         if (ext_mirror_pending_ids_.count(buf->alloc_id)) {
           keep.push_back(std::move(buf));
@@ -1523,6 +1697,11 @@ StreamSemaphore GfxRuntime::flush() {
         // 落入与 QD_ALLOC_LOG 相同的有序流, 可与旗值/新分配地址对账钉死复用点。
         if (std::getenv("QD_ALLOC_LOG") != nullptr) {
           qd_rt_log('R', device_->get_memory_physical_pointer(*buf), 0, (void *)buf->alloc_id);
+        }
+        // [island-ctx-resident] Dropped buffers are freed at cmdbuf completion; retire the
+        // forensic baseline so a recycled VA is not misreported later.
+        if (!args_forensic_.empty()) {
+          args_forensic_.erase(device_->get_memory_physical_pointer(*buf));
         }
       }
       ctx_buffers_.swap(keep);
@@ -1621,7 +1800,14 @@ void GfxRuntime::submit_current_cmdlist_if_timeout() {
       pending_launches_since_sync_ = 0;
       // Only ext-array mirrors are still parked (R3a pool inputs). Workloads that stream external arrays without
       // ever touching a host observable could still grow that list; keep the coarse drain as a far backstop.
-      if (ctx_buffers_.size() > 1024) {
+      // [island-ctx-resident] Under QD_METAL_RETAINED_PARK_CTX the per-launch ctx args/ret/metadata buffers
+      // stay parked here too (see metal_retained_park_ctx) -- a 1024-entry cap would force a real drain
+      // mid-cycle on launch-dense workloads (fwd ~645 launches x 2-3 ctx bufs > 1024) and give back the
+      // fast path's whole point. Parked bytes are small (per-launch ctx buffers are 112B-1.4KB; 4096
+      // entries ~= 0.5-6 MB) and every host observable (to_numpy / field get) drains and harvests the
+      // list into the capped R3b pool, so 4096 bounds the growth without a GPU drain in practice.
+      const size_t kMaxParkedCtxBuffers = metal_retained_park_ctx() ? size_t{4096} : size_t{1024};
+      if (ctx_buffers_.size() > kMaxParkedCtxBuffers) {
         synchronize();
       }
     } else {
