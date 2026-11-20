@@ -477,6 +477,12 @@ void compile_function(IRNode *ir,
   }
 
   auto current_stage = func->ir_stage();
+  // perf/vec-selective (P2a): functions compile OUTSIDE any kernel scope, so
+  // without this they would take the raw env semantics (wide) while calling
+  // kernels compile suppressed under QD_VEC_SELECTIVE=1 - a mixed form that
+  // asserts in codegen (test_real_func_tuple_ret family). Under the selective
+  // gate only allowlisted reverse kernels may widen; functions stay scalar.
+  const vecsel::ScopedKernelGate vecsel_gate(func->get_name(), /*reverse_mode=*/false);
   auto print = make_pass_printer(verbose, config.print_ir_dbg_info, func->get_name(), ir);
   print("Initial IR");
 
