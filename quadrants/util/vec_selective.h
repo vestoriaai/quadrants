@@ -75,14 +75,29 @@ inline const std::vector<std::string> &latency_chain_names() {
   return names;
 }
 
-inline bool latency_chain_rule(const std::string &kernel_name) {
-  static const std::string suffix = "_reverse_grad";
-  std::string n = kernel_name;
-  if (n.size() > suffix.size() && n.compare(n.size() - suffix.size(), suffix.size(), suffix) == 0) {
-    n.resize(n.size() - suffix.size());
+// The compile-time kernel name is MANGLED: the python layer builds it as
+// "<python-name>_<content-hash>_<instance>[_reverse_grad][_t<task>]" and the
+// python-name itself may carry leading underscores ("_kinematics_tree_...").
+// Match on '_'-bounded token containment so "kinematics_tree" matches
+// "_kinematics_tree_c239e87fb09_0_reverse_grad_t-1" while
+// "flex_face_kinematics" (suffix, not prefix) and unknown kernels stay out.
+inline bool contains_name_token(const std::string &hay, const std::string &needle) {
+  std::size_t pos = 0;
+  while ((pos = hay.find(needle, pos)) != std::string::npos) {
+    const bool left_ok = pos == 0 || hay[pos - 1] == '_';
+    const std::size_t end = pos + needle.size();
+    const bool right_ok = end == hay.size() || hay[end] == '_';
+    if (left_ok && right_ok) {
+      return true;
+    }
+    pos += 1;
   }
+  return false;
+}
+
+inline bool latency_chain_rule(const std::string &kernel_name) {
   for (const auto &a : latency_chain_names()) {
-    if (n == a) {
+    if (contains_name_token(kernel_name, a)) {
       return true;
     }
   }
@@ -107,7 +122,10 @@ class ScopedKernelGate {
     prev_ = tl_gate;
     tl_gate.name = &name_;
     tl_gate.reverse_mode = reverse_mode;
-    tl_gate.allow = latency_chain_rule(name_);
+    // Reverse-only targeting: the S0/R3 labels are reverse-kernel ratios, and
+    // forward compiles of the same names feed the vfd shadow chain whose CPU
+    // wall the wide window measurably hurts (§九十) - keep them scalar.
+    tl_gate.allow = reverse_mode && latency_chain_rule(name_);
   }
 
   ~ScopedKernelGate() {
@@ -122,6 +140,13 @@ class ScopedKernelGate {
   GateState prev_;
 };
 
+// NOTE(ir/statements.h deliberately NOT gated): the adstack slot predicate
+// there (is_vector_adstack_slot_dtype) only matters when an AdStackAllocaStmt
+// with a tensor dtype survives scalarize; scalarize's own (gated) predicate
+// already splits those stacks for suppressed kernels, so a suppressed kernel's
+// post-scalarize IR carries no tensor-dt adstacks and the slot question never
+// arises. Keeping statements.h pristine avoids recompiling its whole fan-out.
+//
 // The single predicate the gate family consults. True = this compile must
 // behave as if the whole vec-exempt env family were unset.
 //  - QD_VEC_SELECTIVE=0: never (R3 global-switch semantics verbatim);
