@@ -412,6 +412,16 @@ class SrcInfoGuard:
         self.info_stack.pop()
 
 
+# [ad-grad-hv] ndarray grad companions inherit the primal's host_visible
+# placement (default on; QD_AD_GRAD_HV=0 reverts to device-private companions).
+try:
+    import os as _os
+
+    _AD_GRAD_HV = _os.environ.get("QD_AD_GRAD_HV", "1") != "0"
+except ValueError:
+    _AD_GRAD_HV = True
+
+
 class PyQuadrants:
     def __init__(self, kernels=None):
         self.materialized = False
@@ -1155,7 +1165,16 @@ def ndarray(dtype, shape, needs_grad=False, host_visible=False):
             raise QuadrantsRuntimeError(
                 f"{dt} is not supported for ndarray with `needs_grad=True` or `needs_dual=True`."
             )
-        x_grad = ndarray(dtype, shape, needs_grad=False)
+        # [ad-grad-hv] The grad companion inherits the primal's host_visible
+        # placement: host-visible primals (e.g. the per-step host-traffic
+        # buffers the warp-bridge allocates) previously got device-private
+        # grads, so every `.grad.to_numpy()/from_numpy()` paid the bridge
+        # kernel + per-call sync drain (the "grad-buffer bridge",
+        # §一百零一 C2 ②). Inheriting routes those reads/writes through the R5
+        # map+memcpy fast path (bit-identical bytes). QD_AD_GRAD_HV=0 reverts
+        # to the legacy device-private companion.
+        grad_hv = host_visible if _AD_GRAD_HV else False
+        x_grad = ndarray(dtype, shape, needs_grad=False, host_visible=grad_hv)
         x._set_grad(x_grad)  # type: ignore[arg-type]
     return x
 

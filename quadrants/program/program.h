@@ -353,6 +353,15 @@ class QD_DLL_EXPORT Program {
 
   void fill_ndarray_fast_u32(Ndarray *ndarray, uint32_t val);
 
+  // [ad-batch-clear] Zero-fill a batch of ndarrays with one submission. On the gfx
+  // backends all fills are encoded into a single command list and submitted once
+  // (async, same-stream ordering), replacing N per-array `fill_ndarray` kernel
+  // launches with one round trip; on the LLVM backends it loops the memset fast
+  // path. Written bytes are identical to per-array `.fill(0)` (float/int zero is
+  // all-zero bits either way). Used by `ad.clear_all_gradients`'s ndarray-grad
+  // wipe (QD_AD_BATCH_CLEAR gate).
+  void zero_fill_ndarray_batch(const std::vector<Ndarray *> &ndarrays);
+
   Identifier get_next_global_id(const std::string &name = "") {
     return Identifier(global_id_counter_++, name);
   }

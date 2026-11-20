@@ -6,6 +6,7 @@ This module supplies two decorators for users to customize their
 gradient computation task.
 """
 
+import os
 import warnings
 from functools import reduce
 
@@ -21,6 +22,14 @@ from quadrants.lang.kernel_impl import kernel
 from quadrants.lang.snode import SNode
 from quadrants.types import ndarray, template
 from quadrants.types.enums import AutodiffMode, SNodeGradType
+
+# [ad-batch-clear] Batch the Tape-entry ndarray-grad zero wipe into one
+# `zero_fill_ndarray_batch` submission (default on). QD_AD_BATCH_CLEAR=0
+# reverts to per-array `.fill(0)` kernel launches.
+try:
+    _AD_BATCH_CLEAR = os.environ.get("QD_AD_BATCH_CLEAR", "1") != "0"
+except ValueError:
+    _AD_BATCH_CLEAR = True
 
 
 class GradChecker:
@@ -324,9 +333,25 @@ def clear_all_gradients(gradient_type=SNodeGradType.ADJOINT):
     # needs_grad=True (grad-scratch included), so a tape re-entry would
     # otherwise accumulate onto stale adjoints from the previous iteration.
     if gradient_type == SNodeGradType.ADJOINT:
+        grads = []
         for arr in list(impl.get_runtime().ndarrays):
             g = getattr(arr, "grad", None)
             if g is not None:
+                grads.append(g)
+        if not grads:
+            return
+        # [ad-batch-clear] The per-array `g.fill(0)` loop launched one
+        # `fill_ndarray` kernel per grad companion (~150+ on the humanoid AD
+        # fixture) at every Tape entry -- the dominant invisible fwd-window fill
+        # burst (§一百零一 C2 ①: fwd 183 fills/cycle, of which ~159 here). One
+        # `zero_fill_ndarray_batch` call encodes all fills into a single command
+        # list submission on gfx backends (same all-zero bytes, same stream
+        # ordering after the SNode clear above). QD_AD_BATCH_CLEAR=0 reverts to
+        # the per-array kernel-launch loop (bit-identical result).
+        if _AD_BATCH_CLEAR:
+            impl.get_runtime().prog.zero_fill_ndarray_batch([g.arr for g in grads])
+        else:
+            for g in grads:
                 g.fill(0)
 
 

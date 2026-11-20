@@ -590,6 +590,36 @@ void Program::fill_ndarray_fast_u32(Ndarray *ndarray, uint32_t val) {
   adstack_cache_->bump_ndarray_data_gen(&ndarray->ndarray_alloc_);
 }
 
+void Program::zero_fill_ndarray_batch(const std::vector<Ndarray *> &ndarrays) {
+  if (ndarrays.empty()) {
+    return;
+  }
+  Arch arch = compile_config().arch;
+  if (arch_is_cpu(arch) || arch == Arch::cuda || arch == Arch::amdgpu) {
+    // Same fast path (and same all-zero bytes) as one `.fill(0)` per array on the
+    // LLVM backends; also bumps the adstack-sizer data generation per array exactly
+    // like fill_ndarray_fast_u32.
+    for (Ndarray *arr : ndarrays) {
+      fill_ndarray_fast_u32(arr, /*val=*/0);  // NOLINT
+    }
+    return;
+  }
+  Stream *stream = program_impl_->get_compute_device()->get_compute_stream();
+  auto [cmdlist, res] = stream->new_command_list_unique();
+  QD_ASSERT(res == RhiResult::success);
+  for (Ndarray *arr : ndarrays) {
+    cmdlist->buffer_fill(arr->ndarray_alloc_.get_ptr(0), arr->get_element_size() * arr->get_nelement(),
+                         /*data=*/0);
+    // Mirror fill_ndarray_fast_u32's sizer-cache eviction for host-issued fills.
+    adstack_cache_->bump_ndarray_data_gen(&arr->ndarray_alloc_);
+  }
+  // Async submit: the fills are ordered on the compute stream after everything
+  // previously submitted (e.g. the SNode clear_gradients kernel) and before any
+  // later launches, matching the per-array `fill_ndarray` kernel ordering. No
+  // sync is introduced at the wipe point; the buffers stay alive in `ndarrays_`.
+  stream->submit(cmdlist.get());
+}
+
 std::pair<const StructType *, size_t> Program::get_struct_type_with_data_layout(const StructType *old_ty,
                                                                                 const std::string &layout) {
   return program_impl_->get_struct_type_with_data_layout(old_ty, layout);

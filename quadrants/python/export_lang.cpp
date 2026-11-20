@@ -558,6 +558,18 @@ void export_lang(nb::module_ &m) {
                           int32_t val) { program->fill_ndarray_fast_u32(ndarray, reinterpret_cast<int32_t &>(val)); })
       .def("fill_uint",
            [](Program *program, Ndarray *ndarray, uint32_t val) { program->fill_ndarray_fast_u32(ndarray, val); })
+      .def(
+          "zero_fill_ndarray_batch",
+          [](Program *program, const nb::list &ndarrays) {
+            // [ad-batch-clear] One pybind crossing for the whole Tape-enter ndarray-grad
+            // wipe (QD_AD_BATCH_CLEAR); single cmdlist submission on gfx backends.
+            std::vector<Ndarray *> vec;
+            vec.reserve(ndarrays.size());
+            for (const nb::handle &h : ndarrays) {
+              vec.push_back(nb::cast<Ndarray *>(h));
+            }
+            program->zero_fill_ndarray_batch(vec);
+          })
       .def("get_graphics_device", [](Program *program) { return program->get_graphics_device(); })
       .def("compile_kernel", &Program::compile_kernel, nb::rv_policy::reference)
       .def("launch_kernel", &Program::launch_kernel)
