@@ -56,10 +56,44 @@ static std::string get_loaded_lib_fingerprint() {
   return fingerprint;
 }
 
+// Codegen-relevant QD_* environment variables, hashed into the offline cache
+// key. These envs gate IR passes (scalarize exemptions, vector adstack slots,
+// adjoint-SSA collapse, dead-push elimination) that change the compiled kernel
+// for an otherwise identical config, and they are NOT part of CompileConfig.
+// Without them in the key, a cache dir shared across A/B arms silently reuses
+// binaries compiled under a different env combination - the documented
+// "env not in cache key" false-positive class (house history: invalidated
+// verification results twice, and the §84 real-patient NaN handoff traced to
+// the same mechanism). Curated list on purpose: hashing the whole environment
+// would defeat the cache with unrelated vars (shell noise, tmp paths).
+// Runtime-only knobs (QD_DEBUG_ADSTACK diagnostics, QD_ADSTACK_HEAP_BUDGET_MB
+// dispatch footprint, QD_DUMP_IR) are deliberately excluded - they never
+// change the compiled binary.
+static std::string get_codegen_env_fingerprint() {
+  static const std::vector<std::string> codegen_envs = {
+      "QD_SCALARIZE_VEC_EXEMPT", "QD_VECTOR_ADSTACK",    "QD_ADJOINT_SSA",
+      "QD_VEC_EXEMPT_MAXW",      "QD_VEC_EXEMPT_CMP",    "QD_VEC_EXEMPT_KEEP_STORE",
+      "QD_ELIM_MULTIPUSH_DEADPUSH",
+  };
+  static const std::string fingerprint = [] {
+    BinaryOutputSerializer serializer;
+    serializer.initialize();
+    for (const auto &name : codegen_envs) {
+      const char *val = std::getenv(name.c_str());
+      serializer(name);
+      serializer(val == nullptr ? std::string("<unset>") : std::string(val));
+    }
+    serializer.finalize();
+    return picosha2::hash256_hex_string(serializer.data);
+  }();
+  return fingerprint;
+}
+
 static std::vector<std::uint8_t> get_offline_cache_key_of_compile_config(const CompileConfig &config) {
   BinaryOutputSerializer serializer;
   serializer.initialize();
   serializer(get_loaded_lib_fingerprint());
+  serializer(get_codegen_env_fingerprint());
   serializer(config.arch);
   serializer(config.debug);
   serializer(config.cfg_optimization);

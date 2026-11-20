@@ -816,57 +816,87 @@ void TaskCodeGenLLVM::visit(BinaryOpStmt *stmt) {
   } else if (is_comparison(op)) {
     llvm::Value *cmp = nullptr;
     auto input_type = stmt->lhs->ret_type;
+    // exempt-widen (i32 scatter-mask): the mask compare's operands are i32
+    // laned MatrixInits (offset splat / index ramp), which the exempt value
+    // typing (f32-only) emits as LLVM ARRAYS. LLVM compare builders reject
+    // aggregates, so assemble the CPU-10 pow2-padded vector from the array
+    // lanes first; the pad lanes stay undef and are never consumed (the
+    // Tensor[w] u1 mask only feeds the exempt vector select, which uses the
+    // same padded width). Scalar compares and the f32 vec class (already
+    // vector-typed) pass through unchanged.
+    auto cmp_operand = [&](Stmt *operand) -> llvm::Value * {
+      llvm::Value *v = llvm_val[operand];
+      if (v->getType()->isArrayTy()) {
+        auto *tensor = operand->ret_type.ptr_removed()->cast<TensorType>();
+        QD_ASSERT_INFO(tensor != nullptr && tensor->get_shape().size() == 1,
+                       "vec-exempt cmp: array-typed operand is not a 1-D tensor");
+        unsigned w = 1;
+        unsigned lanes = (unsigned)tensor->get_num_elements();
+        while (w < lanes)
+          w <<= 1;
+        auto *elt_ty = llvm::cast<llvm::ArrayType>(v->getType())->getElementType();
+        auto *vec_ty = llvm::FixedVectorType::get(elt_ty, w);
+        llvm::Value *assembled = llvm::UndefValue::get(vec_ty);
+        for (unsigned i = 0; i < lanes; i++)
+          assembled =
+              builder->CreateInsertElement(assembled, builder->CreateExtractValue(v, {i}), (uint64_t)i);
+        return assembled;
+      }
+      return v;
+    };
+    llvm::Value *cmp_lhs = cmp_operand(stmt->lhs);
+    llvm::Value *cmp_rhs = cmp_operand(stmt->rhs);
     if (op == BinaryOpType::cmp_eq) {
       if (is_real(input_type.get_element_type())) {
-        cmp = builder->CreateFCmpOEQ(llvm_val[stmt->lhs], llvm_val[stmt->rhs]);
+        cmp = builder->CreateFCmpOEQ(cmp_lhs, cmp_rhs);
       } else {
-        cmp = builder->CreateICmpEQ(llvm_val[stmt->lhs], llvm_val[stmt->rhs]);
+        cmp = builder->CreateICmpEQ(cmp_lhs, cmp_rhs);
       }
     } else if (op == BinaryOpType::cmp_le) {
       if (is_real(input_type.get_element_type())) {
-        cmp = builder->CreateFCmpOLE(llvm_val[stmt->lhs], llvm_val[stmt->rhs]);
+        cmp = builder->CreateFCmpOLE(cmp_lhs, cmp_rhs);
       } else {
         if (is_signed(input_type.get_element_type())) {
-          cmp = builder->CreateICmpSLE(llvm_val[stmt->lhs], llvm_val[stmt->rhs]);
+          cmp = builder->CreateICmpSLE(cmp_lhs, cmp_rhs);
         } else {
-          cmp = builder->CreateICmpULE(llvm_val[stmt->lhs], llvm_val[stmt->rhs]);
+          cmp = builder->CreateICmpULE(cmp_lhs, cmp_rhs);
         }
       }
     } else if (op == BinaryOpType::cmp_ge) {
       if (is_real(input_type.get_element_type())) {
-        cmp = builder->CreateFCmpOGE(llvm_val[stmt->lhs], llvm_val[stmt->rhs]);
+        cmp = builder->CreateFCmpOGE(cmp_lhs, cmp_rhs);
       } else {
         if (is_signed(input_type.get_element_type())) {
-          cmp = builder->CreateICmpSGE(llvm_val[stmt->lhs], llvm_val[stmt->rhs]);
+          cmp = builder->CreateICmpSGE(cmp_lhs, cmp_rhs);
         } else {
-          cmp = builder->CreateICmpUGE(llvm_val[stmt->lhs], llvm_val[stmt->rhs]);
+          cmp = builder->CreateICmpUGE(cmp_lhs, cmp_rhs);
         }
       }
     } else if (op == BinaryOpType::cmp_lt) {
       if (is_real(input_type.get_element_type())) {
-        cmp = builder->CreateFCmpOLT(llvm_val[stmt->lhs], llvm_val[stmt->rhs]);
+        cmp = builder->CreateFCmpOLT(cmp_lhs, cmp_rhs);
       } else {
         if (is_signed(input_type.get_element_type())) {
-          cmp = builder->CreateICmpSLT(llvm_val[stmt->lhs], llvm_val[stmt->rhs]);
+          cmp = builder->CreateICmpSLT(cmp_lhs, cmp_rhs);
         } else {
-          cmp = builder->CreateICmpULT(llvm_val[stmt->lhs], llvm_val[stmt->rhs]);
+          cmp = builder->CreateICmpULT(cmp_lhs, cmp_rhs);
         }
       }
     } else if (op == BinaryOpType::cmp_gt) {
       if (is_real(input_type.get_element_type())) {
-        cmp = builder->CreateFCmpOGT(llvm_val[stmt->lhs], llvm_val[stmt->rhs]);
+        cmp = builder->CreateFCmpOGT(cmp_lhs, cmp_rhs);
       } else {
         if (is_signed(input_type.get_element_type())) {
-          cmp = builder->CreateICmpSGT(llvm_val[stmt->lhs], llvm_val[stmt->rhs]);
+          cmp = builder->CreateICmpSGT(cmp_lhs, cmp_rhs);
         } else {
-          cmp = builder->CreateICmpUGT(llvm_val[stmt->lhs], llvm_val[stmt->rhs]);
+          cmp = builder->CreateICmpUGT(cmp_lhs, cmp_rhs);
         }
       }
     } else if (op == BinaryOpType::cmp_ne) {
       if (is_real(input_type.get_element_type())) {
-        cmp = builder->CreateFCmpONE(llvm_val[stmt->lhs], llvm_val[stmt->rhs]);
+        cmp = builder->CreateFCmpONE(cmp_lhs, cmp_rhs);
       } else {
-        cmp = builder->CreateICmpNE(llvm_val[stmt->lhs], llvm_val[stmt->rhs]);
+        cmp = builder->CreateICmpNE(cmp_lhs, cmp_rhs);
       }
     } else {
       QD_NOT_IMPLEMENTED

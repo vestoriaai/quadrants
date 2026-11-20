@@ -1738,8 +1738,22 @@ inline bool is_vector_adstack_slot_dtype(const DataType &dt) {
   auto *tensor = p->cast<TensorType>();
   if (tensor->get_shape().size() != 1)
     return false;
+  // Exempt-window widening (perf/exempt-widen): inclusive [3, MAXW] instead
+  // of the enumerated {3, 4}; QD_VEC_EXEMPT_MAXW (default 4 - bit-compatible
+  // with the historical window on every arch; 10 admits the f32[6|10]
+  // spatial-vector shapes on CPU arms, see transforms/scalarize.cpp
+  // `exempt_window_max_width`) is the lever for wider rows.
+  // `adstack_element_llvm_bytes` below pow2-pads any width, matching
+  // llvm_context's CPU-10 vector typing, so slot layout stays consistent.
+  static const int max_w = [] {
+    const char *env = std::getenv("QD_VEC_EXEMPT_MAXW");
+    if (env == nullptr)
+      return 4;
+    int v = std::atoi(env);
+    return v >= 3 ? v : 4;
+  }();
   const int n = tensor->get_num_elements();
-  if (n != 3 && n != 4)
+  if (n < 3 || n > max_w)
     return false;
   return tensor->get_element_type() == PrimitiveType::f32;
 }

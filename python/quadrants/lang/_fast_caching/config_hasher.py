@@ -1,8 +1,28 @@
+import os
+
 from quadrants.lang import impl
 
 from .hash_utils import hash_iterable_strings
 
 EXCLUDE_PREFIXES = ["_", "offline_cache", "print_", "verbose_"]
+
+# Codegen-relevant QD_* env vars, mirroring `get_codegen_env_fingerprint` in
+# quadrants/analysis/offline_cache_util.cpp (kept in sync manually). They gate
+# IR passes that change the compiled kernel without touching the config, so
+# they must reach the fast-cache L1 key (and through it the L2 key): otherwise
+# a cache dir shared across A/B env arms reuses binaries compiled under a
+# different env combination - the documented "env not in cache key"
+# false-positive class. Runtime-only knobs (diagnostics, dispatch footprint)
+# stay out so they don't defeat the cache.
+CODEGEN_ENV_VARS = (
+    "QD_SCALARIZE_VEC_EXEMPT",
+    "QD_VECTOR_ADSTACK",
+    "QD_ADJOINT_SSA",
+    "QD_VEC_EXEMPT_MAXW",
+    "QD_VEC_EXEMPT_CMP",
+    "QD_VEC_EXEMPT_KEEP_STORE",
+    "QD_ELIM_MULTIPUSH_DEADPUSH",
+)
 
 # Exact key names that do not feed codegen. Matched by full name rather than by prefix, so that config fields added
 # later under the same prefix (say a new cuda_* compiler option) are not silently dropped from the cache key.
@@ -43,6 +63,11 @@ def hash_compile_config() -> str:
             continue
         v = getattr(config, k)
         config_l.append(f"{k}={v}")
+    # Codegen env fingerprint (see CODEGEN_ENV_VARS above): env-gated IR passes
+    # change the compiled kernel for an identical config, so they belong in the
+    # key just like the config fields themselves.
+    for name in CODEGEN_ENV_VARS:
+        config_l.append(f"env:{name}={os.environ.get(name, '<unset>')}")
     config_hash = hash_iterable_strings(config_l, separator="\n")
     return config_hash
 

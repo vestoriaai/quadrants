@@ -24,6 +24,25 @@ inline bool scalarize_vec_exempt_enabled() {
   return enabled;
 }
 
+// Exempt-window widening (perf/exempt-widen): inclusive [3, MAXW] instead of
+// the enumerated {3, 4}. QD_VEC_EXEMPT_MAXW (default 4 - bit-compatible with
+// the historical window; 10 admits the f32[6] / f32[10] spatial-vector shapes
+// on CPU arms) widens the LLVM vector typing; llvm_context `get_data_type`
+// pow2-pads any width (CPU-10), so <8>/<16> (and wider) need no new typing
+// code. Must match the window in transforms/scalarize.cpp
+// (`exempt_window_max_width`) and ir/statements.h
+// (`is_vector_adstack_slot_dtype`).
+inline int codegen_vec_exempt_max_width() {
+  static const int max_w = [] {
+    const char *env = std::getenv("QD_VEC_EXEMPT_MAXW");
+    if (env == nullptr)
+      return 4;
+    int v = std::atoi(env);
+    return v >= 3 ? v : 4;
+  }();
+  return max_w;
+}
+
 inline bool codegen_vec_exempt_value_type(const CompileConfig &config, const Type *dt) {
   if (!scalarize_vec_exempt_enabled() || !arch_is_cpu(config.arch))
     return false;
@@ -31,7 +50,7 @@ inline bool codegen_vec_exempt_value_type(const CompileConfig &config, const Typ
   if (tensor == nullptr || tensor->get_shape().size() != 1)
     return false;
   const int n = tensor->get_num_elements();
-  return (n == 3 || n == 4) && tensor->get_element_type() == PrimitiveType::f32;
+  return n >= 3 && n <= codegen_vec_exempt_max_width() && tensor->get_element_type() == PrimitiveType::f32;
 }
 
 // Parses a C-style printf format string specifier into its constituent parts.

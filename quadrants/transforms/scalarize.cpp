@@ -19,12 +19,13 @@ namespace {
 
 // V1 vector-passthrough prototype (perf/adj-vector-native stage-1).
 // QD_SCALARIZE_VEC_EXEMPT=1 exempts ONE class of small-vector elementwise
-// arithmetic from the stage-14 per-component split: TensorType[3|4] x f32
-// BinaryOp(add/sub/mul/div/min/max) and TernaryOp(select). Those statements
-// survive scalarize in tensor form and reach CPU LLVM codegen as whole-vector
-// ops (codegen_vector_type path; MatrixInitStmt already assembles LLVM
-// vectors). Default OFF: with the env unset every path is byte-identical to
-// the production pipeline.
+// arithmetic from the stage-14 per-component split: 1-D TensorType[3..MAXW] x
+// f32 BinaryOp(add/sub/mul/div/min/max) and TernaryOp(select) (exempt-widen:
+// the historical [3|4] window is now [3, QD_VEC_EXEMPT_MAXW], default 10).
+// Those statements survive scalarize in tensor form and reach CPU LLVM
+// codegen as whole-vector ops (codegen_vector_type path; MatrixInitStmt
+// already assembles LLVM vectors). Default OFF: with the env unset every path
+// is byte-identical to the production pipeline.
 //
 // Scope notes (prototype, not general):
 //   - Chains must stay inside the exempt class: a non-exempt tensor consumer
@@ -80,9 +81,41 @@ bool adj_scatter_cmp_exempt_enabled() {
   return enabled;
 }
 
-bool is_exempt_vec_type(const DataType &dt) {
-  if (!vec_exempt_enabled())
-    return false;
+// Exempt-window widening (perf/exempt-widen): the window is no longer an
+// enumerated {3, 4} lane set but an inclusive bound [3, QD_VEC_EXEMPT_MAXW].
+// DEFAULT 4 reproduces the historical {3, 4} window bit-for-bit on every
+// arch (in particular the SPIR-V/Metal vector emission path and its adstack
+// slot layout are hard-typed to one padded vec4 per slot -
+// kVecSlotWidthF32Elems in spirv_codegen.cpp - so widths > 4 must NOT be
+// exempted on Metal arms; they would survive scalarize and abort SPIR-V
+// codegen loudly). Setting QD_VEC_EXEMPT_MAXW=10 admits the spatial-vector
+// widths f32[6] (cdof/cvel/strain) and f32[10] (cinert/crb) - a CPU-arch
+// measurement lever for the M/crb row widths whose per-lane split dominates
+// the mega reverse t14 (see the W0 census); the codegen plumbing downstream
+// of the predicates is width-generic (llvm_context `get_data_type` pow2-pads
+// any width to <8>/<16> and LLVM lowers wide vectors to NEON q-words;
+// `adstack_element_llvm_bytes` pow2-pads the slot, and the codegen
+// adstack/alloca loops derive lane counts from the TensorType).
+int exempt_window_max_width() {
+  static const int max_w = [] {
+    const char *env = std::getenv("QD_VEC_EXEMPT_MAXW");
+    if (env == nullptr)
+      return 4;
+    int v = std::atoi(env);
+    return v >= 3 ? v : 4;
+  }();
+  return max_w;
+}
+
+// W0 pad account (why single padded <w> slots, not 2x vec3 refactoring):
+//   f32[6]  -> <8>   32B (+33%)  |  2x<4> = 32B (+33%, SAME bytes, 2 slots)
+//   f32[10] -> <16>  64B (+60%)  |  <8>+<4> = 48B (+20%, 2 slots)
+//                                   2x<4>+<2> = 40B (0%, 3 slots)
+// 2x vec3 costs the same memory as <8> at double IR, and true zero-pad
+// layouts cost a NEW producer/consumer splitting pass. The pow2 pad applies
+// only to LLVM-typed slots (CPU-only env); adstack memory grows 33%/60% on
+// the widened slots only. Selection: single <w> slot, accept the pad.
+bool in_exempt_width_window(const DataType &dt) {
   auto p = dt.ptr_removed();
   if (!p->is<TensorType>())
     return false;
@@ -90,9 +123,46 @@ bool is_exempt_vec_type(const DataType &dt) {
   if (tensor->get_shape().size() != 1)
     return false;
   const int n = tensor->get_num_elements();
-  if (n != 3 && n != 4)
+  return n >= 3 && n <= exempt_window_max_width();
+}
+
+bool is_exempt_vec_type(const DataType &dt) {
+  if (!vec_exempt_enabled())
     return false;
+  if (!in_exempt_width_window(dt))
+    return false;
+  auto *tensor = dt.ptr_removed()->cast<TensorType>();
   return tensor->get_element_type() == PrimitiveType::f32;
+}
+
+// Exempt int-mask class (perf/exempt-widen, QD_VEC_EXEMPT_CMP=1): 1-D
+// i32-laned tensors of the same width window. make_adjoint's dynamic-scatter
+// mask is `cmp_eq(MatrixInit(offset splat i32), MatrixInit(index ramp i32))`
+// -> Tensor[w] u1; exempting the i32-laned compare keeps the mask as ONE
+// tensor cmp (codegen: vector ICmp on <pow2(w) x i32>, see the operand
+// normalization in TaskCodeGenLLVM::visit(BinaryOpStmt)). Scoped to compare
+// OPERANDS only - the arithmetic exempt class above stays f32-only.
+// CPU-only in practice: the SPIR-V vector emission path types only the
+// f32/u1 exempt classes (is_vec_value_tensor / is_vec_bool_tensor), so an
+// i32-laned MatrixInit surviving scalarize aborts SPIR-V codegen
+// (spirv_codegen.cpp MatrixInit visitor). Gated on the same
+// QD_VEC_EXEMPT_CMP lever as the f32 whole-cmp exemption so the default
+// (unset) reproduces the pre-widen behavior on every arch.
+bool vec_exempt_cmp_widen_enabled() {
+  static const bool enabled = [] {
+    const char *env = std::getenv("QD_VEC_EXEMPT_CMP");
+    return env != nullptr && std::string(env) == "1";
+  }();
+  return enabled;
+}
+
+bool is_exempt_int_mask_type(const DataType &dt) {
+  if (!vec_exempt_cmp_widen_enabled())
+    return false;
+  if (!in_exempt_width_window(dt))
+    return false;
+  auto *tensor = dt.ptr_removed()->cast<TensorType>();
+  return tensor->get_element_type() == PrimitiveType::i32;
 }
 
 // True when `dt` (an AdStackAllocaStmt::dt) belongs to the vector-adstack
@@ -104,11 +174,29 @@ bool is_vector_adstack_dtype(const DataType &dt) {
 bool is_exempt_vec_value_stmt(Stmt *stmt) {
   // adj-scatter-collapse: compares are judged by their OPERANDS (the result is
   // a Tensor[n] u1, outside the f32 exempt typing), so the ret-type guard
-  // below must not reject them up front.
+  // below must not reject them up front. exempt-widen: i32-laned operands
+  // (the scatter-mask splat/ramp MatrixInits) enter through the int-mask
+  // class; f32 lanes through the arithmetic class.
+  // QD_VEC_EXEMPT_CMP=1 (exempt-widen): whole-tensor f32 compares stay exempt
+  // with just QD_SCALARIZE_VEC_EXEMPT (historically this required
+  // QD_ADJOINT_SSA). Default OFF reproduces the pre-widen 187a02a64
+  // behavior (per-lane split compares under the plain exempt+adstack arm).
   if (auto *bin_early = stmt->cast<BinaryOpStmt>()) {
     if (is_comparison(bin_early->op_type)) {
-      return adj_scatter_cmp_exempt_enabled() && is_exempt_vec_type(bin_early->lhs->ret_type) &&
-             is_exempt_vec_type(bin_early->rhs->ret_type);
+      auto operand_exempt = [](const DataType &dt) {
+        return is_exempt_vec_type(dt) || is_exempt_int_mask_type(dt);
+      };
+      // Both operands must be exempt-class tensors of the SAME width (a
+      // scalar cmp, or a mixed-width cmp, falls through to the per-lane
+      // path below).
+      if ((vec_exempt_cmp_widen_enabled() || adj_scatter_cmp_exempt_enabled()) &&
+          operand_exempt(bin_early->lhs->ret_type) && operand_exempt(bin_early->rhs->ret_type)) {
+        auto *lt = bin_early->lhs->ret_type.ptr_removed()->cast<TensorType>();
+        auto *rt = bin_early->rhs->ret_type.ptr_removed()->cast<TensorType>();
+        if (lt != nullptr && rt != nullptr && lt->get_num_elements() == rt->get_num_elements())
+          return true;
+      }
+      return false;
     }
   }
   if (!is_exempt_vec_type(stmt->ret_type))
@@ -147,11 +235,17 @@ bool is_exempt_vec_value_stmt(Stmt *stmt) {
     auto cond_dt = tern->op1->ret_type.ptr_removed();
     if (cond_dt->is<PrimitiveType>() || tern->op1->is<MatrixInitStmt>())
       return true;
-    // adj-scatter-collapse: cond is an exempt tensor compare (Tensor[3|4] u1).
-    if (adj_scatter_cmp_exempt_enabled() && tern->op1->is<BinaryOpStmt>()) {
+    // adj-scatter-collapse: cond is an exempt tensor compare (Tensor[w] u1,
+    // w in the exempt window; operands f32 lanes or - exempt-widen - the
+    // i32 scatter-mask class).
+    if ((adj_scatter_cmp_exempt_enabled() || vec_exempt_cmp_widen_enabled()) &&
+        tern->op1->is<BinaryOpStmt>()) {
       auto *cond_bin = tern->op1->cast<BinaryOpStmt>();
-      if (is_comparison(cond_bin->op_type) && is_exempt_vec_type(cond_bin->lhs->ret_type) &&
-          is_exempt_vec_type(cond_bin->rhs->ret_type))
+      auto cond_operand_exempt = [](const DataType &dt) {
+        return is_exempt_vec_type(dt) || is_exempt_int_mask_type(dt);
+      };
+      if (is_comparison(cond_bin->op_type) && cond_operand_exempt(cond_bin->lhs->ret_type) &&
+          cond_operand_exempt(cond_bin->rhs->ret_type))
         return true;
     }
     return false;
