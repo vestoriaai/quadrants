@@ -152,18 +152,28 @@ class ScopedKernelGate {
 // post-scalarize IR carries no tensor-dt adstacks and the slot question never
 // arises. Keeping statements.h pristine avoids recompiling its whole fan-out.
 //
-// The single predicate the gate family consults. True = this compile must
+// The single predicate the gate family consults. True = this context must
 // behave as if the whole vec-exempt env family were unset.
 //  - QD_VEC_SELECTIVE=0: never (R3 global-switch semantics verbatim);
-//  - no active scope (runtime queries outside a compile): never;
+//  - selective on, no active scope: SUPPRESSED. Unscoped consumers (runtime
+//    llvm_context get_data_type typing during launch/ret marshalling,
+//    program-init struct layout) must see ONE process-default form, and the
+//    scalar form is it - a "wide when unscoped" default leaked a vector-typed
+//    vec3 into the ret path while the scoped kernel compiled scalar
+//    (test_real_func_tuple_ret family, 4F). Under the selective gate the
+//    process-wide default is scalar; only allowlisted reverse-kernel compile
+//    scopes (and their self-contained modules) widen. Restriction this
+//    imposes: an allowlisted kernel must not RETURN an exempt-class tensor
+//    through the shared ret-marshalling path (none of the current allowlist
+//    does - reverse kernels accumulate into .grad buffers, not rets).
 //  - scope active and classifier said no (forward kernels, shuffle-class
-//    reverse kernels): yes.
+//    reverse kernels, functions): suppressed.
 inline bool suppressed_for_current_kernel() {
   if (!selective_mode_enabled()) {
     return false;
   }
   if (tl_gate.name == nullptr) {
-    return false;
+    return true;
   }
   return !tl_gate.allow;
 }
