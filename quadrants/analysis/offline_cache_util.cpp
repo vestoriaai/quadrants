@@ -69,24 +69,33 @@ static std::string get_loaded_lib_fingerprint() {
 // Runtime-only knobs (QD_DEBUG_ADSTACK diagnostics, QD_ADSTACK_HEAP_BUDGET_MB
 // dispatch footprint, QD_DUMP_IR) are deliberately excluded - they never
 // change the compiled binary.
+//
+// Read per call, NOT cached in a static: most gating sites in the transforms
+// read these envs per compile (transforms/scalarize.cpp QD_VECTOR_ADSTACK /
+// QD_ADJOINT_SSA / QD_VEC_EXEMPT_CMP / QD_VEC_EXEMPT_KEEP_STORE,
+// eliminate_recomputable_pushes.cpp QD_ELIM_MULTIPUSH_DEADPUSH), and the
+// python L1 config_hasher mirror reads them per call too. A static-once
+// snapshot (as introduced in 182f17313) diverges from both whenever an env
+// flips mid-process: the artifact compiled under the *new* value gets stored
+// under the *stale* fingerprint, so a later process that boots with the
+// original env silently loads that wrong binary - the exact cross-env reuse
+// class this fingerprint exists to prevent. Only called per kernel
+// cache-key computation, so the getenv cost is negligible.
 static std::string get_codegen_env_fingerprint() {
   static const std::vector<std::string> codegen_envs = {
       "QD_SCALARIZE_VEC_EXEMPT", "QD_VECTOR_ADSTACK",    "QD_ADJOINT_SSA",
       "QD_VEC_EXEMPT_MAXW",      "QD_VEC_EXEMPT_CMP",    "QD_VEC_EXEMPT_KEEP_STORE",
       "QD_ELIM_MULTIPUSH_DEADPUSH",
   };
-  static const std::string fingerprint = [] {
-    BinaryOutputSerializer serializer;
-    serializer.initialize();
-    for (const auto &name : codegen_envs) {
-      const char *val = std::getenv(name.c_str());
-      serializer(name);
-      serializer(val == nullptr ? std::string("<unset>") : std::string(val));
-    }
-    serializer.finalize();
-    return picosha2::hash256_hex_string(serializer.data);
-  }();
-  return fingerprint;
+  BinaryOutputSerializer serializer;
+  serializer.initialize();
+  for (const auto &name : codegen_envs) {
+    const char *val = std::getenv(name.c_str());
+    serializer(name);
+    serializer(val == nullptr ? std::string("<unset>") : std::string(val));
+  }
+  serializer.finalize();
+  return picosha2::hash256_hex_string(serializer.data);
 }
 
 static std::vector<std::uint8_t> get_offline_cache_key_of_compile_config(const CompileConfig &config) {

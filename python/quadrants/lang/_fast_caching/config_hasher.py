@@ -14,6 +14,12 @@ EXCLUDE_PREFIXES = ["_", "offline_cache", "print_", "verbose_"]
 # different env combination - the documented "env not in cache key"
 # false-positive class. Runtime-only knobs (diagnostics, dispatch footprint)
 # stay out so they don't defeat the cache.
+#
+# Read per call on BOTH ends (the C++ mirror reads getenv per key computation,
+# not from a process-static snapshot): the gating sites in the transforms also
+# read these envs per compile, so a cached snapshot diverges from actual
+# codegen behavior whenever an env flips mid-process and can key a binary with
+# the wrong fingerprint.
 CODEGEN_ENV_VARS = (
     "QD_SCALARIZE_VEC_EXEMPT",
     "QD_VECTOR_ADSTACK",
