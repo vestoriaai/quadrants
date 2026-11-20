@@ -84,11 +84,11 @@ bool adj_scatter_cmp_exempt_enabled() {
 // Exempt-window widening (perf/exempt-widen): the window is no longer an
 // enumerated {3, 4} lane set but an inclusive bound [3, QD_VEC_EXEMPT_MAXW].
 // DEFAULT 4 reproduces the historical {3, 4} window bit-for-bit on every
-// arch (in particular the SPIR-V/Metal vector emission path and its adstack
-// slot layout are hard-typed to one padded vec4 per slot -
-// kVecSlotWidthF32Elems in spirv_codegen.cpp - so widths > 4 must NOT be
-// exempted on Metal arms; they would survive scalarize and abort SPIR-V
-// codegen loudly). Setting QD_VEC_EXEMPT_MAXW=10 admits the spatial-vector
+// arch. Since perf/metal-slotw the SPIR-V/Metal emission path carries widths
+// up to 16 as chunked values (struct of <=4-lane vectors; Vulkan forbids
+// >4-lane OpTypeVector) with ceil(n/4)-vec4-granule adstack slots, so widths
+// 5..16 may be exempted on Metal arms too - widths beyond 16 still abort
+// SPIR-V codegen loudly. Setting QD_VEC_EXEMPT_MAXW=10 admits the spatial-vector
 // widths f32[6] (cdof/cvel/strain) and f32[10] (cinert/crb) - a CPU-arch
 // measurement lever for the M/crb row widths whose per-lane split dominates
 // the mega reverse t14 (see the W0 census); the codegen plumbing downstream

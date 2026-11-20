@@ -58,25 +58,58 @@ using namespace detail;
 // ir/statements.h (both env-gated upstream, arch-independent); no additional SPIR-V-side env gate is
 // needed because demand here is driven purely by IR content that only exists when those envs are on.
 
-// True for the exempt vec class: 1-D Tensor[3|4] x f32.
-bool is_vec_value_tensor(const DataType &dt) {
+// perf/metal-slotw: the >4-lane extension of the vec-exempt value class is gated on the SAME
+// upstream lever that admits such tensors into whole-tensor form (QD_SCALARIZE_VEC_EXEMPT=1,
+// optionally widened by QD_VEC_EXEMPT_MAXW). Without that env, width-[5..16] tensors can still
+// reach SPIR-V codegen through non-exempt routes (observed: the plain-arith Tensor(6) forward on
+// the metal arm, which the {3,4}-window code handled through its scalar/array paths); admitting
+// them into the chunked VALUE class there would silently type statements whose consumers (per-lane
+// MatrixPtr addressing) only exist in the exempt whole-tensor form. Gate restores byte-identical
+// env-off behaviour; {3,4} stays demand-driven exactly as in perf/spirv-vector.
+bool wide_vec_value_class_enabled() {
+  static const bool enabled = [] {
+    const char *env = std::getenv("QD_SCALARIZE_VEC_EXEMPT");
+    return env != nullptr && std::string(env) == "1";
+  }();
+  return enabled;
+}
+
+// True for the exempt vec class: 1-D Tensor[3..16] x f32. Widths 3 and 4 map
+// to a single OpTypeVector value (perf/spirv-vector); widths 5..16
+// (perf/metal-slotw, admitted upstream by QD_VEC_EXEMPT_MAXW>4) are carried
+// as CHUNKED values (struct of <=4-lane vectors) because Vulkan forbids the
+// Vector16 capability - spirv-val rejects any OpTypeVector wider than 4
+// ("requires the Vector16 capability") and that capability is not allowed by
+// any Vulkan environment (MoltenVK included).
+int vec_value_tensor_width(const DataType &dt) {
   auto p = dt.ptr_removed();
   if (!p->is<TensorType>()) {
-    return false;
+    return 0;
   }
   auto *tensor = p->cast<TensorType>();
   if (tensor->get_shape().size() != 1) {
-    return false;
+    return 0;
   }
   const int n = tensor->get_num_elements();
-  if (n != 3 && n != 4) {
-    return false;
+  if (n < 3 || n > 16) {
+    return 0;
   }
-  return tensor->get_element_type() == PrimitiveType::f32;
+  if (n > 4 && !wide_vec_value_class_enabled()) {
+    return 0;
+  }
+  if (tensor->get_element_type() != PrimitiveType::f32) {
+    return 0;
+  }
+  return n;
 }
 
-// True for whole-tensor compare results: 1-D Tensor[3|4] x u1 (adjoint-scatter cmp exemption). These
-// map to OpTypeVector<bool> - legal as OpFOrd* comparison results and as OpSelect conds.
+bool is_vec_value_tensor(const DataType &dt) {
+  return vec_value_tensor_width(dt) != 0;
+}
+
+// True for whole-tensor compare results: 1-D Tensor[3..16] x u1 (adjoint-scatter cmp exemption). These
+// map to OpTypeVector<bool> for widths <=4 or a chunked struct of bool vectors for widths >4 - both
+// legal as OpFOrd* comparison results and as OpSelect conds.
 bool is_vec_bool_tensor(const DataType &dt) {
   auto p = dt.ptr_removed();
   if (!p->is<TensorType>()) {
@@ -87,38 +120,105 @@ bool is_vec_bool_tensor(const DataType &dt) {
     return false;
   }
   const int n = tensor->get_num_elements();
-  if (n != 3 && n != 4) {
+  if (n < 3 || n > 16) {
+    return false;
+  }
+  if (n > 4 && !wide_vec_value_class_enabled()) {
     return false;
   }
   return tensor->get_element_type() == PrimitiveType::u1;
 }
 
+// perf/metal-slotw: chunk layout for a wide (>4-lane) exempt value. Every
+// chunk is a legal Vulkan vector width (2..4) and the chunk count equals the
+// heap-slot vec4-granule count ceil(n/4), so chunk i lives in heap granule i.
+// Widths that are 1 mod 4 (5, 9, 13) borrow one lane from the previous chunk
+// (last two chunks become 3+2) because 1-lane vectors are illegal in SPIR-V.
+std::vector<uint32_t> wide_chunk_widths(uint32_t n) {
+  QD_ASSERT(n >= 5 && n <= 16);
+  std::vector<uint32_t> chunks;
+  uint32_t remaining = n;
+  while (remaining > 0) {
+    uint32_t take = remaining > 4 ? 4 : remaining;
+    if (remaining - take == 1) {
+      take -= 1;  // leave 2 lanes for the final chunk instead of an illegal 1
+    }
+    chunks.push_back(take);
+    remaining -= take;
+  }
+  return chunks;
+}
+
+// Extract chunk `i` of a wide (chunked-struct) value.
+spirv::Value wide_chunk_extract(spirv::IRBuilder &ir, spirv::Value v, uint32_t chunk_width, uint32_t i) {
+  spirv::SType chunk_type = ir.get_vector_type(ir.f32_type(), chunk_width);
+  return ir.make_value(spv::OpCompositeExtract, chunk_type, v, i);
+}
+
+// Extract chunk `i` of a wide BOOL (chunked-struct) value.
+spirv::Value wide_bool_chunk_extract(spirv::IRBuilder &ir, spirv::Value v, uint32_t chunk_width, uint32_t i) {
+  spirv::SType chunk_type = ir.get_vector_type(ir.bool_type(), chunk_width);
+  return ir.make_value(spv::OpCompositeExtract, chunk_type, v, i);
+}
+
+// Assemble a wide value from its chunk values.
+spirv::Value wide_chunk_construct(spirv::IRBuilder &ir, const std::vector<spirv::Value> &chunks) {
+  std::vector<spirv::SType> member_types;
+  member_types.reserve(chunks.size());
+  for (const auto &c : chunks) {
+    member_types.push_back(c.stype);
+  }
+  return ir.composite_construct(ir.get_chunked_vector_struct_type(member_types), chunks);
+}
+
 // Resolve the SPIR-V SType for a statement value type. Primitives map exactly as
 // `get_primitive_type` (including its loud error for anything unexpected); the two vec-window tensor
-// classes map to OpTypeVector whose `dt` carries the component primitive so the scalar arithmetic
-// helpers' is_real/is_integral dispatch keeps working component-wise.
+// classes map to OpTypeVector (widths <=4, `dt` carrying the component primitive so the scalar
+// arithmetic helpers' is_real/is_integral dispatch keeps working component-wise) or, for widths >4,
+// to a chunked struct of <=4-lane vectors (see `wide_chunk_widths`).
 spirv::SType value_stype_for(spirv::IRBuilder &ir, const DataType &dt) {
   auto p = dt.ptr_removed();
   if (is_vec_value_tensor(p)) {
-    const int n = p->cast<TensorType>()->get_num_elements();
-    return ir.get_vector_type(ir.f32_type(), uint32_t(n));
+    const uint32_t n = uint32_t(p->cast<TensorType>()->get_num_elements());
+    if (n <= 4) {
+      return ir.get_vector_type(ir.f32_type(), n);
+    }
+    std::vector<spirv::SType> members;
+    for (uint32_t w : wide_chunk_widths(n)) {
+      members.push_back(ir.get_vector_type(ir.f32_type(), w));
+    }
+    return ir.get_chunked_vector_struct_type(members);
   }
   if (is_vec_bool_tensor(p)) {
-    const int n = p->cast<TensorType>()->get_num_elements();
-    return ir.get_vector_type(ir.bool_type(), uint32_t(n));
+    const uint32_t n = uint32_t(p->cast<TensorType>()->get_num_elements());
+    if (n <= 4) {
+      return ir.get_vector_type(ir.bool_type(), n);
+    }
+    std::vector<spirv::SType> members;
+    for (uint32_t w : wide_chunk_widths(n)) {
+      members.push_back(ir.get_vector_type(ir.bool_type(), w));
+    }
+    return ir.get_chunked_vector_struct_type(members);
   }
   return ir.get_primitive_type(dt);
 }
 
-// The padded vec4 heap-slot lane count for an adstack whose element type is a vec-window tensor
-// (3 -> 4, 4 -> 4). Mirrors the CPU side's `adstack_element_llvm_bytes` pow2 pad: MSL buffer members
-// of float3 occupy 16B, so every vector slot is backed by a full vec4 worth of heap.
+// The padded heap-slot width in f32 elems for an adstack whose element type is a vec-window tensor.
+// Widths 3|4 pad to one vec4 granule (perf/spirv-vector, unchanged); wider values occupy
+// ceil(n/4) vec4 granules (perf/metal-slotw) - one granule per chunk of the chunked value
+// representation. Mirrors the CPU side's `adstack_element_llvm_bytes` pow2 pad in spirit (MSL buffer
+// members of float3 occupy 16B) but without the pow2 round-up: the heap view stays vec4-granular, so
+// any multiple of 4 is directly addressable (n=10 costs 12 elems, not the CPU-side 16).
 uint32_t vec_slot_padded_width(const DataType &elem_dt) {
   QD_ASSERT(is_vec_value_tensor(elem_dt));
-  return 4;
+  const uint32_t n = uint32_t(vec_value_tensor_width(elem_dt));
+  return n <= 4 ? 4u : 4u * ((n + 3u) / 4u);
 }
 
-// F32-element width of one padded vector adstack heap slot (primal or adjoint half).
+// F32-element width of one vec4 GRANULE of the float-heap vec4 view (perf/metal-slotw: a vector
+// adstack heap slot now spans `vec_slot_padded_width / kVecSlotWidthF32Elems` granules - 1 for
+// n<=4, ceil(n/4) for wider values). This is the width of the heap's vec4 VIEW type and of the
+// per-granule pad/narrow below; the per-SLOT width is `vec_slot_padded_width`.
 constexpr uint32_t kVecSlotWidthF32Elems = 4;
 
 // Pad a vector value up to the padded slot width (missing lanes become undef via the 0xffffffff
@@ -356,7 +456,7 @@ TaskCodegen::Result TaskCodegen::run() {
           num_ad_stacks_++;
           task_has_vec_slots = true;
           aligned_stride_f = (aligned_stride_f + 3u) & ~3u;
-          aligned_stride_f += 2u * uint32_t(alloca->max_size) * kVecSlotWidthF32Elems;
+          aligned_stride_f += 2u * uint32_t(alloca->max_size) * vec_slot_padded_width(alloca->ret_type);
           // Tensor stacks never join the bootstrap set: the shared analysis's bootstrap matcher is
           // scalar-typed, and an unrecognized bootstrap push executing outside the LCA would write
           // through an unclaimed row id. Folding its block into the LCA below keeps it safe at the
@@ -674,6 +774,8 @@ void TaskCodegen::visit(MatrixInitStmt *stmt) {
   // perf/spirv-vector: whole-tensor construct of the scalarize vec-exempt class. The lanes are
   // scalar f32 values (ConstStmt or loads); OpCompositeConstruct with N scalar constituents builds
   // the OpTypeVector value. Non-vec-window MatrixInits never reach here (scalarize lowers them).
+  // perf/metal-slotw: widths >4 construct per chunk (each chunk an OpTypeVector of <=4 lanes) and
+  // assemble the chunked struct - a single wide OpTypeVector is illegal under Vulkan (no Vector16).
   QD_ASSERT_INFO(is_vec_value_tensor(stmt->ret_type) || is_vec_bool_tensor(stmt->ret_type),
                  "SPIR-V codegen: MatrixInitStmt of non-exempt tensor type {} reached codegen; the "
                  "scalarize pass should have lowered it. QD_SCALARIZE_VEC_EXEMPT=1 requires the "
@@ -684,6 +786,23 @@ void TaskCodegen::visit(MatrixInitStmt *stmt) {
   lanes.reserve(stmt->values.size());
   for (const auto *lane : stmt->values) {
     lanes.push_back(ir_->query_value(lane->raw_name()));
+  }
+  if (vec_type.flag == TypeKind::kStruct) {
+    // Chunked assembly: chunk i takes lanes [offset, offset+w).
+    const uint32_t n = uint32_t(stmt->values.size());
+    bool bool_result = is_vec_bool_tensor(stmt->ret_type);
+    std::vector<spirv::Value> chunks;
+    uint32_t lane_off = 0;
+    for (uint32_t w : wide_chunk_widths(n)) {
+      spirv::SType chunk_type =
+          bool_result ? ir_->get_vector_type(ir_->bool_type(), w) : ir_->get_vector_type(ir_->f32_type(), w);
+      chunks.push_back(ir_->composite_construct(chunk_type, std::vector<spirv::Value>(
+                                                                 lanes.begin() + lane_off,
+                                                                 lanes.begin() + lane_off + w)));
+      lane_off += w;
+    }
+    ir_->register_value(stmt->raw_name(), wide_chunk_construct(*ir_, chunks));
+    return;
   }
   spirv::Value ret = ir_->composite_construct(vec_type, lanes);
   ir_->register_value(stmt->raw_name(), ret);
@@ -702,7 +821,7 @@ void TaskCodegen::visit(AllocaStmt *alloca) {
     // first read can precede the first write in the reverse pass). Shared arrays keep the array
     // layout below: workgroup memory vector layout under MSL is a separate concern (see the
     // metal tensor-shared write blocker) and is out of scope for the vec-value path.
-    if (!alloca->is_shared && is_vec_value_tensor(alloca_type)) {
+    if (!alloca->is_shared && is_vec_value_tensor(alloca_type) && vec_value_tensor_width(alloca_type) <= 4) {
       spirv::SType vec_type = value_stype_for(*ir_, alloca_type);
       ptr_val = ir_->alloca_variable(vec_type);
       ir_->store_variable(ptr_val, ir_->get_composite_zero(vec_type));
@@ -775,6 +894,26 @@ void TaskCodegen::visit(LocalLoadStmt *stmt) {
   spirv::Value val;
   if (uint_backed_shared_float_ptr_stmts_.count(ptr)) {
     val = load_uint_backed_shared_float(*ir_, ptr_val, stmt->element_type());
+  } else if (ptr->is<AllocaStmt>() && !ptr->cast<AllocaStmt>()->is_shared &&
+             vec_value_tensor_width(stmt->element_type()) > 4) {
+    // perf/metal-slotw: a wide (chunked) value alloca is laid out as a plain f32[n] Function
+    // array (see visit(AllocaStmt)); a whole-tensor load assembles the chunked-struct value with
+    // per-lane constant-index loads (per-lane MatrixPtr access stays a single dynamic
+    // OpAccessChain on the same array and needs no special casing).
+    const uint32_t n = uint32_t(vec_value_tensor_width(stmt->element_type()));
+    spirv::SType ptr_f32 = ir_->get_pointer_type(ir_->f32_type(), spv::StorageClassFunction);
+    std::vector<spirv::Value> chunks;
+    uint32_t lane = 0;
+    for (uint32_t w : wide_chunk_widths(n)) {
+      std::vector<spirv::Value> lanes;
+      for (uint32_t l = 0; l < w; l++, lane++) {
+        spirv::Value idx = ir_->uint_immediate_number(ir_->i32_type(), lane);
+        spirv::Value lane_ptr = ir_->make_value(spv::OpAccessChain, ptr_f32, ptr_val, idx);
+        lanes.push_back(ir_->load_variable(lane_ptr, ir_->f32_type()));
+      }
+      chunks.push_back(ir_->composite_construct(ir_->get_vector_type(ir_->f32_type(), w), lanes));
+    }
+    val = wide_chunk_construct(*ir_, chunks);
   } else {
     // perf/spirv-vector: a whole-tensor load of a vec-window slot loads the full OpTypeVector value
     // (the exempt class's whole-load/store keep the tensor intact through scalarize).
@@ -788,6 +927,24 @@ void TaskCodegen::visit(LocalStoreStmt *stmt) {
   spirv::Value val = ir_->query_value(stmt->val->raw_name());
   if (uint_backed_shared_float_ptr_stmts_.count(stmt->dest)) {
     val = float_to_shared_uint(*ir_, val, stmt->val->element_type());
+  } else if (stmt->dest->is<AllocaStmt>() && !stmt->dest->cast<AllocaStmt>()->is_shared &&
+             vec_value_tensor_width(stmt->dest->ret_type.ptr_removed()) > 4) {
+    // perf/metal-slotw: whole-tensor store into the f32[n] array backing of a wide value alloca -
+    // per-lane constant-index stores, disassembling the chunked-struct value.
+    const uint32_t n = uint32_t(vec_value_tensor_width(stmt->dest->ret_type.ptr_removed()));
+    spirv::SType ptr_f32 = ir_->get_pointer_type(ir_->f32_type(), spv::StorageClassFunction);
+    uint32_t lane = 0;
+    uint32_t chunk_i = 0;
+    for (uint32_t w : wide_chunk_widths(n)) {
+      spirv::Value chunk = wide_chunk_extract(*ir_, val, w, chunk_i++);
+      for (uint32_t l = 0; l < w; l++, lane++) {
+        spirv::Value idx = ir_->uint_immediate_number(ir_->i32_type(), lane);
+        spirv::Value lane_ptr = ir_->make_value(spv::OpAccessChain, ptr_f32, ptr_val, idx);
+        ir_->store_variable(lane_ptr,
+                            ir_->make_value(spv::OpCompositeExtract, ir_->f32_type(), chunk, l));
+      }
+    }
+    return;
   }
   ir_->store_variable(ptr_val, val);
 }
@@ -1209,6 +1366,29 @@ void TaskCodegen::visit(UnaryOpStmt *stmt) {
        stmt->op_type == UnaryOpType::ceil || stmt->op_type == UnaryOpType::round)) {
     spirv::SType vec_type = value_stype_for(*ir_, dst_dt);
     spirv::Value operand_val = ir_->query_value(operand_name);
+    // perf/metal-slotw: wide (>4-lane) values unroll per chunk; a struct-typed FNegate/GLSL
+    // extension call does not exist.
+    if (vec_type.flag == TypeKind::kStruct) {
+      const uint32_t n = uint32_t(vec_value_tensor_width(dst_dt));
+      std::vector<spirv::Value> chunks;
+      uint32_t i = 0;
+      for (uint32_t w : wide_chunk_widths(n)) {
+        spirv::Value c = wide_chunk_extract(*ir_, operand_val, w, i++);
+        spirv::SType ct = ir_->get_vector_type(ir_->f32_type(), w);
+        if (stmt->op_type == UnaryOpType::neg) {
+          c = ir_->make_value(spv::OpFNegate, ct, c);
+        } else if (stmt->op_type == UnaryOpType::floor) {
+          c = ir_->call_glsl450(ct, GLSLstd450Floor, c);
+        } else if (stmt->op_type == UnaryOpType::ceil) {
+          c = ir_->call_glsl450(ct, GLSLstd450Ceil, c);
+        } else {
+          c = ir_->call_glsl450(ct, GLSLstd450Round, c);
+        }
+        chunks.push_back(c);
+      }
+      ir_->register_value(stmt->raw_name(), wide_chunk_construct(*ir_, chunks));
+      return;
+    }
     spirv::Value val = spirv::Value();
     if (stmt->op_type == UnaryOpType::neg) {
       val = ir_->make_value(spv::OpFNegate, vec_type, operand_val);
@@ -1633,6 +1813,79 @@ void TaskCodegen::visit(BinaryOpStmt *bin) {
   // `is_real(bin->element_type())` on the TENSOR type (false), so vectors must be emitted here.
   // OpFOrd* / GLSLstd450 FMin/FMax / OpLogicalAnd are all component-wise per SPIR-V / GLSL.450.
   if (dst_is_vector) {
+    // perf/metal-slotw: wide (>4-lane) chunked operands unroll every component-wise op per chunk -
+    // the macro chain below and the single-OpTypeVector paths assume one vector SType.
+    if (dst_type.flag == TypeKind::kStruct) {
+      const bool result_is_bool = is_vec_bool_tensor(bin->element_type());
+      const bool operands_are_bool = result_is_bool && !is_comparison(op_type);
+      const uint32_t n = uint32_t(bin->element_type().ptr_removed()->cast<TensorType>()->get_num_elements());
+      const std::vector<uint32_t> widths = wide_chunk_widths(n);
+      const uint32_t nchunks = uint32_t(widths.size());
+      std::vector<spirv::Value> result_chunks;
+      for (uint32_t i = 0; i < nchunks; i++) {
+        const uint32_t w = widths[i];
+        spirv::Value lc = operands_are_bool ? wide_bool_chunk_extract(*ir_, lhs_value, w, i)
+                                            : wide_chunk_extract(*ir_, lhs_value, w, i);
+        spirv::Value rc = operands_are_bool ? wide_bool_chunk_extract(*ir_, rhs_value, w, i)
+                                            : wide_chunk_extract(*ir_, rhs_value, w, i);
+        // Operand chunks of a compare are f32; the result chunk is bool.
+        spirv::Value out = spirv::Value();
+        spirv::SType chunk_res_type =
+            is_comparison(op_type) ? ir_->get_vector_type(ir_->bool_type(), w) : lc.stype;
+        switch (op_type) {
+          case BinaryOpType::cmp_lt:
+            out = ir_->make_value(spv::OpFOrdLessThan, chunk_res_type, lc, rc);
+            break;
+          case BinaryOpType::cmp_le:
+            out = ir_->make_value(spv::OpFOrdLessThanEqual, chunk_res_type, lc, rc);
+            break;
+          case BinaryOpType::cmp_gt:
+            out = ir_->make_value(spv::OpFOrdGreaterThan, chunk_res_type, lc, rc);
+            break;
+          case BinaryOpType::cmp_ge:
+            out = ir_->make_value(spv::OpFOrdGreaterThanEqual, chunk_res_type, lc, rc);
+            break;
+          case BinaryOpType::cmp_eq:
+            out = ir_->make_value(spv::OpFOrdEqual, chunk_res_type, lc, rc);
+            break;
+          case BinaryOpType::cmp_ne:
+            out = ir_->make_value(spv::OpFOrdNotEqual, chunk_res_type, lc, rc);
+            break;
+          case BinaryOpType::min:
+            out = ir_->call_glsl450(lc.stype, GLSLstd450FMin, lc, rc);
+            break;
+          case BinaryOpType::max:
+            out = ir_->call_glsl450(lc.stype, GLSLstd450FMax, lc, rc);
+            break;
+          case BinaryOpType::add:
+            out = ir_->add(lc, rc);
+            break;
+          case BinaryOpType::sub:
+            out = ir_->sub(lc, rc);
+            break;
+          case BinaryOpType::mul:
+            out = ir_->mul(lc, rc);
+            break;
+          case BinaryOpType::div:
+          case BinaryOpType::truediv:
+            out = ir_->div(lc, rc);
+            break;
+          case BinaryOpType::logical_and:
+            out = ir_->make_value(spv::OpLogicalAnd, lc.stype, lc, rc);
+            break;
+          case BinaryOpType::logical_or:
+            out = ir_->make_value(spv::OpLogicalOr, lc.stype, lc, rc);
+            break;
+          default:
+            QD_ERROR_IF(true, "SPIR-V codegen: wide vec-exempt BinaryOp op_type {} is not implemented.",
+                        int(op_type));
+            break;
+        }
+        result_chunks.push_back(out);
+      }
+      ir_->register_value(bin_name, wide_chunk_construct(*ir_, result_chunks));
+      return;
+    }
     auto make_vec_cmp = [&](spv::Op op) {
       spirv::SType bool_vec = ir_->get_vector_type(ir_->bool_type(), dst_type.vector_width);
       return ir_->make_value(op, bool_vec, lhs_value, rhs_value);
@@ -1801,6 +2054,32 @@ void TaskCodegen::visit(TernaryOpStmt *tri) {
   // broadcast with OpCompositeConstruct, mirroring CPU's CreateVectorSplat(<n x i1>).
   const bool arms_are_vector =
       op2.stype.flag == TypeKind::kVector && op3.stype.flag == TypeKind::kVector && op2.stype.id == op3.stype.id;
+  // perf/metal-slotw: wide (>4-lane) chunked arms - OpSelect does not exist on structs, so the
+  // select unrolls per chunk (cond chunk when the cond is itself a wide compare result, splatted
+  // per chunk when the cond is a scalar bool).
+  const bool arms_are_wide =
+      op2.stype.flag == TypeKind::kStruct && op3.stype.flag == TypeKind::kStruct && op2.stype.id == op3.stype.id;
+  if (arms_are_wide) {
+    const uint32_t n = uint32_t(tri->element_type().ptr_removed()->cast<TensorType>()->get_num_elements());
+    const std::vector<uint32_t> widths = wide_chunk_widths(n);
+    std::vector<spirv::Value> out_chunks;
+    for (uint32_t i = 0; i < widths.size(); i++) {
+      const uint32_t w = widths[i];
+      spirv::Value a = wide_chunk_extract(*ir_, op2, w, i);
+      spirv::Value b = wide_chunk_extract(*ir_, op3, w, i);
+      spirv::Value cond;
+      if (op1.stype.flag == TypeKind::kStruct) {
+        cond = wide_bool_chunk_extract(*ir_, op1, w, i);
+      } else {
+        QD_ASSERT(op1.stype.id == ir_->bool_type().id);
+        spirv::SType cond_vec_type = ir_->get_vector_type(ir_->bool_type(), w);
+        cond = ir_->composite_construct(cond_vec_type, std::vector<spirv::Value>(w, op1));
+      }
+      out_chunks.push_back(ir_->make_value(spv::OpSelect, a.stype, cond, a, b));
+    }
+    ir_->register_value(tri->raw_name(), wide_chunk_construct(*ir_, out_chunks));
+    return;
+  }
   if (arms_are_vector && op1.stype.flag == TypeKind::kVector && op1.stype.vector_width == op2.stype.vector_width) {
     spirv::Value tri_val = ir_->make_value(spv::OpSelect, op2.stype, op1, op2, op3);
     ir_->register_value(tri->raw_name(), tri_val);
@@ -4654,10 +4933,13 @@ spirv::Value TaskCodegen::ad_stack_heap_float_ptr(spirv::Value slot_offset, spir
 
 // perf/spirv-vector: the vec4-granular view of the SAME float-heap buffer. All index arithmetic
 // stays in f32-elem units (identical to `ad_stack_heap_float_ptr`, with `count` scaled by the
-// 4-elem slot width); the final `>> 2` converts to a vec4 index. The shift is exact because every
-// operand is a multiple of 4 by construction: the per-thread stride folds only 1-elem scalar slots
-// (addressed through the f32 view, never this one) and 4-elem vector slots, and vector slot
-// offsets are prefix sums of 4-elem advances on the publisher side.
+// slot's f32-elem width); the final `>> 2` converts to a vec4 index. The shift is exact because
+// every operand is a multiple of 4 by construction: the per-thread stride folds only 1-elem scalar
+// slots (addressed through the f32 view, never this one) and vector slots whose width is a whole
+// number of 4-elem vec4 granules (`vec_slot_padded_width`), and vector slot offsets are prefix
+// sums of those same 4-multiple advances on the publisher side. perf/metal-slotw: the per-slot
+// width is now a parameter - wide (>4-lane) slots span ceil(n/4) vec4 granules and the caller
+// addresses individual granules through `extra_elem_offset` (a multiple of 4).
 spirv::Value TaskCodegen::get_ad_stack_heap_buffer_vec4() {
   if (ad_stack_heap_buffer_vec4_.id == 0) {
     spirv::SType vec4 = ir_->get_vector_type(ir_->f32_type(), kVecSlotWidthF32Elems);
@@ -4666,7 +4948,10 @@ spirv::Value TaskCodegen::get_ad_stack_heap_buffer_vec4() {
   return ad_stack_heap_buffer_vec4_;
 }
 
-spirv::Value TaskCodegen::ad_stack_heap_vec4_ptr(spirv::Value slot_offset, spirv::Value slot_count) {
+spirv::Value TaskCodegen::ad_stack_heap_vec4_ptr(spirv::Value slot_offset,
+                                                 spirv::Value slot_count,
+                                                 uint32_t slot_width_elems,
+                                                 uint32_t extra_elem_offset) {
   spirv::Value base = get_ad_stack_heap_thread_base_float();
   spirv::SType idx_type = caps_->get(DeviceCapability::spirv_has_int64) ? ir_->u64_type() : ir_->u32_type();
   spirv::Value offset_idx = caps_->get(DeviceCapability::spirv_has_int64)
@@ -4675,9 +4960,13 @@ spirv::Value TaskCodegen::ad_stack_heap_vec4_ptr(spirv::Value slot_offset, spirv
   spirv::Value count_idx = caps_->get(DeviceCapability::spirv_has_int64)
                                ? ir_->make_value(spv::OpUConvert, idx_type, slot_count)
                                : slot_count;
-  // f32-elem address: base + offset + count * 4.
-  spirv::Value width = ir_->uint_immediate_number(idx_type, kVecSlotWidthF32Elems);
-  spirv::Value heap_index = ir_->add(ir_->add(base, offset_idx), ir_->mul(count_idx, width));
+  // f32-elem address: base + offset + count * slot_width + extra.
+  spirv::Value width = ir_->uint_immediate_number(idx_type, slot_width_elems);
+  spirv::Value scaled = ir_->mul(count_idx, width);
+  if (extra_elem_offset != 0) {
+    scaled = ir_->add(scaled, ir_->uint_immediate_number(idx_type, extra_elem_offset));
+  }
+  spirv::Value heap_index = ir_->add(ir_->add(base, offset_idx), scaled);
   // vec4-granular index (exact: every term is 4-elem aligned, see the comment above).
   spirv::Value shift = ir_->uint_immediate_number(idx_type, 2);
   spirv::Value vec4_index = ir_->make_value(spv::OpShiftRightLogical, idx_type, heap_index, shift);
@@ -4854,8 +5143,11 @@ void TaskCodegen::visit(AdStackAllocaStmt *stmt) {
   if (vec_slot) {
     info.elem_type = value_stype_for(*ir_, stmt->ret_type);
     info.is_vector_slot = true;
-    info.value_width = info.elem_type.vector_width;
-    info.slot_width_elems = kVecSlotWidthF32Elems;
+    // perf/metal-slotw: `value_width` is the TENSOR lane count (the chunked-struct elem_type of a
+    // wide slot carries no vector_width); `slot_width_elems` is the padded f32-elem slot width -
+    // 4 for n<=4, 4*ceil(n/4) for wide values (one vec4 granule per chunk).
+    info.value_width = uint32_t(vec_value_tensor_width(stmt->ret_type));
+    info.slot_width_elems = vec_slot_padded_width(stmt->ret_type);
     info.heap_kind = AdStackHeapKind::heap_float;
     // 4-elem alignment: vector slots are addressed through the vec4 view, whose `>> 2` index is
     // only exact when (base + offset) is a multiple of 4. base = row * stride is 4-aligned because
@@ -4864,10 +5156,10 @@ void TaskCodegen::visit(AdStackAllocaStmt *stmt) {
     // (host fast-path + device sizer) apply the identical align-then-advance rule.
     ad_stack_heap_next_offset_float_ = (ad_stack_heap_next_offset_float_ + 3u) & ~3u;
     info.offset_in_elems_compile_time = ad_stack_heap_next_offset_float_;
-    ad_stack_heap_next_offset_float_ += 2u * uint32_t(stmt->max_size) * kVecSlotWidthF32Elems;
+    ad_stack_heap_next_offset_float_ += 2u * uint32_t(stmt->max_size) * info.slot_width_elems;
     attribs.heap_kind = TaskAttributes::AdStackAllocaAttribs::HeapKind::Float;
     attribs.offset_in_elems_compile_time = info.offset_in_elems_compile_time;
-    attribs.slot_width_elems = kVecSlotWidthF32Elems;
+    attribs.slot_width_elems = info.slot_width_elems;
   } else if (stmt->ret_type == PrimitiveType::f32) {
     info.elem_type = ir_->get_primitive_type(stmt->ret_type);
     info.heap_kind = AdStackHeapKind::heap_float;
@@ -4935,7 +5227,9 @@ spirv::Value TaskCodegen::ad_stack_slot_ptr(AdStackSpirv &info, spirv::Value idx
   spirv::Value slot_offset = primal ? info.offset_val : info.adjoint_offset_val;
   if (info.is_vector_slot) {
     QD_ASSERT(info.heap_kind == AdStackHeapKind::heap_float);
-    return ad_stack_heap_vec4_ptr(slot_offset, idx);
+    // Single-granule (n<=4) slot: one ptr<vec4> IS the whole slot.
+    QD_ASSERT(info.slot_width_elems == kVecSlotWidthF32Elems);
+    return ad_stack_heap_vec4_ptr(slot_offset, idx, info.slot_width_elems);
   }
   if (info.heap_kind == AdStackHeapKind::heap_float) {
     return ad_stack_heap_float_ptr(slot_offset, idx);
@@ -4945,11 +5239,41 @@ spirv::Value TaskCodegen::ad_stack_slot_ptr(AdStackSpirv &info, spirv::Value idx
   return ad_stack_heap_int_ptr(slot_offset, idx);
 }
 
+// perf/metal-slotw: ptr<vec4> of granule `granule` (0-based) of a WIDE (multi-granule) slot at
+// entry `idx`. Granule g starts at elem offset 4*g within the slot's `slot_width_elems` span, so
+// the >>2 vec4-view index stays exact.
+spirv::Value TaskCodegen::ad_stack_slot_granule_ptr(AdStackSpirv &info,
+                                                    spirv::Value idx,
+                                                    bool primal,
+                                                    uint32_t granule) {
+  ensure_ad_stack_metadata_loaded(info);
+  QD_ASSERT(info.is_vector_slot && info.slot_width_elems > kVecSlotWidthF32Elems);
+  spirv::Value slot_offset = primal ? info.offset_val : info.adjoint_offset_val;
+  return ad_stack_heap_vec4_ptr(slot_offset, idx, info.slot_width_elems, kVecSlotWidthF32Elems * granule);
+}
+
+// Update the per-task overflow-signal accumulator shared by both push paths.
+// `signal = (count >= max) ? stack_id + 1 : 0`; running max across all push sites in this thread.
+// No global memory access.
+void TaskCodegen::emit_adstack_push_overflow_update(const AdStackSpirv &info,
+                                                    spirv::Value count,
+                                                    spirv::Value max_val) {
+  spirv::Value any_overflow_var = ensure_any_overflow_signal_var();
+  spirv::Value overflow_signal =
+      ir_->select(ir_->ge(count, max_val), ir_->uint_immediate_number(ir_->u32_type(), info.stack_id + 1),
+                  ir_->uint_immediate_number(ir_->u32_type(), 0));
+  spirv::Value prev = ir_->load_variable(any_overflow_var, ir_->u32_type());
+  spirv::Value updated = ir_->call_glsl450(ir_->u32_type(), GLSLstd450UMax, prev, overflow_signal);
+  ir_->store_variable(any_overflow_var, updated);
+}
+
 // Returns the SType used for the underlying store/load on `info`'s backing storage. Matches `info.elem_type`
 // except for u1 on the int heap, which is stored as i32 (and converted at the push/load sites), and for vector
-// slots, whose backing is the padded vec4 slot type.
+// slots, whose backing is the padded vec4 slot type. Only defined for SINGLE-granule vector slots; wide slots
+// are accessed granule-by-granule (one vec4 each).
 spirv::SType TaskCodegen::ad_stack_backing_type(const AdStackSpirv &info) const {
   if (info.is_vector_slot) {
+    QD_ASSERT(info.slot_width_elems == kVecSlotWidthF32Elems);
     return ir_->get_vector_type(ir_->f32_type(), info.slot_width_elems);
   }
   if (info.heap_kind == AdStackHeapKind::heap_int && info.elem_type.dt->is_primitive(PrimitiveTypeID::u1)) {
@@ -4963,14 +5287,22 @@ void TaskCodegen::visit(AdStackPushStmt *stmt) {
   auto &info = ad_stacks_.at(stmt->stack);
   ensure_ad_stack_metadata_loaded(info);
   spirv::Value count = ir_->load_variable(info.count_var, ir_->u32_type());
-  spirv::SType backing_type = ad_stack_backing_type(info);
   spirv::Value val = ir_->query_value(stmt->v->raw_name());
-  if (info.is_vector_slot) {
+  // perf/metal-slotw: a WIDE slot (multi-granule) takes its own store path - one vec4 granule per
+  // chunk, each chunk undef-padded to the full granule (the adjoint zero-init below keeps the pad
+  // lanes deterministic there). The n<=4 single-granule path is byte-identical to before.
+  const bool wide_slot = info.is_vector_slot && info.slot_width_elems > kVecSlotWidthF32Elems;
+  spirv::SType backing_type =
+      info.is_vector_slot && !wide_slot ? ad_stack_backing_type(info) : spirv::SType();
+  if (info.is_vector_slot && !wide_slot) {
     // perf/spirv-vector: pad the vecN value up to the padded vec4 slot (undef lanes; the adjoint
     // zero-init below keeps the padded lane deterministic there).
     val = vec_pad_to_slot_width(*ir_, val, info.slot_width_elems);
-  } else if (info.elem_type.id != backing_type.id) {
-    val = ir_->cast(backing_type, val);  // u1 -> i32 for the heap_int path
+  } else if (!info.is_vector_slot) {
+    spirv::SType elem_backing = ad_stack_backing_type(info);
+    if (info.elem_type.id != elem_backing.id) {
+      val = ir_->cast(elem_backing, val);  // u1 -> i32 for the heap_int path
+    }
   }
   spirv::Value one = ir_->uint_immediate_number(ir_->u32_type(), 1);
 
@@ -4993,6 +5325,22 @@ void TaskCodegen::visit(AdStackPushStmt *stmt) {
   // buffer is emitted ONCE per task at task-end (see `emit_adstack_task_end_overflow_check`), so push
   // sites do not touch global memory for overflow signaling.
   spirv::Value max_val = info.max_size_val;
+  if (wide_slot) {
+    // Wide primal: per-granule undef-padded vec4 store; adjoint: per-granule zero vec4.
+    const std::vector<uint32_t> widths = wide_chunk_widths(info.value_width);
+    spirv::SType vec4_type = ir_->get_vector_type(ir_->f32_type(), kVecSlotWidthF32Elems);
+    spirv::Value zero4 = ir_->get_composite_zero(vec4_type);
+    for (uint32_t g = 0; g < widths.size(); g++) {
+      spirv::Value chunk = wide_chunk_extract(*ir_, val, widths[g], g);
+      spirv::Value primal_g = ad_stack_slot_granule_ptr(info, count, /*primal=*/true, g);
+      ir_->store_variable(primal_g, vec_pad_to_slot_width(*ir_, chunk, kVecSlotWidthF32Elems));
+      spirv::Value adjoint_g = ad_stack_slot_granule_ptr(info, count, /*primal=*/false, g);
+      ir_->store_variable(adjoint_g, zero4);
+    }
+    ir_->store_variable(info.count_var, ir_->add(count, one));
+    emit_adstack_push_overflow_update(info, count, max_val);
+    return;
+  }
   spirv::Value primal_ptr = ad_stack_slot_ptr(info, count, /*primal=*/true);
   ir_->store_variable(primal_ptr, val);
   if (info.heap_kind != AdStackHeapKind::heap_int) {
@@ -5000,19 +5348,11 @@ void TaskCodegen::visit(AdStackPushStmt *stmt) {
     if (info.is_vector_slot) {
       ir_->store_variable(adjoint_ptr, ir_->get_composite_zero(backing_type));
     } else {
-      ir_->store_variable(adjoint_ptr, ir_->get_zero(backing_type));
+      ir_->store_variable(adjoint_ptr, ir_->get_zero(ad_stack_backing_type(info)));
     }
   }
   ir_->store_variable(info.count_var, ir_->add(count, one));
-  // Update the per-task overflow-signal accumulator. `signal = (count >= max) ? stack_id + 1 : 0`; running max
-  // across all push sites in this thread. No global memory access.
-  spirv::Value any_overflow_var = ensure_any_overflow_signal_var();
-  spirv::Value overflow_signal =
-      ir_->select(ir_->ge(count, max_val), ir_->uint_immediate_number(ir_->u32_type(), info.stack_id + 1),
-                  ir_->uint_immediate_number(ir_->u32_type(), 0));
-  spirv::Value prev = ir_->load_variable(any_overflow_var, ir_->u32_type());
-  spirv::Value updated = ir_->call_glsl450(ir_->u32_type(), GLSLstd450UMax, prev, overflow_signal);
-  ir_->store_variable(any_overflow_var, updated);
+  emit_adstack_push_overflow_update(info, count, max_val);
 }
 
 void TaskCodegen::visit(AdStackPopStmt *stmt) {
@@ -5055,10 +5395,17 @@ void TaskCodegen::visit(AdStackLoadTopStmt *stmt) {
   // value as a base pointer for OpAccessChain. perf/spirv-vector: for a vector slot this returns the ptr<vec4>
   // into the heap directly (the SPIR-V analogue of the CPU return_ptr contract): the consumer's
   // OpAccessChain(ptr<f32>, ptr<vec4>, lane) is legal SPIR-V and lands on the requested lane. For a scalar
-  // slot the path remains unimplemented and errors loudly exactly as before.
+  // slot the path remains unimplemented and errors loudly exactly as before. perf/metal-slotw: WIDE
+  // (multi-granule) slots cannot honour the contract with a single ptr<vec4> (lanes >= 4 live in later
+  // granules) and error loudly - a granule-aware consumer is deferred until a patient needs it.
   auto &info_pre = ad_stacks_.at(stmt->stack);
   if (stmt->return_ptr) {
     if (info_pre.is_vector_slot) {
+      if (info_pre.slot_width_elems > kVecSlotWidthF32Elems) {
+        QD_ERROR_IF(true,
+                    "SPIR-V codegen: AdStackLoadTopStmt return_ptr=true on a wide (>4-lane) vector slot is not "
+                    "implemented yet (per-element addressing across vec4 granules).");
+      }
       ensure_ad_stack_metadata_loaded(info_pre);
       spirv::Value count = ir_->load_variable(info_pre.count_var, ir_->u32_type());
       spirv::Value idx =
@@ -5076,6 +5423,19 @@ void TaskCodegen::visit(AdStackLoadTopStmt *stmt) {
   spirv::Value count = ir_->load_variable(info.count_var, ir_->u32_type());
   spirv::Value idx =
       ad_stack_top_index(ir_.get(), count, info.max_size_val, compile_config_ && (compile_config_->debug));
+  if (info.is_vector_slot && info.slot_width_elems > kVecSlotWidthF32Elems) {
+    // perf/metal-slotw: load the wide slot granule-by-granule, narrow each vec4 granule to its chunk
+    // width, and assemble the chunked-struct value.
+    const std::vector<uint32_t> widths = wide_chunk_widths(info.value_width);
+    std::vector<spirv::Value> chunks;
+    for (uint32_t g = 0; g < widths.size(); g++) {
+      spirv::Value ptr_g = ad_stack_slot_granule_ptr(info, idx, /*primal=*/true, g);
+      spirv::Value granule = ir_->load_variable(ptr_g, ir_->get_vector_type(ir_->f32_type(), kVecSlotWidthF32Elems));
+      chunks.push_back(vec_narrow_from_slot_width(*ir_, granule, widths[g]));
+    }
+    ir_->register_value(stmt->raw_name(), wide_chunk_construct(*ir_, chunks));
+    return;
+  }
   spirv::Value ptr = ad_stack_slot_ptr(info, idx, /*primal=*/true);
   spirv::SType backing_type = ad_stack_backing_type(info);
   spirv::Value loaded = ir_->load_variable(ptr, backing_type);
@@ -5101,6 +5461,18 @@ void TaskCodegen::visit(AdStackLoadTopAdjStmt *stmt) {
   spirv::Value count = ir_->load_variable(info.count_var, ir_->u32_type());
   spirv::Value idx =
       ad_stack_top_index(ir_.get(), count, info.max_size_val, compile_config_ && (compile_config_->debug));
+  if (info.is_vector_slot && info.slot_width_elems > kVecSlotWidthF32Elems) {
+    // perf/metal-slotw: adjoint half of a wide slot, granule-by-granule (mirror of the primal path).
+    const std::vector<uint32_t> widths = wide_chunk_widths(info.value_width);
+    std::vector<spirv::Value> chunks;
+    for (uint32_t g = 0; g < widths.size(); g++) {
+      spirv::Value ptr_g = ad_stack_slot_granule_ptr(info, idx, /*primal=*/false, g);
+      spirv::Value granule = ir_->load_variable(ptr_g, ir_->get_vector_type(ir_->f32_type(), kVecSlotWidthF32Elems));
+      chunks.push_back(vec_narrow_from_slot_width(*ir_, granule, widths[g]));
+    }
+    ir_->register_value(stmt->raw_name(), wide_chunk_construct(*ir_, chunks));
+    return;
+  }
   spirv::Value ptr = ad_stack_slot_ptr(info, idx, /*primal=*/false);
   if (info.is_vector_slot) {
     // Load the padded vec4 slot and narrow to the vecN adjoint value.
@@ -5122,8 +5494,24 @@ void TaskCodegen::visit(AdStackAccAdjointStmt *stmt) {
   spirv::Value count = ir_->load_variable(info.count_var, ir_->u32_type());
   spirv::Value idx =
       ad_stack_top_index(ir_.get(), count, info.max_size_val, compile_config_ && (compile_config_->debug));
-  spirv::Value ptr = ad_stack_slot_ptr(info, idx, /*primal=*/false);
   spirv::Value incr = ir_->query_value(stmt->v->raw_name());
+  if (info.is_vector_slot && info.slot_width_elems > kVecSlotWidthF32Elems) {
+    // perf/metal-slotw: accumulate a wide adjoint granule-by-granule. The adjoint half is
+    // zero-initialised at push time and each increment chunk is zero-padded to its granule, so the
+    // pad lanes stay deterministic at 0 and the narrow shuffles at the load sites only read real
+    // lanes.
+    const std::vector<uint32_t> widths = wide_chunk_widths(info.value_width);
+    for (uint32_t g = 0; g < widths.size(); g++) {
+      spirv::Value ptr_g = ad_stack_slot_granule_ptr(info, idx, /*primal=*/false, g);
+      spirv::SType granule_type = ir_->get_vector_type(ir_->f32_type(), kVecSlotWidthF32Elems);
+      spirv::Value old_val = ir_->load_variable(ptr_g, granule_type);
+      spirv::Value chunk_incr = wide_chunk_extract(*ir_, incr, widths[g], g);
+      spirv::Value padded_incr = vec_pad_zero_to_slot_width(*ir_, chunk_incr, kVecSlotWidthF32Elems);
+      ir_->store_variable(ptr_g, ir_->add(old_val, padded_incr));
+    }
+    return;
+  }
+  spirv::Value ptr = ad_stack_slot_ptr(info, idx, /*primal=*/false);
   if (info.is_vector_slot) {
     // Accumulate in the padded vec4 domain: the adjoint half is zero-initialised at push time and
     // the increment is zero-padded, so the padded lane stays deterministic at 0 and the

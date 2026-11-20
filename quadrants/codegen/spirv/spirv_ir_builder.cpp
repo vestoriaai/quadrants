@@ -398,6 +398,31 @@ SType IRBuilder::get_vector_type(const SType &elem_type, uint32_t width) {
   return t;
 }
 
+SType IRBuilder::get_chunked_vector_struct_type(const std::vector<SType> &members) {
+  std::vector<uint32_t> key;
+  key.reserve(members.size());
+  for (const auto &m : members) {
+    QD_ASSERT(m.flag == TypeKind::kVector);
+    key.push_back(m.id);
+  }
+  auto it = chunked_struct_type_tbl_.find(key);
+  if (it != chunked_struct_type_tbl_.end()) {
+    return it->second;
+  }
+  SType t;
+  t.id = id_counter_++;
+  t.flag = TypeKind::kStruct;
+  t.dt = members.front().dt;  // component primitive of the FIRST chunk (see header note)
+  t.vector_width = 0;
+  auto &builder = ib_.begin(spv::OpTypeStruct).add(t);
+  for (const auto &m : members) {
+    builder.add_seq(m);
+  }
+  builder.commit(&global_);
+  chunked_struct_type_tbl_[key] = t;
+  return t;
+}
+
 Value IRBuilder::get_composite_zero(const SType &type) {
   Value ret = new_value(type, ValueKind::kConstant);
   ib_.begin(spv::OpConstantNull).add_seq(type, ret).commit(&global_);
@@ -1138,8 +1163,12 @@ Value IRBuilder::vector_shuffle(const SType &res_type, Value a, Value b, const s
 }
 
 Value IRBuilder::composite_construct(const SType &res_type, const std::vector<Value> &components) {
-  QD_ASSERT(res_type.flag == TypeKind::kVector);
-  QD_ASSERT(res_type.vector_width == components.size());
+  // perf/metal-slotw: also accepts a chunked-struct result assembled from its vector chunks
+  // (OpCompositeConstruct on structs is core SPIR-V); the vector path keeps its lane-count check.
+  QD_ASSERT(res_type.flag == TypeKind::kVector || res_type.flag == TypeKind::kStruct);
+  if (res_type.flag == TypeKind::kVector) {
+    QD_ASSERT(res_type.vector_width == components.size());
+  }
   Value ret = new_value(res_type, ValueKind::kNormal);
   auto &b = ib_.begin(spv::OpCompositeConstruct).add_seq(res_type, ret);
   for (const auto &c : components) {

@@ -148,7 +148,8 @@ void eval_per_task_metadata_on_host(const std::vector<size_t> &adstack_task_indi
         max_size = static_cast<uint32_t>(evaluated);
       }
       uint32_t offset;
-      // perf/spirv-vector: whole-tensor float-heap slots (slot_width_elems = 4, padded vec4) advance
+      // perf/spirv-vector (+ perf/metal-slotw): whole-tensor float-heap slots (slot_width_elems =
+      // 4 padded vec4 for widths <=4; 4*ceil(n/4) for wider values) advance
       // the prefix sum by `2 * max_size * slot_width` and are aligned up to a multiple of 4 first -
       // the main kernel addresses them through a vec4 view of the same buffer whose >>2 index is
       // only exact on 4-elem-aligned addresses. Mirrors the codegen-side compile-time walk and the

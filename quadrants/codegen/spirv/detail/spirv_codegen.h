@@ -328,11 +328,14 @@ class TaskCodegen : public IRVisitor {
     // host launcher's no-size_expr path publishes the same layout the codegen assumed.
     uint32_t offset_in_elems_compile_time{0};
     spirv::SType elem_type;
-    // perf/spirv-vector: whole-tensor slots (the QD_VECTOR_ADSTACK class). `elem_type` is the
-    // OpTypeVector VALUE type (vec3/vec4 of f32); heap storage goes through the padded vec4 view
-    // (see `get_ad_stack_heap_buffer_vec4`), and `value_width` is the unpadded lane count for the
-    // pad-at-push / narrow-at-load shuffles. `slot_width_elems` is the padded f32-element count per
-    // heap half-slot (4) mirrored into the metadata publishers' stride advance.
+    // perf/spirv-vector (+ perf/metal-slotw): whole-tensor slots (the QD_VECTOR_ADSTACK class).
+    // `elem_type` is the VALUE type - OpTypeVector (vec3/vec4 of f32) for widths <=4, or a
+    // chunked struct of <=4-lane vectors for wider values (Vulkan forbids >4-lane
+    // OpTypeVector); heap storage goes through the padded vec4 view (see
+    // `get_ad_stack_heap_buffer_vec4`), one granule per chunk, and `value_width` is the unpadded
+    // TENSOR lane count for the pad-at-push / narrow-at-load shuffles and the chunk layout.
+    // `slot_width_elems` is the padded f32-element count per heap half-slot (4 for n<=4,
+    // 4*ceil(n/4) for wider values) mirrored into the metadata publishers' stride advance.
     bool is_vector_slot{false};
     uint32_t value_width{0};
     uint32_t slot_width_elems{1};
@@ -459,7 +462,13 @@ class TaskCodegen : public IRVisitor {
   // of 4: per-thread stride and slot offsets are, by construction (vector slots advance 4 elems and
   // scalar f32 slots are addressed through the separate f32 view only).
   spirv::Value get_ad_stack_heap_buffer_vec4();
-  spirv::Value ad_stack_heap_vec4_ptr(spirv::Value slot_offset_in_f32_elems, spirv::Value slot_count);
+  // perf/metal-slotw: `slot_width_elems` is the slot's f32-elem width (4 for n<=4 slots,
+  // 4*ceil(n/4) for wide slots) and `extra_elem_offset` a constant 4-multiple addressing an
+  // individual vec4 granule within a multi-granule (wide) slot.
+  spirv::Value ad_stack_heap_vec4_ptr(spirv::Value slot_offset_in_f32_elems,
+                                      spirv::Value slot_count,
+                                      uint32_t slot_width_elems,
+                                      uint32_t extra_elem_offset = 0);
   // Same accessors for the int-typed heap buffer (backs i32 and u1 adstacks).
   spirv::Value get_ad_stack_heap_buffer_int();
   spirv::Value get_ad_stack_heap_thread_base_int();
@@ -481,6 +490,11 @@ class TaskCodegen : public IRVisitor {
   // Routes to the correct backing-typed pointer (`*f32` for `heap_float`, `*i32` for `heap_int`) based on
   // `info.heap_kind`. See comment on the implementation for the bool<->i32 conversion contract.
   spirv::Value ad_stack_slot_ptr(AdStackSpirv &info, spirv::Value idx, bool primal);
+  // perf/metal-slotw: ptr<vec4> of one granule of a wide (multi-granule) vector slot.
+  spirv::Value ad_stack_slot_granule_ptr(AdStackSpirv &info, spirv::Value idx, bool primal, uint32_t granule);
+  // Update the per-thread adstack overflow-signal accumulator at a push site (shared by the
+  // single-granule and wide push paths).
+  void emit_adstack_push_overflow_update(const AdStackSpirv &info, spirv::Value count, spirv::Value max_val);
   spirv::SType ad_stack_backing_type(const AdStackSpirv &info) const;
   // OpAccessChain pointer to element `stack_id` of the shared Function-scope count array. Lazily allocates
   // `ad_stack_count_array_var_` on first call (sized at `num_ad_stacks_` from the pre-pass scan). Returned

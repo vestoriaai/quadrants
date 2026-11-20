@@ -343,6 +343,20 @@ class IRBuilder {
   // primitive there they emit OpFAdd/OpIAdd with a vector result type, which
   // SPIR-V defines as component-wise.
   SType get_vector_type(const SType &elem_type, uint32_t width);
+  // Get (or create) an OpTypeStruct whose members are the given vector types
+  // (perf/metal-slotw): the >4-lane representation of the vec-exempt class.
+  // Vulkan forbids the Vector16 capability, so OpTypeVector widths beyond 4
+  // cannot appear in a Vulkan SPIR-V module at all (spirv-val: "Having N
+  // components for TypeVector requires the Vector16 capability", and that
+  // capability is not allowed by any Vulkan environment). Wide exempt values
+  // are therefore carried as a struct of <=4-lane vector chunks; arithmetic is
+  // unrolled per chunk at the codegen call sites. Unlike `create_struct_type`
+  // (buffer layouts), this emits NO Offset/Block member decorations - the
+  // struct is a pure SSA value carrier and Offset decorations on a
+  // non-interface struct would be spurious. Memoized on the member type-id
+  // tuple so equal chunk layouts share one type id (stype-id equality checks
+  // at select / warning sites keep working).
+  SType get_chunked_vector_struct_type(const std::vector<SType> &members);
   // OpConstantNull zero of an arbitrary (incl. vector) SType. The primitive
   // `get_zero` routes through int/uint/float immediate numbers which cannot
   // build composites.
@@ -681,6 +695,9 @@ class IRBuilder {
   std::map<std::pair<uint32_t, spv::StorageClass>, SType> pointer_type_tbl_;
   // (component type id, width) -> OpTypeVector SType, backing get_vector_type.
   std::map<std::pair<uint32_t, uint32_t>, SType> vector_type_tbl_;
+  // (member type ids joined) -> chunked OpTypeStruct SType, backing
+  // get_chunked_vector_struct_type (perf/metal-slotw).
+  std::map<std::vector<uint32_t>, SType> chunked_struct_type_tbl_;
 
   // map from constant int to its value
   std::map<std::pair<uint32_t, uint64_t>, Value> const_tbl_;

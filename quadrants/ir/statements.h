@@ -1716,8 +1716,11 @@ class InternalFuncStmt : public Stmt {
  * `element_size_in_bytes()` below, so this is the single point of truth.
  * Mirrors the shape predicate in transforms/scalarize.cpp
  * (`is_vector_adstack_dtype`) and the typing predicate in
- * codegen/codegen_utils.h (`codegen_vec_exempt_value_type`); CPU-only by
- * convention (env must not be set on Metal/SPIR-V arms).
+ * codegen/codegen_utils.h (`codegen_vec_exempt_value_type`). Arch-portable
+ * since perf/metal-slotw: the SPIR-V/Metal path carries widths up to 16 as
+ * chunked values over ceil(n/4) vec4-granule heap slots (CPU pow2-pads the
+ * same widths into <8>/<16> LLVM vectors); widths beyond 16 abort SPIR-V
+ * codegen loudly.
  */
 inline bool vector_adstack_slot_enabled() {
   static const bool enabled = [] {

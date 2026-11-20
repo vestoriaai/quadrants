@@ -689,7 +689,8 @@ std::vector<uint8_t> encode_adstack_size_expr_device_bytecode_for_spirv(
     // and scales by `2` only for the `Float` heap (to cover primal + adjoint interleaved), matching the
     // `running_offset_float += 2u * max_size * slot_width` / `running_offset_int += max_size` convention the
     // host path performs and the main-kernel code already bakes into its offset arithmetic.
-    // perf/spirv-vector: whole-tensor slots stamp `slot_width_elems` (4, padded vec4) so the sizer's
+    // perf/spirv-vector (+ perf/metal-slotw): whole-tensor slots stamp `slot_width_elems` (4
+    // padded vec4 for widths <=4; 4*ceil(n/4) for wider values) so the sizer's
     // float-heap advance and 4-elem alignment match the codegen-side layout. Scalar slots (and
     // attribs serialised before the field existed, which default to 1) keep the exact `2 * max_size`
     // / `1 * max_size` arithmetic.

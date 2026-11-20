@@ -61,7 +61,8 @@ constexpr int kNodeOffConstLo =
 
 // Word offsets within a `AdStackSizeExprDeviceStackHeader` when viewed as `uint32_t[4]`.
 // `entry_size_bytes` at word 1 carries the per-entry FLOAT-HEAP SLOT WIDTH in f32 elems
-// (perf/spirv-vector): 1 for scalar slots, 4 for whole-tensor slots (padded vec4). The running-offset
+// (perf/spirv-vector + perf/metal-slotw): 1 for scalar slots; 4 for whole-tensor slots of width
+// <=4 (padded vec4); 4*ceil(n/4) for wider values (one vec4 granule per chunk). The running-offset
 // math multiplies by `2 * slot_width` for float / `1` for int in elements, not bytes, per the
 // convention baked into `encode_adstack_size_expr_device_bytecode_for_spirv`.
 constexpr int kStackOffRootNodeIdx = 0;
@@ -1038,7 +1039,8 @@ std::vector<uint32_t> build_adstack_sizer_spirv(Arch arch, const DeviceCapabilit
 
     ir.start_label(float_lbl);
     {
-      // perf/spirv-vector: whole-tensor float-heap slots occupy `slot_width` (4) f32 elems per entry
+      // perf/spirv-vector (+ perf/metal-slotw): whole-tensor float-heap slots occupy `slot_width`
+      // (4, or 4*ceil(n/4) for wide slots) f32 elems per entry
       // and must be 4-elem aligned (the main kernel addresses them through a vec4 view whose >>2
       // index is only exact on aligned addresses). Mirrors the codegen-side and host-fast-path
       // align-then-advance rule exactly.
