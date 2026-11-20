@@ -116,6 +116,8 @@ void eval_per_task_metadata_on_host(const std::vector<size_t> &adstack_task_indi
     rt.metadata.assign(3 + 2 * n_stacks, 0);  // trailing slot is the overflow-flag the on-device sizer writes
     uint32_t running_off_f = 0;
     uint32_t running_off_i = 0;
+    // perf/spirv-vector: set when any float-heap alloca in this task is a whole-tensor slot.
+    bool any_vec_float_slot = false;
     for (size_t i = 0; i < n_stacks; ++i) {
       const auto &a = allocas[i];
       uint32_t max_size;
@@ -146,16 +148,32 @@ void eval_per_task_metadata_on_host(const std::vector<size_t> &adstack_task_indi
         max_size = static_cast<uint32_t>(evaluated);
       }
       uint32_t offset;
+      // perf/spirv-vector: whole-tensor float-heap slots (slot_width_elems = 4, padded vec4) advance
+      // the prefix sum by `2 * max_size * slot_width` and are aligned up to a multiple of 4 first -
+      // the main kernel addresses them through a vec4 view of the same buffer whose >>2 index is
+      // only exact on 4-elem-aligned addresses. Mirrors the codegen-side compile-time walk and the
+      // device sizer shader exactly. Scalar slots (slot_width_elems == 1) keep the legacy
+      // `2 * max_size` arithmetic untouched.
+      const uint32_t slot_width = std::max<uint32_t>(a.slot_width_elems, 1u);
       if (a.heap_kind == HeapKind::Float) {
+        if (slot_width > 1u) {
+          any_vec_float_slot = true;
+          running_off_f = (running_off_f + 3u) & ~3u;
+        }
         offset = running_off_f;
         // Primal + adjoint interleaved.
-        running_off_f += 2u * max_size;
+        running_off_f += 2u * max_size * slot_width;
       } else {
         offset = running_off_i;
         running_off_i += max_size;
       }
       rt.metadata[2 + 2 * i] = offset;
       rt.metadata[2 + 2 * i + 1] = max_size;
+    }
+    // Round the float stride to a multiple of 4 when any vector slot is present so per-thread row
+    // bases `row * stride` stay vec4-addressable (matches the device sizer's finalise step).
+    if (any_vec_float_slot) {
+      running_off_f = (running_off_f + 3u) & ~3u;
     }
     rt.metadata[0] = running_off_f;
     rt.metadata[1] = running_off_i;

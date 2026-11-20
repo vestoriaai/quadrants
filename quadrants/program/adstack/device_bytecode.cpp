@@ -687,11 +687,13 @@ std::vector<uint8_t> encode_adstack_size_expr_device_bytecode_for_spirv(
     // The SPIR-V heaps are element-indexed (f32 / i32), so `entry_size_bytes` in the device header would be
     // misnamed if we set it to the byte count; the SPIR-V sizer shader interprets this field as element count
     // and scales by `2` only for the `Float` heap (to cover primal + adjoint interleaved), matching the
-    // `running_offset_float += 2u * max_size` / `running_offset_int += max_size` convention the host path used
-    // to perform and the main-kernel code already bakes into its offset arithmetic. Stamp `1` here so the
-    // sizer's multiplication by `2` for the float heap lands exactly on `2 * max_size` and the int heap on
-    // `1 * max_size`.
-    stack_headers[i].entry_size_bytes = 1;
+    // `running_offset_float += 2u * max_size * slot_width` / `running_offset_int += max_size` convention the
+    // host path performs and the main-kernel code already bakes into its offset arithmetic.
+    // perf/spirv-vector: whole-tensor slots stamp `slot_width_elems` (4, padded vec4) so the sizer's
+    // float-heap advance and 4-elem alignment match the codegen-side layout. Scalar slots (and
+    // attribs serialised before the field existed, which default to 1) keep the exact `2 * max_size`
+    // / `1 * max_size` arithmetic.
+    stack_headers[i].entry_size_bytes = std::max<uint32_t>(a.slot_width_elems, 1u);
     stack_headers[i].max_size_compile_time = a.max_size_compile_time;
     stack_headers[i].heap_kind = static_cast<uint32_t>(a.heap_kind);  // Float = 0, Int = 1
     if (!max_reducer_results.empty()) {

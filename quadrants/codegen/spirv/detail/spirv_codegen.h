@@ -72,6 +72,10 @@ class TaskCodegen : public IRVisitor {
   void visit(FuncCallStmt *stmt) override;
   void visit(PrintStmt *stmt) override;
   void visit(ConstStmt *const_stmt) override;
+  // perf/spirv-vector: whole-tensor construct of the scalarize vec-exempt class
+  // (1-D Tensor[3|4] x f32) -> OpCompositeConstruct of the vector value. Scalarize
+  // lowers every MatrixInit when the exempt envs are off, so this only fires env-on.
+  void visit(MatrixInitStmt *stmt) override;
   void visit(AllocaStmt *alloca) override;
   void visit(MatrixPtrStmt *stmt) override;
   void visit(LocalLoadStmt *stmt) override;
@@ -199,6 +203,8 @@ class TaskCodegen : public IRVisitor {
   spirv::Value load_buffer(const Stmt *ptr, DataType dt, bool is_volatile = false);
   void store_buffer(const Stmt *ptr, spirv::Value val);
   spirv::Value get_buffer_value(BufferInfo buffer, DataType dt);
+  // perf/spirv-vector: SType-keyed overload (vector element-type views of existing buffers).
+  spirv::Value get_buffer_value(BufferInfo buffer, const spirv::SType &type);
   spirv::Value make_pointer(size_t offset);
   void compile_args_struct();
   void compile_ret_struct();
@@ -322,6 +328,14 @@ class TaskCodegen : public IRVisitor {
     // host launcher's no-size_expr path publishes the same layout the codegen assumed.
     uint32_t offset_in_elems_compile_time{0};
     spirv::SType elem_type;
+    // perf/spirv-vector: whole-tensor slots (the QD_VECTOR_ADSTACK class). `elem_type` is the
+    // OpTypeVector VALUE type (vec3/vec4 of f32); heap storage goes through the padded vec4 view
+    // (see `get_ad_stack_heap_buffer_vec4`), and `value_width` is the unpadded lane count for the
+    // pad-at-push / narrow-at-load shuffles. `slot_width_elems` is the padded f32-element count per
+    // heap half-slot (4) mirrored into the metadata publishers' stride advance.
+    bool is_vector_slot{false};
+    uint32_t value_width{0};
+    uint32_t slot_width_elems{1};
     // Per-alloca cached loads from the AdStackMetadata buffer (offset, max_size, and the derived
     // `adjoint_offset = offset + max_size`). Lazily emitted on the first push/load_top/load_top_adj
     // visitor for this alloca, reused for every subsequent site.
@@ -360,6 +374,11 @@ class TaskCodegen : public IRVisitor {
   // task so the `OpLoad` falls inside the dispatch body rather than the function header.
   spirv::Value ad_stack_heap_buffer_float_;
   spirv::Value ad_stack_heap_buffer_int_;
+  // perf/spirv-vector: second, vec4-typed view of the SAME `BufferType::AdStackHeapFloat` allocation,
+  // bound at its own descriptor/binding and `Aliased`-decorated by `get_buffer_value`'s type-punning
+  // machinery once both views exist. Vector slots live at 16B-aligned heap indices; scalar f32 slots
+  // keep the original f32 view untouched.
+  spirv::Value ad_stack_heap_buffer_vec4_;
   // No SSA cache for the per-thread heap base: the heap base is `row_id_var * stride`, where `row_id_var` is a
   // Function-scope OpVariable load. Per-call-site OpLoad yields a fresh SSA in the call site's basic block, so a single
   // cached SSA cannot be reused across sibling blocks of the LCA without violating SPIR-V section 2.16 dominance.
@@ -434,6 +453,13 @@ class TaskCodegen : public IRVisitor {
   spirv::Value get_ad_stack_heap_buffer_float();
   spirv::Value get_ad_stack_heap_thread_base_float();
   spirv::Value ad_stack_heap_float_ptr(spirv::Value slot_offset, spirv::Value count);
+  // perf/spirv-vector: vec4-granular view of the float heap for whole-tensor adstack slots. The
+  // `slot_offset`/`count` arithmetic stays in f32-elem units (the metadata contract is unchanged);
+  // the final index is shifted down by 2 to address vec4 elements. Both operands must be multiples
+  // of 4: per-thread stride and slot offsets are, by construction (vector slots advance 4 elems and
+  // scalar f32 slots are addressed through the separate f32 view only).
+  spirv::Value get_ad_stack_heap_buffer_vec4();
+  spirv::Value ad_stack_heap_vec4_ptr(spirv::Value slot_offset_in_f32_elems, spirv::Value slot_count);
   // Same accessors for the int-typed heap buffer (backs i32 and u1 adstacks).
   spirv::Value get_ad_stack_heap_buffer_int();
   spirv::Value get_ad_stack_heap_thread_base_int();

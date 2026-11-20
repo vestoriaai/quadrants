@@ -49,6 +49,126 @@ constexpr int kMaxNumThreadsGridStrideLoop = 65536 * 2;
 using BufferType = TaskAttributes::BufferType;
 using namespace detail;
 
+// ---- perf/spirv-vector: vector VALUE emission for the scalarize vec-exempt class ----
+// When QD_SCALARIZE_VEC_EXEMPT=1 (and the QD_VECTOR_ADSTACK / QD_ADJOINT_SSA siblings for the stack /
+// cmp pieces), 1-D TensorType[3|4] x f32 statements survive `scalarize` un-split and reach SPIR-V
+// codegen as whole-tensor values. These helpers map them onto SPIR-V OpTypeVector values
+// (OpTypeFloat x N), mirroring what CPU LLVM codegen types as <3|4 x float>. The predicates mirror
+// `is_exempt_vec_type` in transforms/scalarize.cpp and `is_vector_adstack_slot_dtype` in
+// ir/statements.h (both env-gated upstream, arch-independent); no additional SPIR-V-side env gate is
+// needed because demand here is driven purely by IR content that only exists when those envs are on.
+
+// True for the exempt vec class: 1-D Tensor[3|4] x f32.
+bool is_vec_value_tensor(const DataType &dt) {
+  auto p = dt.ptr_removed();
+  if (!p->is<TensorType>()) {
+    return false;
+  }
+  auto *tensor = p->cast<TensorType>();
+  if (tensor->get_shape().size() != 1) {
+    return false;
+  }
+  const int n = tensor->get_num_elements();
+  if (n != 3 && n != 4) {
+    return false;
+  }
+  return tensor->get_element_type() == PrimitiveType::f32;
+}
+
+// True for whole-tensor compare results: 1-D Tensor[3|4] x u1 (adjoint-scatter cmp exemption). These
+// map to OpTypeVector<bool> - legal as OpFOrd* comparison results and as OpSelect conds.
+bool is_vec_bool_tensor(const DataType &dt) {
+  auto p = dt.ptr_removed();
+  if (!p->is<TensorType>()) {
+    return false;
+  }
+  auto *tensor = p->cast<TensorType>();
+  if (tensor->get_shape().size() != 1) {
+    return false;
+  }
+  const int n = tensor->get_num_elements();
+  if (n != 3 && n != 4) {
+    return false;
+  }
+  return tensor->get_element_type() == PrimitiveType::u1;
+}
+
+// Resolve the SPIR-V SType for a statement value type. Primitives map exactly as
+// `get_primitive_type` (including its loud error for anything unexpected); the two vec-window tensor
+// classes map to OpTypeVector whose `dt` carries the component primitive so the scalar arithmetic
+// helpers' is_real/is_integral dispatch keeps working component-wise.
+spirv::SType value_stype_for(spirv::IRBuilder &ir, const DataType &dt) {
+  auto p = dt.ptr_removed();
+  if (is_vec_value_tensor(p)) {
+    const int n = p->cast<TensorType>()->get_num_elements();
+    return ir.get_vector_type(ir.f32_type(), uint32_t(n));
+  }
+  if (is_vec_bool_tensor(p)) {
+    const int n = p->cast<TensorType>()->get_num_elements();
+    return ir.get_vector_type(ir.bool_type(), uint32_t(n));
+  }
+  return ir.get_primitive_type(dt);
+}
+
+// The padded vec4 heap-slot lane count for an adstack whose element type is a vec-window tensor
+// (3 -> 4, 4 -> 4). Mirrors the CPU side's `adstack_element_llvm_bytes` pow2 pad: MSL buffer members
+// of float3 occupy 16B, so every vector slot is backed by a full vec4 worth of heap.
+uint32_t vec_slot_padded_width(const DataType &elem_dt) {
+  QD_ASSERT(is_vec_value_tensor(elem_dt));
+  return 4;
+}
+
+// F32-element width of one padded vector adstack heap slot (primal or adjoint half).
+constexpr uint32_t kVecSlotWidthF32Elems = 4;
+
+// Pad a vector value up to the padded slot width (missing lanes become undef via the 0xffffffff
+// shuffle selector; the adjoint half is zero-initialised so the padded lane stays 0 there).
+spirv::Value vec_pad_to_slot_width(spirv::IRBuilder &ir, spirv::Value v, uint32_t padded_width) {
+  if (v.stype.vector_width == padded_width) {
+    return v;
+  }
+  QD_ASSERT(v.stype.flag == TypeKind::kVector && v.stype.vector_width < padded_width);
+  spirv::SType wide = ir.get_vector_type(ir.f32_type(), padded_width);
+  std::vector<uint32_t> lanes;
+  for (uint32_t i = 0; i < padded_width; i++) {
+    lanes.push_back(i < v.stype.vector_width ? i : 0xffffffff);
+  }
+  return ir.vector_shuffle(wide, v, v, lanes);
+}
+
+// Narrow a padded slot-width vector back to the value width.
+spirv::Value vec_narrow_from_slot_width(spirv::IRBuilder &ir, spirv::Value v, uint32_t narrow_width) {
+  if (v.stype.vector_width == narrow_width) {
+    return v;
+  }
+  QD_ASSERT(v.stype.flag == TypeKind::kVector && v.stype.vector_width > narrow_width);
+  spirv::SType narrow = ir.get_vector_type(ir.f32_type(), narrow_width);
+  std::vector<uint32_t> lanes;
+  for (uint32_t i = 0; i < narrow_width; i++) {
+    lanes.push_back(i);
+  }
+  return ir.vector_shuffle(narrow, v, v, lanes);
+}
+
+// Pad a vector up to the slot width with explicit 0.0 lanes (used at adjoint-accumulate sites where
+// undef lanes would keep re-poisoning the stored slot on every accumulate).
+spirv::Value vec_pad_zero_to_slot_width(spirv::IRBuilder &ir, spirv::Value v, uint32_t padded_width) {
+  if (v.stype.vector_width == padded_width) {
+    return v;
+  }
+  spirv::SType wide = ir.get_vector_type(ir.f32_type(), padded_width);
+  spirv::Value zero = ir.float_immediate_number(ir.f32_type(), 0.0, /*cache=*/true);
+  std::vector<spirv::Value> lanes;
+  for (uint32_t i = 0; i < padded_width; i++) {
+    if (i < v.stype.vector_width) {
+      lanes.push_back(ir.make_value(spv::OpCompositeExtract, ir.f32_type(), v, i));
+    } else {
+      lanes.push_back(zero);
+    }
+  }
+  return ir.composite_construct(wide, lanes);
+}
+
 std::string buffer_instance_name(BufferInfo b) {
   // https://www.khronos.org/opengl/wiki/Interface_Block_(GLSL)#Syntax
   switch (b.type) {
@@ -185,6 +305,101 @@ TaskCodegen::Result TaskCodegen::run() {
   ad_stack_bootstrap_pushes_ = std::move(adstack_analysis.bootstrap_pushes);
   if (adstack_analysis.bound_expr.has_value()) {
     task_attribs_.ad_stack.bound_expr = *adstack_analysis.bound_expr;
+  }
+
+  // perf/spirv-vector: tensor adstack pre-scan correction. The shared analysis classifies allocas by
+  // exact primitive ret_type, so the vector-adstack class (1-D Tensor[3|4] x f32, only present when
+  // QD_VECTOR_ADSTACK=1 lets it survive scalarize) is invisible to it: its count / stride / LCA
+  // numbers exclude vector slots. Correct all three locally (rather than changing the shared
+  // analysis, whose CPU consumers already validated their own tensor handling on top of it):
+  //   - num_ad_stacks_ also counts vector slots (the shared Function-scope count array is sized by
+  //     it);
+  //   - each vector slot contributes `2 * max_size * 4` f32 elems of float-heap stride (primal +
+  //     adjoint halves of a padded vec4 slot; the publishers below advance by the same width);
+  //   - the float LCA folds in every vector push/load-top block, because
+  //     `get_ad_stack_heap_thread_base_float()` unconditionally loads `ad_stack_row_id_var_float_`,
+  //     which only exists when an LCA block claim/init was emitted - a vector-only task would
+  //     otherwise reference an unallocated id, and a vector push outside the scalar-derived LCA
+  //     would observe a stale row id.
+  {
+    std::vector<Block *> vec_push_blocks;
+    bool task_has_vec_slots = false;
+    auto lca_of = [](Block *a, Block *b) -> Block * {
+      if (a == b) {
+        return a;
+      }
+      std::unordered_set<Block *> a_ancestors;
+      for (Block *cur = a; cur != nullptr; cur = cur->parent_block()) {
+        a_ancestors.insert(cur);
+      }
+      for (Block *cur = b; cur != nullptr; cur = cur->parent_block()) {
+        if (a_ancestors.count(cur)) {
+          return cur;
+        }
+      }
+      QD_ASSERT_INFO(false, "no common dominator block for float adstack LCA fold");
+      return nullptr;
+    };
+    // Aligned re-walk of the float-heap layout in IR (visit) order, mirroring the
+    // align-then-advance rule the publishers apply, so `per_thread_stride_float_compile_time`
+    // reflects the vector-slot layout. Only recomputed (and only differs from the shared analysis)
+    // when the task actually has a vector slot; a scalar-only task keeps the analysis value
+    // byte-identical.
+    uint32_t aligned_stride_f = 0;
+    std::function<void(IRNode *)> scan = [&](IRNode *node) {
+      if (auto *blk = dynamic_cast<Block *>(node)) {
+        for (auto &s : blk->statements) {
+          scan(s.get());
+        }
+      } else if (auto *alloca = dynamic_cast<AdStackAllocaStmt *>(node)) {
+        if (is_vector_adstack_slot_dtype(alloca->ret_type)) {
+          num_ad_stacks_++;
+          task_has_vec_slots = true;
+          aligned_stride_f = (aligned_stride_f + 3u) & ~3u;
+          aligned_stride_f += 2u * uint32_t(alloca->max_size) * kVecSlotWidthF32Elems;
+          // Tensor stacks never join the bootstrap set: the shared analysis's bootstrap matcher is
+          // scalar-typed, and an unrecognized bootstrap push executing outside the LCA would write
+          // through an unclaimed row id. Folding its block into the LCA below keeps it safe at the
+          // cost of the (small) heap savings bootstrap elision would have given.
+        } else if (alloca->ret_type == PrimitiveType::f32 || alloca->ret_type == PrimitiveType::f64) {
+          aligned_stride_f += 2u * uint32_t(alloca->max_size);
+        }
+      } else if (auto *p = dynamic_cast<AdStackPushStmt *>(node)) {
+        auto *sa = p->stack ? p->stack->cast<AdStackAllocaStmt>() : nullptr;
+        if (sa && is_vector_adstack_slot_dtype(sa->ret_type)) {
+          vec_push_blocks.push_back(p->parent);
+        }
+      } else if (auto *l = dynamic_cast<AdStackLoadTopStmt *>(node)) {
+        auto *sa = l->stack ? l->stack->cast<AdStackAllocaStmt>() : nullptr;
+        if (sa && is_vector_adstack_slot_dtype(sa->ret_type)) {
+          vec_push_blocks.push_back(l->parent);
+        }
+      } else if (auto *l = dynamic_cast<AdStackLoadTopAdjStmt *>(node)) {
+        auto *sa = l->stack ? l->stack->cast<AdStackAllocaStmt>() : nullptr;
+        if (sa && is_vector_adstack_slot_dtype(sa->ret_type)) {
+          vec_push_blocks.push_back(l->parent);
+        }
+      } else if (auto *if_stmt = dynamic_cast<IfStmt *>(node)) {
+        if (if_stmt->true_statements)
+          scan(if_stmt->true_statements.get());
+        if (if_stmt->false_statements)
+          scan(if_stmt->false_statements.get());
+      } else if (auto *range_for = dynamic_cast<RangeForStmt *>(node)) {
+        scan(range_for->body.get());
+      } else if (auto *struct_for = dynamic_cast<StructForStmt *>(node)) {
+        scan(struct_for->body.get());
+      } else if (auto *while_stmt = dynamic_cast<WhileStmt *>(node)) {
+        scan(while_stmt->body.get());
+      }
+    };
+    scan(task_ir_->body.get());
+    if (task_has_vec_slots) {
+      // The vec4 view's `>> 2` row-base addressing needs `row * stride` 4-elem aligned.
+      ad_stack_heap_per_thread_stride_float_ = (aligned_stride_f + 3u) & ~3u;
+    }
+    for (Block *b : vec_push_blocks) {
+      ad_stack_lca_block_float_ = (ad_stack_lca_block_float_ == nullptr) ? b : lca_of(ad_stack_lca_block_float_, b);
+    }
   }
 
   // Carry the (possibly nested) graph_do_while loop level through to the SPIR-V task attributes so the GFX host-side
@@ -455,6 +670,25 @@ void TaskCodegen::visit(ConstStmt *const_stmt) {
   ir_->register_value(const_stmt->raw_name(), val);
 }
 
+void TaskCodegen::visit(MatrixInitStmt *stmt) {
+  // perf/spirv-vector: whole-tensor construct of the scalarize vec-exempt class. The lanes are
+  // scalar f32 values (ConstStmt or loads); OpCompositeConstruct with N scalar constituents builds
+  // the OpTypeVector value. Non-vec-window MatrixInits never reach here (scalarize lowers them).
+  QD_ASSERT_INFO(is_vec_value_tensor(stmt->ret_type) || is_vec_bool_tensor(stmt->ret_type),
+                 "SPIR-V codegen: MatrixInitStmt of non-exempt tensor type {} reached codegen; the "
+                 "scalarize pass should have lowered it. QD_SCALARIZE_VEC_EXEMPT=1 requires the "
+                 "SPIR-V vector emission path for every surviving tensor statement.",
+                 stmt->ret_type->to_string());
+  spirv::SType vec_type = value_stype_for(*ir_, stmt->ret_type);
+  std::vector<spirv::Value> lanes;
+  lanes.reserve(stmt->values.size());
+  for (const auto *lane : stmt->values) {
+    lanes.push_back(ir_->query_value(lane->raw_name()));
+  }
+  spirv::Value ret = ir_->composite_construct(vec_type, lanes);
+  ir_->register_value(stmt->raw_name(), ret);
+}
+
 void TaskCodegen::visit(AllocaStmt *alloca) {
   spirv::Value ptr_val;
   // alloca->ret_type is a pointer to the stored type; ptr_removed() gives the
@@ -462,6 +696,19 @@ void TaskCodegen::visit(AllocaStmt *alloca) {
   auto alloca_type = alloca->ret_type.ptr_removed();
   // Shared array is always modeled as a tensor type, i.e. an array of scalars.
   if (auto tensor_type = alloca_type->cast<TensorType>()) {
+    // perf/spirv-vector: a non-shared alloca of the exempt vec class is a whole-vector VALUE slot,
+    // not an array - a single OpVariable of OpTypeVector<f32, N> with an explicit zero-init store
+    // (mirrors the CPU `<3|4 x float>` alloca; the zero-init matters for loop-carried slots whose
+    // first read can precede the first write in the reverse pass). Shared arrays keep the array
+    // layout below: workgroup memory vector layout under MSL is a separate concern (see the
+    // metal tensor-shared write blocker) and is out of scope for the vec-value path.
+    if (!alloca->is_shared && is_vec_value_tensor(alloca_type)) {
+      spirv::SType vec_type = value_stype_for(*ir_, alloca_type);
+      ptr_val = ir_->alloca_variable(vec_type);
+      ir_->store_variable(ptr_val, ir_->get_composite_zero(vec_type));
+      ir_->register_value(alloca->raw_name(), ptr_val);
+      return;
+    }
     // Do NOT initialize elem_num/elem_type here - the helper flattens nested
     // tensor types (e.g. vec3 -> 3xf32) before computing them. Pre-initializing
     // with get_primitive_type(tensor_type->get_element_type()) would crash on
@@ -529,7 +776,9 @@ void TaskCodegen::visit(LocalLoadStmt *stmt) {
   if (uint_backed_shared_float_ptr_stmts_.count(ptr)) {
     val = load_uint_backed_shared_float(*ir_, ptr_val, stmt->element_type());
   } else {
-    val = ir_->load_variable(ptr_val, ir_->get_primitive_type(stmt->element_type()));
+    // perf/spirv-vector: a whole-tensor load of a vec-window slot loads the full OpTypeVector value
+    // (the exempt class's whole-load/store keep the tensor intact through scalarize).
+    val = ir_->load_variable(ptr_val, value_stype_for(*ir_, stmt->element_type()));
   }
   ir_->register_value(stmt->raw_name(), val);
 }
@@ -951,6 +1200,28 @@ void TaskCodegen::visit(UnaryOpStmt *stmt) {
 
   const auto src_dt = stmt->operand->element_type();
   const auto dst_dt = stmt->element_type();
+  // perf/spirv-vector: vector-capable unary ops on the exempt class (mirrors scalarize's F2 window:
+  // neg / floor / ceil / round). Everything else on tensors is loudly rejected by the scalar chain
+  // exactly as before.
+  const bool vec_unary = is_vec_value_tensor(src_dt) && is_vec_value_tensor(dst_dt);
+  if (vec_unary &&
+      (stmt->op_type == UnaryOpType::neg || stmt->op_type == UnaryOpType::floor ||
+       stmt->op_type == UnaryOpType::ceil || stmt->op_type == UnaryOpType::round)) {
+    spirv::SType vec_type = value_stype_for(*ir_, dst_dt);
+    spirv::Value operand_val = ir_->query_value(operand_name);
+    spirv::Value val = spirv::Value();
+    if (stmt->op_type == UnaryOpType::neg) {
+      val = ir_->make_value(spv::OpFNegate, vec_type, operand_val);
+    } else if (stmt->op_type == UnaryOpType::floor) {
+      val = ir_->call_glsl450(vec_type, GLSLstd450Floor, operand_val);
+    } else if (stmt->op_type == UnaryOpType::ceil) {
+      val = ir_->call_glsl450(vec_type, GLSLstd450Ceil, operand_val);
+    } else {
+      val = ir_->call_glsl450(vec_type, GLSLstd450Round, operand_val);
+    }
+    ir_->register_value(stmt->raw_name(), val);
+    return;
+  }
   spirv::SType src_type = ir_->get_primitive_type(src_dt);
   spirv::SType dst_type;
   if (dst_dt.is_pointer()) {
@@ -1344,13 +1615,56 @@ void TaskCodegen::visit(BinaryOpStmt *bin) {
   const auto bin_name = bin->raw_name();
   const auto op_type = bin->op_type;
 
-  spirv::SType dst_type = ir_->get_primitive_type(bin->element_type());
+  // perf/spirv-vector: resolve the dst type through the vec-window resolver. For primitives this is
+  // exactly `get_primitive_type`; for the exempt tensor classes it yields the OpTypeVector SType whose
+  // `dt` is the component primitive, so every downstream `is_real/is_integral(dst_type.dt)` dispatch
+  // in this visitor (incl. the arithmetic macros' builder helpers) behaves component-wise.
+  const bool dst_is_vector = is_vec_value_tensor(bin->element_type()) || is_vec_bool_tensor(bin->element_type());
+  spirv::SType dst_type = value_stype_for(*ir_, bin->element_type());
   spirv::Value lhs_value = ir_->query_value(lhs_name);
   spirv::Value rhs_value = ir_->query_value(rhs_name);
   spirv::Value bin_value = spirv::Value();
 
   QD_WARN_IF(lhs_value.stype.id != rhs_value.stype.id, "${} type {} != ${} type {}\n{}", lhs_name,
              lhs_value.stype.dt->to_string(), rhs_name, rhs_value.stype.dt->to_string(), bin->get_tb());
+
+  // Vector pre-branch: component-wise compare / min / max / logical ops on OpTypeVector operands.
+  // The scalar macro chain below hardcodes scalar-bool compare results (t_bool_) and consults
+  // `is_real(bin->element_type())` on the TENSOR type (false), so vectors must be emitted here.
+  // OpFOrd* / GLSLstd450 FMin/FMax / OpLogicalAnd are all component-wise per SPIR-V / GLSL.450.
+  if (dst_is_vector) {
+    auto make_vec_cmp = [&](spv::Op op) {
+      spirv::SType bool_vec = ir_->get_vector_type(ir_->bool_type(), dst_type.vector_width);
+      return ir_->make_value(op, bool_vec, lhs_value, rhs_value);
+    };
+    if (op_type == BinaryOpType::cmp_lt) {
+      bin_value = make_vec_cmp(spv::OpFOrdLessThan);
+    } else if (op_type == BinaryOpType::cmp_le) {
+      bin_value = make_vec_cmp(spv::OpFOrdLessThanEqual);
+    } else if (op_type == BinaryOpType::cmp_gt) {
+      bin_value = make_vec_cmp(spv::OpFOrdGreaterThan);
+    } else if (op_type == BinaryOpType::cmp_ge) {
+      bin_value = make_vec_cmp(spv::OpFOrdGreaterThanEqual);
+    } else if (op_type == BinaryOpType::cmp_eq) {
+      bin_value = make_vec_cmp(spv::OpFOrdEqual);
+    } else if (op_type == BinaryOpType::cmp_ne) {
+      bin_value = make_vec_cmp(spv::OpFOrdNotEqual);
+    } else if (op_type == BinaryOpType::min) {
+      bin_value = ir_->call_glsl450(dst_type, GLSLstd450FMin, lhs_value, rhs_value);
+    } else if (op_type == BinaryOpType::max) {
+      bin_value = ir_->call_glsl450(dst_type, GLSLstd450FMax, lhs_value, rhs_value);
+    } else if (op_type == BinaryOpType::logical_and && is_vec_bool_tensor(bin->element_type())) {
+      bin_value = ir_->make_value(spv::OpLogicalAnd, dst_type, lhs_value, rhs_value);
+    } else if (op_type == BinaryOpType::logical_or && is_vec_bool_tensor(bin->element_type())) {
+      bin_value = ir_->make_value(spv::OpLogicalOr, dst_type, lhs_value, rhs_value);
+    }
+    if (bin_value.id != 0) {
+      ir_->register_value(bin_name, bin_value);
+      return;
+    }
+    // add/sub/mul/div (and the scalar-cond select path in visit(TernaryOpStmt)) fall through to the
+    // macro chain below, which works on vector operands because dst_type.dt is the f32 component.
+  }
 
   bool debug = caps_->get(DeviceCapability::spirv_has_non_semantic_info);
 
@@ -1482,6 +1796,24 @@ void TaskCodegen::visit(TernaryOpStmt *tri) {
   spirv::Value op1 = ir_->query_value(tri->op1->raw_name());
   spirv::Value op2 = ir_->query_value(tri->op2->raw_name());
   spirv::Value op3 = ir_->query_value(tri->op3->raw_name());
+  // perf/spirv-vector: vector select. OpSelect accepts a vector-bool cond natively (SPIR-V 3.37:
+  // "Condition must be a scalar or vector of boolean type"); a scalar bool cond over vector arms is
+  // broadcast with OpCompositeConstruct, mirroring CPU's CreateVectorSplat(<n x i1>).
+  const bool arms_are_vector =
+      op2.stype.flag == TypeKind::kVector && op3.stype.flag == TypeKind::kVector && op2.stype.id == op3.stype.id;
+  if (arms_are_vector && op1.stype.flag == TypeKind::kVector && op1.stype.vector_width == op2.stype.vector_width) {
+    spirv::Value tri_val = ir_->make_value(spv::OpSelect, op2.stype, op1, op2, op3);
+    ir_->register_value(tri->raw_name(), tri_val);
+    return;
+  }
+  if (arms_are_vector && op1.stype.id == ir_->bool_type().id) {
+    std::vector<spirv::Value> cond_lanes(op2.stype.vector_width, op1);
+    spirv::Value cond_vec = ir_->composite_construct(ir_->get_vector_type(ir_->bool_type(), op2.stype.vector_width),
+                                                     cond_lanes);
+    spirv::Value tri_val = ir_->make_value(spv::OpSelect, op2.stype, cond_vec, op2, op3);
+    ir_->register_value(tri->raw_name(), tri_val);
+    return;
+  }
   spirv::Value tri_val =
       ir_->cast(ir_->get_primitive_type(tri->element_type()), ir_->select(ir_->cast(ir_->bool_type(), op1), op2, op3));
   ir_->register_value(tri->raw_name(), tri_val);
@@ -4014,7 +4346,13 @@ void TaskCodegen::store_buffer(const Stmt *ptr, spirv::Value val) {
 }
 
 spirv::Value TaskCodegen::get_buffer_value(BufferInfo buffer, DataType dt) {
-  auto type = ir_->get_primitive_type(dt);
+  return get_buffer_value(buffer, ir_->get_primitive_type(dt));
+}
+
+// perf/spirv-vector: SType-keyed variant so a `BufferType::AdStackHeapFloat` view can be declared
+// with a vector element type (rt_array<vec4>) while the scalar f32 view stays untouched. The
+// (BufferInfo, type-id) key / Aliased-decoration machinery is shared verbatim.
+spirv::Value TaskCodegen::get_buffer_value(BufferInfo buffer, const spirv::SType &type) {
   auto key = std::make_pair(buffer, type.id);
 
   const auto it = buffer_value_map_.find(key);
@@ -4314,6 +4652,39 @@ spirv::Value TaskCodegen::ad_stack_heap_float_ptr(spirv::Value slot_offset, spir
   return ir_->struct_array_access(ir_->f32_type(), get_ad_stack_heap_buffer_float(), heap_index);
 }
 
+// perf/spirv-vector: the vec4-granular view of the SAME float-heap buffer. All index arithmetic
+// stays in f32-elem units (identical to `ad_stack_heap_float_ptr`, with `count` scaled by the
+// 4-elem slot width); the final `>> 2` converts to a vec4 index. The shift is exact because every
+// operand is a multiple of 4 by construction: the per-thread stride folds only 1-elem scalar slots
+// (addressed through the f32 view, never this one) and 4-elem vector slots, and vector slot
+// offsets are prefix sums of 4-elem advances on the publisher side.
+spirv::Value TaskCodegen::get_ad_stack_heap_buffer_vec4() {
+  if (ad_stack_heap_buffer_vec4_.id == 0) {
+    spirv::SType vec4 = ir_->get_vector_type(ir_->f32_type(), kVecSlotWidthF32Elems);
+    ad_stack_heap_buffer_vec4_ = get_buffer_value({BufferType::AdStackHeapFloat}, vec4);
+  }
+  return ad_stack_heap_buffer_vec4_;
+}
+
+spirv::Value TaskCodegen::ad_stack_heap_vec4_ptr(spirv::Value slot_offset, spirv::Value slot_count) {
+  spirv::Value base = get_ad_stack_heap_thread_base_float();
+  spirv::SType idx_type = caps_->get(DeviceCapability::spirv_has_int64) ? ir_->u64_type() : ir_->u32_type();
+  spirv::Value offset_idx = caps_->get(DeviceCapability::spirv_has_int64)
+                                ? ir_->make_value(spv::OpUConvert, idx_type, slot_offset)
+                                : slot_offset;
+  spirv::Value count_idx = caps_->get(DeviceCapability::spirv_has_int64)
+                               ? ir_->make_value(spv::OpUConvert, idx_type, slot_count)
+                               : slot_count;
+  // f32-elem address: base + offset + count * 4.
+  spirv::Value width = ir_->uint_immediate_number(idx_type, kVecSlotWidthF32Elems);
+  spirv::Value heap_index = ir_->add(ir_->add(base, offset_idx), ir_->mul(count_idx, width));
+  // vec4-granular index (exact: every term is 4-elem aligned, see the comment above).
+  spirv::Value shift = ir_->uint_immediate_number(idx_type, 2);
+  spirv::Value vec4_index = ir_->make_value(spv::OpShiftRightLogical, idx_type, heap_index, shift);
+  return ir_->struct_array_access(ir_->get_vector_type(ir_->f32_type(), kVecSlotWidthF32Elems),
+                                  get_ad_stack_heap_buffer_vec4(), vec4_index);
+}
+
 spirv::Value TaskCodegen::get_ad_stack_heap_buffer_int() {
   if (ad_stack_heap_buffer_int_.id == 0) {
     ad_stack_heap_buffer_int_ = get_buffer_value({BufferType::AdStackHeapInt}, PrimitiveType::i32);
@@ -4438,7 +4809,16 @@ void TaskCodegen::ensure_ad_stack_metadata_loaded(AdStackSpirv &info) {
   info.offset_val = ir_->load_variable(off_ptr, ir_->u32_type());
   info.max_size_val = ir_->load_variable(max_ptr, ir_->u32_type());
   if (info.heap_kind == AdStackHeapKind::heap_float) {
-    info.adjoint_offset_val = ir_->add(info.offset_val, info.max_size_val);
+    // Vector slots: the adjoint half starts `max_size * slot_width` f32 elems later (each entry is a
+    // padded vec4 slot, not a single elem). The publishers advance the primal half by the same
+    // product, so primal and adjoint halves never interleave with a neighbouring stack's slice.
+    if (info.is_vector_slot) {
+      info.adjoint_offset_val =
+          ir_->add(info.offset_val, ir_->mul(info.max_size_val, ir_->uint_immediate_number(ir_->u32_type(),
+                                                                                            info.slot_width_elems)));
+    } else {
+      info.adjoint_offset_val = ir_->add(info.offset_val, info.max_size_val);
+    }
   }
 }
 
@@ -4453,7 +4833,6 @@ void TaskCodegen::visit(AdStackAllocaStmt *stmt) {
                  "SizeExpr by codegen time.");
 
   AdStackSpirv info;
-  info.elem_type = ir_->get_primitive_type(stmt->ret_type);
   info.max_size_compile_time = uint32_t(stmt->max_size);
   info.stack_id = uint32_t(task_attribs_.ad_stack.allocas.size());
   TaskAttributes::AdStackAllocaAttribs attribs;
@@ -4466,18 +4845,38 @@ void TaskCodegen::visit(AdStackAllocaStmt *stmt) {
   if (stmt->size_expr) {
     attribs.size_expr = stmt->size_expr->serialize();
   }
-  // f32 adstacks go on the f32 heap; i32 and u1 adstacks share the int heap. 64-bit primitives (f64, i64, u64)
-  // are deliberately rejected here rather than falling back to Function-scope: the Function-scope path has been
-  // shown unusable for real reverse-mode kernels (private-memory blowup on Metal/MoltenVK) so silently taking it
-  // would paper over a correctness/perf cliff. If support is ever needed, add dedicated f64/i64 heap buffers
-  // alongside the float/int ones - not a Function-scope fallback.
-  if (stmt->ret_type == PrimitiveType::f32) {
+  // perf/spirv-vector: whole-tensor slots (QD_VECTOR_ADSTACK class) ride the float heap as padded
+  // vec4 slots addressed through the heap's vec4 view (see `get_ad_stack_heap_buffer_vec4`).
+  // `max_size` stays in ENTRY units (the count/clamp/overflow arithmetic is width-agnostic); only
+  // the per-entry stride advances by `slot_width_elems` f32 elems, mirrored into the attribs so
+  // both metadata publishers (host fast-path + device sizer shader) lay out the same offsets.
+  const bool vec_slot = is_vector_adstack_slot_dtype(stmt->ret_type);
+  if (vec_slot) {
+    info.elem_type = value_stype_for(*ir_, stmt->ret_type);
+    info.is_vector_slot = true;
+    info.value_width = info.elem_type.vector_width;
+    info.slot_width_elems = kVecSlotWidthF32Elems;
+    info.heap_kind = AdStackHeapKind::heap_float;
+    // 4-elem alignment: vector slots are addressed through the vec4 view, whose `>> 2` index is
+    // only exact when (base + offset) is a multiple of 4. base = row * stride is 4-aligned because
+    // the per-thread stride is rounded up to 4 whenever the task has any vector slot; the offset
+    // alignment here handles a preceding odd-sized scalar slot in a mixed task. The publishers
+    // (host fast-path + device sizer) apply the identical align-then-advance rule.
+    ad_stack_heap_next_offset_float_ = (ad_stack_heap_next_offset_float_ + 3u) & ~3u;
+    info.offset_in_elems_compile_time = ad_stack_heap_next_offset_float_;
+    ad_stack_heap_next_offset_float_ += 2u * uint32_t(stmt->max_size) * kVecSlotWidthF32Elems;
+    attribs.heap_kind = TaskAttributes::AdStackAllocaAttribs::HeapKind::Float;
+    attribs.offset_in_elems_compile_time = info.offset_in_elems_compile_time;
+    attribs.slot_width_elems = kVecSlotWidthF32Elems;
+  } else if (stmt->ret_type == PrimitiveType::f32) {
+    info.elem_type = ir_->get_primitive_type(stmt->ret_type);
     info.heap_kind = AdStackHeapKind::heap_float;
     info.offset_in_elems_compile_time = ad_stack_heap_next_offset_float_;
     ad_stack_heap_next_offset_float_ += 2u * uint32_t(stmt->max_size);
     attribs.heap_kind = TaskAttributes::AdStackAllocaAttribs::HeapKind::Float;
     attribs.offset_in_elems_compile_time = info.offset_in_elems_compile_time;
   } else if (stmt->ret_type == PrimitiveType::i32 || stmt->ret_type == PrimitiveType::u1) {
+    info.elem_type = ir_->get_primitive_type(stmt->ret_type);
     info.heap_kind = AdStackHeapKind::heap_int;
     info.offset_in_elems_compile_time = ad_stack_heap_next_offset_int_;
     ad_stack_heap_next_offset_int_ += uint32_t(stmt->max_size);
@@ -4534,6 +4933,10 @@ spirv::Value TaskCodegen::ad_stack_count_ptr(uint32_t stack_id) {
 spirv::Value TaskCodegen::ad_stack_slot_ptr(AdStackSpirv &info, spirv::Value idx, bool primal) {
   ensure_ad_stack_metadata_loaded(info);
   spirv::Value slot_offset = primal ? info.offset_val : info.adjoint_offset_val;
+  if (info.is_vector_slot) {
+    QD_ASSERT(info.heap_kind == AdStackHeapKind::heap_float);
+    return ad_stack_heap_vec4_ptr(slot_offset, idx);
+  }
   if (info.heap_kind == AdStackHeapKind::heap_float) {
     return ad_stack_heap_float_ptr(slot_offset, idx);
   }
@@ -4543,8 +4946,12 @@ spirv::Value TaskCodegen::ad_stack_slot_ptr(AdStackSpirv &info, spirv::Value idx
 }
 
 // Returns the SType used for the underlying store/load on `info`'s backing storage. Matches `info.elem_type`
-// except for u1 on the int heap, which is stored as i32 (and converted at the push/load sites).
+// except for u1 on the int heap, which is stored as i32 (and converted at the push/load sites), and for vector
+// slots, whose backing is the padded vec4 slot type.
 spirv::SType TaskCodegen::ad_stack_backing_type(const AdStackSpirv &info) const {
+  if (info.is_vector_slot) {
+    return ir_->get_vector_type(ir_->f32_type(), info.slot_width_elems);
+  }
   if (info.heap_kind == AdStackHeapKind::heap_int && info.elem_type.dt->is_primitive(PrimitiveTypeID::u1)) {
     return ir_->i32_type();
   }
@@ -4558,15 +4965,19 @@ void TaskCodegen::visit(AdStackPushStmt *stmt) {
   spirv::Value count = ir_->load_variable(info.count_var, ir_->u32_type());
   spirv::SType backing_type = ad_stack_backing_type(info);
   spirv::Value val = ir_->query_value(stmt->v->raw_name());
-  if (info.elem_type.id != backing_type.id) {
+  if (info.is_vector_slot) {
+    // perf/spirv-vector: pad the vecN value up to the padded vec4 slot (undef lanes; the adjoint
+    // zero-init below keeps the padded lane deterministic there).
+    val = vec_pad_to_slot_width(*ir_, val, info.slot_width_elems);
+  } else if (info.elem_type.id != backing_type.id) {
     val = ir_->cast(backing_type, val);  // u1 -> i32 for the heap_int path
   }
   spirv::Value one = ir_->uint_immediate_number(ir_->u32_type(), 1);
 
   // Autodiff-bootstrap const-init pushes on the float heap: keep `count_var` balanced with the matching reverse pop,
   // but skip the slot store. These pushes execute on every thread regardless of any later gating, while the float heap
-  // row claim only fires on threads that reach the LCA (inside the gate); skipping the LCA contribution (handled in the
-  // pre-pass above) is what shrinks the heap, but it leaves `row_id_var` as UINT32_MAX for never-gated threads, so a
+  // row claim only fires on threads that reach the LCA (inside the gate); skipping the LCA contribution (handled in
+  // the pre-pass above) is what shrinks the heap, but it leaves `row_id_var` as UINT32_MAX for never-gated threads, so a
   // slot store here would write the bootstrap value into row UINT32_MAX (out of bounds, arbitrary heap corruption).
   // Dropping the store is safe because the matching reverse pop never reads the slot back via `load_top` - it only
   // mutates `count_var`. Limited to the pre-pass-recognized bootstrap set so non-bootstrap const pushes (e.g.
@@ -4586,7 +4997,11 @@ void TaskCodegen::visit(AdStackPushStmt *stmt) {
   ir_->store_variable(primal_ptr, val);
   if (info.heap_kind != AdStackHeapKind::heap_int) {
     spirv::Value adjoint_ptr = ad_stack_slot_ptr(info, count, /*primal=*/false);
-    ir_->store_variable(adjoint_ptr, ir_->get_zero(backing_type));
+    if (info.is_vector_slot) {
+      ir_->store_variable(adjoint_ptr, ir_->get_composite_zero(backing_type));
+    } else {
+      ir_->store_variable(adjoint_ptr, ir_->get_zero(backing_type));
+    }
   }
   ir_->store_variable(info.count_var, ir_->add(count, one));
   // Update the per-task overflow-signal accumulator. `signal = (count >= max) ? stack_id + 1 : 0`; running max
@@ -4637,16 +5052,25 @@ static spirv::Value ad_stack_top_index(spirv::IRBuilder *ir,
 void TaskCodegen::visit(AdStackLoadTopStmt *stmt) {
   // `return_ptr == true` is emitted by ReplaceLocalVarWithStacks::visit(MatrixPtrStmt) when a TensorType
   // loop-carried variable takes a per-element address; the downstream MatrixPtrStmt codegen treats the returned
-  // value as a base pointer for OpAccessChain. This path is not implemented here: scalarize with
-  // `real_matrix_scalarize=True` (the default) is expected to lower every TensorType adstack to N scalar
-  // adstacks + MatrixInit before SPIR-V codegen runs, so no such node reaches this visitor in practice.
-  // Raising a targeted error guarantees we surface a clear message if that invariant ever breaks (e.g.
-  // `real_matrix_scalarize=False`, or a future scalarize change misses the node type), rather than letting the
-  // scalar-load fallthrough register an integer where downstream MatrixPtrStmt expects a pointer.
-  QD_ERROR_IF(stmt->return_ptr,
-              "SPIR-V codegen does not yet support AdStackLoadTopStmt with return_ptr=true (tensor-typed "
-              "loop-carried variable). Ensure scalarize is enabled (real_matrix_scalarize=True) so matrix/vector "
-              "adstacks are lowered to scalar ones before codegen.");
+  // value as a base pointer for OpAccessChain. perf/spirv-vector: for a vector slot this returns the ptr<vec4>
+  // into the heap directly (the SPIR-V analogue of the CPU return_ptr contract): the consumer's
+  // OpAccessChain(ptr<f32>, ptr<vec4>, lane) is legal SPIR-V and lands on the requested lane. For a scalar
+  // slot the path remains unimplemented and errors loudly exactly as before.
+  auto &info_pre = ad_stacks_.at(stmt->stack);
+  if (stmt->return_ptr) {
+    if (info_pre.is_vector_slot) {
+      ensure_ad_stack_metadata_loaded(info_pre);
+      spirv::Value count = ir_->load_variable(info_pre.count_var, ir_->u32_type());
+      spirv::Value idx =
+          ad_stack_top_index(ir_.get(), count, info_pre.max_size_val, compile_config_ && (compile_config_->debug));
+      spirv::Value ptr = ad_stack_slot_ptr(info_pre, idx, /*primal=*/true);
+      ir_->register_value(stmt->raw_name(), ptr);
+      return;
+    }
+    QD_ERROR_IF(true,
+                "SPIR-V codegen does not support AdStackLoadTopStmt with return_ptr=true on a scalar slot "
+                "(tensor-typed loop-carried variable without the vector-adstack class).");
+  }
   auto &info = ad_stacks_.at(stmt->stack);
   ensure_ad_stack_metadata_loaded(info);
   spirv::Value count = ir_->load_variable(info.count_var, ir_->u32_type());
@@ -4655,7 +5079,9 @@ void TaskCodegen::visit(AdStackLoadTopStmt *stmt) {
   spirv::Value ptr = ad_stack_slot_ptr(info, idx, /*primal=*/true);
   spirv::SType backing_type = ad_stack_backing_type(info);
   spirv::Value loaded = ir_->load_variable(ptr, backing_type);
-  if (info.elem_type.id != backing_type.id) {
+  if (info.is_vector_slot) {
+    loaded = vec_narrow_from_slot_width(*ir_, loaded, info.value_width);  // padded vec4 -> vecN value
+  } else if (info.elem_type.id != backing_type.id) {
     loaded = ir_->cast(info.elem_type, loaded);  // i32 -> u1 for the heap_int path
   }
   ir_->register_value(stmt->raw_name(), loaded);
@@ -4676,6 +5102,13 @@ void TaskCodegen::visit(AdStackLoadTopAdjStmt *stmt) {
   spirv::Value idx =
       ad_stack_top_index(ir_.get(), count, info.max_size_val, compile_config_ && (compile_config_->debug));
   spirv::Value ptr = ad_stack_slot_ptr(info, idx, /*primal=*/false);
+  if (info.is_vector_slot) {
+    // Load the padded vec4 slot and narrow to the vecN adjoint value.
+    spirv::Value loaded = ir_->load_variable(ptr, ad_stack_backing_type(info));
+    loaded = vec_narrow_from_slot_width(*ir_, loaded, info.value_width);
+    ir_->register_value(stmt->raw_name(), loaded);
+    return;
+  }
   spirv::Value loaded = ir_->load_variable(ptr, info.elem_type);
   ir_->register_value(stmt->raw_name(), loaded);
 }
@@ -4690,8 +5123,18 @@ void TaskCodegen::visit(AdStackAccAdjointStmt *stmt) {
   spirv::Value idx =
       ad_stack_top_index(ir_.get(), count, info.max_size_val, compile_config_ && (compile_config_->debug));
   spirv::Value ptr = ad_stack_slot_ptr(info, idx, /*primal=*/false);
-  spirv::Value old_val = ir_->load_variable(ptr, info.elem_type);
   spirv::Value incr = ir_->query_value(stmt->v->raw_name());
+  if (info.is_vector_slot) {
+    // Accumulate in the padded vec4 domain: the adjoint half is zero-initialised at push time and
+    // the increment is zero-padded, so the padded lane stays deterministic at 0 and the
+    // narrow-for-pad shuffle at the load sites only reads lanes [0, N).
+    spirv::SType slot_type = ad_stack_backing_type(info);
+    spirv::Value old_val = ir_->load_variable(ptr, slot_type);
+    spirv::Value padded_incr = vec_pad_zero_to_slot_width(*ir_, incr, info.slot_width_elems);
+    ir_->store_variable(ptr, ir_->add(old_val, padded_incr));
+    return;
+  }
+  spirv::Value old_val = ir_->load_variable(ptr, info.elem_type);
   spirv::Value new_val = ir_->add(old_val, incr);
   ir_->store_variable(ptr, new_val);
 }

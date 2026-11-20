@@ -40,6 +40,14 @@ enum class TypeKind {
   kStruct,
   kPtr,
   kFunc,
+  // SPIR-V OpTypeVector (perf/spirv-vector): a vector VALUE type for the
+  // scalarize vec-exempt class (1-D TensorType[3|4] x f32 reaching codegen
+  // un-split). `dt` carries the COMPONENT primitive (f32 / u1) so the
+  // is_real/is_integral dispatch inside the scalar arithmetic helpers keeps
+  // working on vector operands (OpFAdd etc. are component-wise and legal with
+  // a vector result type), `vector_width` the lane count, and
+  // `element_type_id` the component type id.
+  kVector,
 };
 
 // Represent the SPIRV Type
@@ -56,8 +64,11 @@ struct SType {
   TypeKind flag{TypeKind::kPrimitive};
 
   // Content type id if it is a pointer/struct-array class
-  // TODO: SNODE need a vector to store their childrens' element type id
+  // TODO: SNODE need a vector to store their childrens' type id
   uint32_t element_type_id{0};
+
+  // Lane count when `flag == TypeKind::kVector` (OpTypeVector), 0 otherwise.
+  uint32_t vector_width{0};
 
   // The storage class, if it is a pointer
   spv::StorageClass storage_class{spv::StorageClassMax};
@@ -321,6 +332,21 @@ class IRBuilder {
   SType get_null_type();
   // Get the spirv type for a given Quadrants primitive data type
   SType get_primitive_type(const DataType &dt) const;
+  // Get (or create) an `OpTypeVector<elem_type, width>` SType (perf/spirv-vector).
+  // Memoized on (component type id, width); the pre-declared t_v{2,3,4}_fp32_
+  // types are seeded into the memo table in `init_pre_defs` so no duplicate
+  // identical OpTypeVector declaration is ever emitted. The returned SType
+  // carries `flag == TypeKind::kVector`, `dt` = the component primitive and
+  // `vector_width` = the lane count. Note `dt` is deliberately the COMPONENT
+  // type (not a TensorType): the scalar arithmetic helpers (add/sub/mul/...)
+  // dispatch on `stype.dt` via is_real/is_integral, and with the component
+  // primitive there they emit OpFAdd/OpIAdd with a vector result type, which
+  // SPIR-V defines as component-wise.
+  SType get_vector_type(const SType &elem_type, uint32_t width);
+  // OpConstantNull zero of an arbitrary (incl. vector) SType. The primitive
+  // `get_zero` routes through int/uint/float immediate numbers which cannot
+  // build composites.
+  Value get_composite_zero(const SType &type);
   // Get the spirv type for a given Quadrants data type
   SType from_quadrants_type(const DataType &dt, bool has_buffer_ptr);
   // Get the size in bytes of a given Quadrants data type
@@ -543,6 +569,12 @@ class IRBuilder {
   // Lane-wise negate / abs on <4 x float>.
   Value vec_f32_neg(Value a);
   Value vec_f32_abs(Value a);
+  // OpVectorShuffle on two equal-typed vectors with literal lane selectors
+  // (0xffffffff selects an undefined component). Used by the vector-adstack
+  // heap slot pad/narrow (vec3 <-> padded vec4 slot).
+  Value vector_shuffle(const SType &res_type, Value a, Value b, const std::vector<uint32_t> &lanes);
+  // OpCompositeConstruct of a vector from its N scalar components.
+  Value composite_construct(const SType &res_type, const std::vector<Value> &components);
   // Create a PhysicalStorageBuffer pointer to a <4 x float> element from the
   // u64 base address of the ndarray and a vec4-granular element index
   // (byte_offset >> 4). Mirrors the scalar `base + OpPtrAccessChain` shape the
@@ -647,6 +679,8 @@ class IRBuilder {
 
   // map from value to its pointer type
   std::map<std::pair<uint32_t, spv::StorageClass>, SType> pointer_type_tbl_;
+  // (component type id, width) -> OpTypeVector SType, backing get_vector_type.
+  std::map<std::pair<uint32_t, uint32_t>, SType> vector_type_tbl_;
 
   // map from constant int to its value
   std::map<std::pair<uint32_t, uint64_t>, Value> const_tbl_;

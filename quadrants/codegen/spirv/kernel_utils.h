@@ -211,8 +211,15 @@ struct TaskAttributes {
     HeapKind heap_kind{HeapKind::Float};
     uint32_t offset_in_elems_compile_time{0};
     uint32_t max_size_compile_time{0};
+    // perf/spirv-vector: f32-elem count one ENTRY of this stack occupies in the float heap. 1 for
+    // scalar slots; 4 for whole-tensor slots (padded vec4). Both metadata publishers (the host
+    // fast-path in `runtime/gfx/adstack_sizer_launch.cpp` and the device sizer shader, which reads
+    // it as the `entry_size_bytes` stack-header field) advance the float-heap prefix sum by
+    // `2 * max_size * slot_width_elems` and align vector slots' offsets up to a multiple of 4, so
+    // the vec4 heap view's index arithmetic stays exact.
+    uint32_t slot_width_elems{1};
     SerializedSizeExpr size_expr{};
-    QD_IO_DEF(heap_kind, offset_in_elems_compile_time, max_size_compile_time, size_expr);
+    QD_IO_DEF(heap_kind, offset_in_elems_compile_time, max_size_compile_time, slot_width_elems, size_expr);
   };
   // Captured upper bound on the per-task LCA-block-reaching thread count, derived at codegen time by walking the LCA
   // dominator chain and pattern-matching the gating condition. When set, the runtime dispatches a generic reducer

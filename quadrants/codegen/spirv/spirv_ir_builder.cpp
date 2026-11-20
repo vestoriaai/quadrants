@@ -262,6 +262,18 @@ void IRBuilder::init_pre_defs() {
   t_v3_fp32_.id = id_counter_++;
   ib_.begin(spv::OpTypeVector).add(t_v3_fp32_).add_seq(t_fp32_, 3).commit(&global_);
 
+  // perf/spirv-vector: seed the pre-declared f32 vector types into the memo table behind
+  // `get_vector_type` with full metadata (component dt + lane count) so later calls return the exact
+  // same ids instead of emitting duplicate OpTypeVector declarations. The C2 inner-loop helpers keep
+  // working: they only compare `stype.id`, which is unchanged.
+  for (auto [t, n] : {std::pair{&t_v2_fp32_, 2u}, {&t_v3_fp32_, 3u}, {&t_v4_fp32_, 4u}}) {
+    t->flag = TypeKind::kVector;
+    t->dt = get_data_type<float32>();
+    t->vector_width = n;
+    t->element_type_id = t_fp32_.id;
+    vector_type_tbl_[{t_fp32_.id, n}] = *t;
+  }
+
   // pre-defined constants
   const_i32_zero_ = int_immediate_number(t_int32_, 0);
   const_i32_one_ = int_immediate_number(t_int32_, 1);
@@ -366,6 +378,30 @@ SType IRBuilder::get_primitive_type(const DataType &dt) const {
   } else {
     QD_ERROR("Type {} not supported.", dt->to_string());
   }
+}
+
+SType IRBuilder::get_vector_type(const SType &elem_type, uint32_t width) {
+  QD_ASSERT(elem_type.flag == TypeKind::kPrimitive);
+  auto key = std::make_pair(elem_type.id, width);
+  auto it = vector_type_tbl_.find(key);
+  if (it != vector_type_tbl_.end()) {
+    return it->second;
+  }
+  SType t;
+  t.id = id_counter_++;
+  t.flag = TypeKind::kVector;
+  t.dt = elem_type.dt;  // component primitive; see the header comment for why.
+  t.vector_width = width;
+  t.element_type_id = elem_type.id;
+  ib_.begin(spv::OpTypeVector).add(t).add_seq(elem_type, width).commit(&global_);
+  vector_type_tbl_[key] = t;
+  return t;
+}
+
+Value IRBuilder::get_composite_zero(const SType &type) {
+  Value ret = new_value(type, ValueKind::kConstant);
+  ib_.begin(spv::OpConstantNull).add_seq(type, ret).commit(&global_);
+  return ret;
 }
 
 SType IRBuilder::from_quadrants_type(const DataType &dt, bool has_buffer_ptr) {
@@ -508,7 +544,20 @@ SType IRBuilder::get_array_type(const SType &_value_type, uint32_t num_elems) {
   }
 
   uint32_t nbytes;
-  if (value_type.flag == TypeKind::kPrimitive) {
+  if (value_type.flag == TypeKind::kVector) {
+    // perf/spirv-vector: arrays of OpTypeVector (e.g. the vec4 view of the AdStack float heap) must
+    // carry the FULL vector byte size as ArrayStride, not the component size. MSL packs float3/float4
+    // buffer members at their natural vector alignment (a float3 element occupies 16B on Metal, not
+    // 12), so round the lane count up to a power of two before scaling - matching std430 vector
+    // layout. A component-sized stride corrupts every element past index 0 under SPIRV-Cross.
+    const auto nbits = data_type_bits(value_type.dt);
+    uint32_t lanes = value_type.vector_width;
+    uint32_t pow2 = 1;
+    while (pow2 < lanes) {
+      pow2 <<= 1;
+    }
+    nbytes = (static_cast<uint32_t>(nbits) / 8) * pow2;
+  } else if (value_type.flag == TypeKind::kPrimitive) {
     const auto nbits = data_type_bits(value_type.dt);
     nbytes = static_cast<uint32_t>(nbits) / 8;
   } else if (value_type.flag == TypeKind::kSNodeStruct) {
@@ -679,7 +728,9 @@ Value IRBuilder::buffer_argument(const SType &value_type,
 
 Value IRBuilder::struct_array_access(const SType &res_type, Value buffer, Value index) {
   QD_ASSERT(buffer.flag == ValueKind::kStructArrayPtr);
-  QD_ASSERT(res_type.flag == TypeKind::kPrimitive);
+  // perf/spirv-vector: kVector (OpTypeVector) element types are valid SSBO elements; the vec4 view of
+  // the AdStack float heap indexes the same runtime array with a vector result type.
+  QD_ASSERT(res_type.flag == TypeKind::kPrimitive || res_type.flag == TypeKind::kVector);
 
   spv::StorageClass storage_class;
   if (caps_->get(cap::spirv_version) < 0x10300) {
@@ -1076,6 +1127,26 @@ Value IRBuilder::vec_f32_bin_op(spv::Op op, Value a, Value b) {
 Value IRBuilder::vec_f32_neg(Value a) {
   QD_ASSERT(a.stype.id == t_v4_fp32_.id);
   return make_value(spv::OpFNegate, t_v4_fp32_, a);
+}
+
+Value IRBuilder::vector_shuffle(const SType &res_type, Value a, Value b, const std::vector<uint32_t> &lanes) {
+  QD_ASSERT(a.stype.id == b.stype.id);
+  QD_ASSERT(res_type.vector_width == lanes.size());
+  Value ret = new_value(res_type, ValueKind::kNormal);
+  ib_.begin(spv::OpVectorShuffle).add_seq(res_type, ret, a, b).add(lanes).commit(&function_);
+  return ret;
+}
+
+Value IRBuilder::composite_construct(const SType &res_type, const std::vector<Value> &components) {
+  QD_ASSERT(res_type.flag == TypeKind::kVector);
+  QD_ASSERT(res_type.vector_width == components.size());
+  Value ret = new_value(res_type, ValueKind::kNormal);
+  auto &b = ib_.begin(spv::OpCompositeConstruct).add_seq(res_type, ret);
+  for (const auto &c : components) {
+    b.add(c);
+  }
+  b.commit(&function_);
+  return ret;
 }
 
 Value IRBuilder::vec_f32_abs(Value a) {
