@@ -4,6 +4,7 @@
 
 #include "quadrants/program/program.h"
 #include "quadrants/util/lang_util.h"
+#include "quadrants/util/vec_selective.h"
 
 namespace quadrants::lang {
 
@@ -21,7 +22,9 @@ inline bool scalarize_vec_exempt_enabled() {
     const char *env = std::getenv("QD_SCALARIZE_VEC_EXEMPT");
     return env != nullptr && std::string(env) == "1";
   }();
-  return enabled;
+  // perf/vec-selective (P2a): per-kernel suppression, must track
+  // vec_exempt_enabled() in transforms/scalarize.cpp exactly.
+  return enabled && !vecsel::suppressed_for_current_kernel();
 }
 
 // Exempt-window widening (perf/exempt-widen): inclusive [3, MAXW] instead of

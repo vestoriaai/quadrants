@@ -86,6 +86,9 @@ static std::string get_codegen_env_fingerprint() {
       "QD_SCALARIZE_VEC_EXEMPT", "QD_VECTOR_ADSTACK",    "QD_ADJOINT_SSA",
       "QD_VEC_EXEMPT_MAXW",      "QD_VEC_EXEMPT_CMP",    "QD_VEC_EXEMPT_KEEP_STORE",
       "QD_ELIM_MULTIPUSH_DEADPUSH",
+      // perf/vec-selective (P2a): flips the whole family above per kernel
+      // class, so it changes the compiled binary for an identical config.
+      "QD_VEC_SELECTIVE",
   };
   BinaryOutputSerializer serializer;
   serializer.initialize();

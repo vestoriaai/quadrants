@@ -14,6 +14,7 @@
 #include "quadrants/ir/statements.h"
 #include "quadrants/ir/ir.h"
 #include "quadrants/util/line_appender.h"
+#include "quadrants/util/vec_selective.h"
 #include "quadrants/codegen/spirv/kernel_utils.h"
 #include "quadrants/codegen/spirv/spirv_ir_builder.h"
 #include "quadrants/codegen/spirv/detail/spirv_codegen.h"
@@ -71,7 +72,9 @@ bool wide_vec_value_class_enabled() {
     const char *env = std::getenv("QD_SCALARIZE_VEC_EXEMPT");
     return env != nullptr && std::string(env) == "1";
   }();
-  return enabled;
+  // perf/vec-selective (P2a): per-kernel suppression so a shuffle-class
+  // reverse kernel compiles exactly as it would with the env unset.
+  return enabled && !vecsel::suppressed_for_current_kernel();
 }
 
 // True for the exempt vec class: 1-D Tensor[3..16] x f32. Widths 3 and 4 map

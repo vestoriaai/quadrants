@@ -1,6 +1,7 @@
 #include "quadrants/transforms/auto_diff/auto_diff_common.h"
 #include "quadrants/common/exceptions.h"
 #include "quadrants/transforms/auto_diff/make_adjoint.h"
+#include "quadrants/util/vec_selective.h"
 
 #include <cstdlib>
 #include <string>
@@ -27,7 +28,9 @@ bool env_adjoint_ssa_enabled() {
     const char *env = std::getenv("QD_ADJOINT_SSA");
     return env != nullptr && std::string(env) == "1";
   }();
-  return enabled;
+  // perf/vec-selective (P2a): per-kernel suppression - the SSA collapse arms
+  // only for latency-chain reverse kernels under QD_VEC_SELECTIVE.
+  return enabled && !vecsel::suppressed_for_current_kernel();
 }
 
 // Generate the adjoint version of an independent block

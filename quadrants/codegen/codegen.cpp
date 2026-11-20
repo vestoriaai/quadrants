@@ -14,6 +14,7 @@
 #endif
 #include "quadrants/system/timer.h"
 #include "quadrants/ir/analysis.h"
+#include "quadrants/util/vec_selective.h"
 #include "quadrants/ir/statements.h"
 #include "quadrants/ir/transforms.h"
 #include "quadrants/analysis/offline_cache_util.h"
@@ -70,6 +71,11 @@ LLVMCompiledKernel KernelCodeGen::compile_kernel_to_module() {
     offloads[i]->as<OffloadedStmt>()->task_index = i;
     auto compile_func = [&, i] {
       tlctx_.fetch_this_thread_struct_module();
+      // perf/vec-selective (P2a): workers must judge the same kernel the
+      // transform phase did (the RAII on the enqueueing thread does not cross
+      // thread boundaries).
+      const vecsel::ScopedKernelGate vecsel_gate(kernel->get_name(),
+                                                 kernel->autodiff_mode == AutodiffMode::kReverse);
       auto offload = irpass::analysis::clone(offloads[i].get());
       irpass::re_id(offload.get());
 

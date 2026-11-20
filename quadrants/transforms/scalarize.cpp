@@ -12,6 +12,7 @@
 #include "quadrants/program/program.h"
 #include "quadrants/system/profiler.h"
 #include "quadrants/transforms/scalarize.h"
+#include "quadrants/util/vec_selective.h"
 
 namespace quadrants::lang {
 
@@ -44,7 +45,11 @@ bool vec_exempt_enabled() {
     const char *env = std::getenv("QD_SCALARIZE_VEC_EXEMPT");
     return env != nullptr && std::string(env) == "1";
   }();
-  return enabled;
+  // perf/vec-selective (P2a): under QD_VEC_SELECTIVE the whole exempt family is
+  // suppressed per kernel class (shuffle-class reverse kernels and every
+  // forward compile fall back to the scalar default). QD_VEC_SELECTIVE=0 keeps
+  // the R3 global-switch semantics verbatim (suppression never fires).
+  return enabled && !vecsel::suppressed_for_current_kernel();
 }
 
 // Vector adstack (perf/vector-adstack A1): QD_VECTOR_ADSTACK=1 (requires
@@ -62,7 +67,9 @@ bool vector_adstack_enabled() {
     const char *env = std::getenv("QD_VECTOR_ADSTACK");
     return env != nullptr && std::string(env) == "1" && vec_exempt_enabled();
   }();
-  return enabled;
+  // vec-selective: vec_exempt_enabled() above already carries the per-kernel
+  // suppression; this explicit check is belt-and-braces for readers.
+  return enabled && !vecsel::suppressed_for_current_kernel();
 }
 
 // The exempt class: 1-D TensorType of 3 or 4 f32 lanes.
@@ -78,7 +85,7 @@ bool adj_scatter_cmp_exempt_enabled() {
     const char *env = std::getenv("QD_ADJOINT_SSA");
     return env != nullptr && std::string(env) == "1" && vec_exempt_enabled();
   }();
-  return enabled;
+  return enabled && !vecsel::suppressed_for_current_kernel();
 }
 
 // Exempt-window widening (perf/exempt-widen): the window is no longer an

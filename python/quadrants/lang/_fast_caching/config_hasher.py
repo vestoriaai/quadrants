@@ -28,6 +28,9 @@ CODEGEN_ENV_VARS = (
     "QD_VEC_EXEMPT_CMP",
     "QD_VEC_EXEMPT_KEEP_STORE",
     "QD_ELIM_MULTIPUSH_DEADPUSH",
+    # perf/vec-selective (P2a): re-interprets the family above per kernel
+    # class, so it changes compiled binaries for an identical config.
+    "QD_VEC_SELECTIVE",
 )
 
 # Exact key names that do not feed codegen. Matched by full name rather than by prefix, so that config fields added

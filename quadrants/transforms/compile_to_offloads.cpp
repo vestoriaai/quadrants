@@ -1,5 +1,6 @@
 #include "quadrants/ir/ir.h"
 #include "quadrants/ir/transforms.h"
+#include "quadrants/util/vec_selective.h"
 #include "quadrants/ir/analysis.h"
 #include "quadrants/ir/pass.h"
 #include "quadrants/ir/visitors.h"
@@ -23,6 +24,12 @@ void compile_to_offloads(IRNode *ir,
                          bool ad_use_stack,
                          bool start_from_ast) {
   QD_AUTO_PROF;
+
+  // perf/vec-selective (P2a): announce the kernel being compiled for the whole
+  // transform phase (make_adjoint SSA + scalarize exempt family gate on this
+  // thread). Deterministic in the kernel name; QD_VEC_SELECTIVE=0 inert.
+  const vecsel::ScopedKernelGate vecsel_gate(kernel->get_name(),
+                                             autodiff_mode == AutodiffMode::kReverse);
 
   auto print = make_pass_printer(verbose, config.print_ir_dbg_info, kernel->get_name(), ir);
   print("Initial IR");
@@ -246,6 +253,11 @@ void offload_to_executable(IRNode *ir,
                            bool make_thread_local,
                            bool make_block_local) {
   QD_AUTO_PROF;
+
+  // perf/vec-selective (P2a): keep the per-kernel gate live through the
+  // offload->executable phase (make_block_local's scalarize call included).
+  const vecsel::ScopedKernelGate vecsel_gate(kernel->get_name(),
+                                             kernel->autodiff_mode == AutodiffMode::kReverse);
 
   auto print = make_pass_printer(verbose, config.print_ir_dbg_info, kernel->get_name(), ir);
 

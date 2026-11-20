@@ -7,6 +7,7 @@
 #include "quadrants/rhi/arch.h"
 #include "quadrants/rhi/device.h"
 #include "quadrants/ir/mesh.h"
+#include "quadrants/util/vec_selective.h"
 
 #include <optional>
 #include <cstdlib>
@@ -1729,7 +1730,9 @@ inline bool vector_adstack_slot_enabled() {
     return env_ad != nullptr && std::string(env_ad) == "1" && env_v1 != nullptr &&
            std::string(env_v1) == "1";
   }();
-  return enabled;
+  // perf/vec-selective (P2a): per-kernel suppression (shuffle-class reverse
+  // kernels keep the scalar slot fleet); mirrors transforms/scalarize.cpp.
+  return enabled && !vecsel::suppressed_for_current_kernel();
 }
 
 inline bool is_vector_adstack_slot_dtype(const DataType &dt) {
