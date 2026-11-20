@@ -63,13 +63,17 @@ bool vec_exempt_enabled() {
 // enforced here rather than documented. Default OFF; CPU-only by convention
 // (SPIR-V/Metal have no tensor adstack path - see spirv_codegen's loud abort).
 bool vector_adstack_enabled() {
-  static const bool enabled = [] {
+  // Static caches ONLY the env constant. Composing vec_exempt_enabled()
+  // inside the lambda would freeze the first-compiling kernel's per-kernel
+  // suppression state into a process-wide static (vec-selective P2a lesson:
+  // measured as partial vectorization of allowed kernels).
+  static const bool env_on = [] {
     const char *env = std::getenv("QD_VECTOR_ADSTACK");
-    return env != nullptr && std::string(env) == "1" && vec_exempt_enabled();
+    return env != nullptr && std::string(env) == "1";
   }();
-  // vec-selective: vec_exempt_enabled() above already carries the per-kernel
-  // suppression; this explicit check is belt-and-braces for readers.
-  return enabled && !vecsel::suppressed_for_current_kernel();
+  // vec_exempt_enabled() carries the per-kernel suppression (and the exempt
+  // prerequisite) per call.
+  return env_on && vec_exempt_enabled();
 }
 
 // The exempt class: 1-D TensorType of 3 or 4 f32 lanes.
@@ -81,11 +85,12 @@ bool vector_adstack_enabled() {
 // select with an <n x i1> cond). Default OFF; measured together with
 // QD_ADJOINT_SSA.
 bool adj_scatter_cmp_exempt_enabled() {
-  static const bool enabled = [] {
+  // Static caches ONLY the env constant - see vector_adstack_enabled() above.
+  static const bool env_on = [] {
     const char *env = std::getenv("QD_ADJOINT_SSA");
-    return env != nullptr && std::string(env) == "1" && vec_exempt_enabled();
+    return env != nullptr && std::string(env) == "1";
   }();
-  return enabled && !vecsel::suppressed_for_current_kernel();
+  return env_on && vec_exempt_enabled();
 }
 
 // Exempt-window widening (perf/exempt-widen): the window is no longer an
