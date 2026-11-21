@@ -360,10 +360,12 @@ GfxRuntime::~GfxRuntime() {
   if (replay_launch_debug_enabled()) {
     std::fprintf(stderr,
                  "[QD_LAUNCH_REPLAY final] hits=%llu misses=%llu ineligible=%llu kneone=%llu entries=%zu "
-                 "parked=%zuKB\n",
+                 "parked=%zuKB adstack: hits=%llu mdmiss=%llu bufdrift=%llu\n",
                  (unsigned long long)replay_fast_hits_, (unsigned long long)replay_fast_misses_,
                  (unsigned long long)replay_ineligible_, (unsigned long long)replay_cap_knone_,
-                 replay_launch_cache_.size(), replay_launch_parked_bytes_ / 1024);
+                 replay_launch_cache_.size(), replay_launch_parked_bytes_ / 1024,
+                 (unsigned long long)replay_adstack_hits_, (unsigned long long)replay_adstack_md_miss_,
+                 (unsigned long long)replay_adstack_buf_drift_);
     std::fflush(stderr);
   }
   // Set `finalizing_` before synchronize() so the adstack-overflow QD_ERROR_IF there short-circuits: a throw
@@ -443,6 +445,14 @@ void GfxRuntime::launch_kernel(KernelHandle handle, LaunchContextBuilder &host_c
     return __lp_on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
   };
   auto __lp_t0 = __lp_now();
+  // [P3④ QD_LAUNCH_TRACE] Per-launch one-line trace (A0/A1 ledger + acceptance
+  // before/after accounting): channel (fast/full), adstack classification, elapsed µs.
+  static const bool __lt_on = std::getenv("QD_LAUNCH_TRACE") != nullptr;
+  const auto __lt_t0 = __lt_on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+  auto __lt_us = [&__lt_t0] {
+    return __lt_on ? std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - __lt_t0).count()
+                   : 0.0;
+  };
   auto *qd_kernel = qd_kernels_[handle.get_launch_id()].get();
   // S1a diagnostics: monotonically increasing per-process launch ordinal, printed under
   // QD_DEBUG_ADSTACK so the overflow-flag poll trace can bracket which launch window a
@@ -482,10 +492,25 @@ void GfxRuntime::launch_kernel(KernelHandle handle, LaunchContextBuilder &host_c
   // byte+map identity validation, reuse the parked encoded-args buffer and cached
   // per-task dispatch metadata; see runtime.h for the full safety contract.
   bool replay_fast_armed = false;
+  // [P3④] Per-task adstack metadata buffers created by this launch's bind loop while
+  // armed: held out of ctx_buffers_ so a successful replay capture can park them
+  // (contents byte-validated on every later replay); a failed capture retires them
+  // below, identical to the pre-P3④ path.
+  std::vector<DeviceAllocationUnique> replay_pending_metadata_bufs;
   const bool replay_batch_channel =
       program_impl_ != nullptr && program_impl_->program != nullptr && program_impl_->program->batch_replay_depth() > 0;
   if (task_begin == 0 && task_end < 0 && profiler_ == nullptr && !host_ctx.has_graph_do_while() &&
       replay_batch_channel && replay_launch_fast_enabled()) {
+    // [P3④] Bump the adstack write-set generations BEFORE validating the entry: the
+    // full path's publish runs bump-then-check, so a kernel whose own size-exprs read
+    // an array it writes must invalidate exactly like the full path would (validating
+    // pre-bump would hand a fast hit to a launch the full path would have re-sized).
+    // On a miss the full path below bumps again; generation counters are compared for
+    // equality only, so the double bump is harmless.
+    if (program_impl_ != nullptr) {
+      bump_writes_for_kernel_spirv(program_impl_->program, &host_ctx, qd_kernel->qd_kernel_attribs().tasks_attribs,
+                                   qd_kernel->qd_kernel_attribs().ctx_attribs.arr_access);
+    }
     auto it = replay_launch_cache_.find(&host_ctx);
     if (it != replay_launch_cache_.end()) {
       auto &__facc = LaunchPhaseAcc::get();
@@ -512,6 +537,11 @@ void GfxRuntime::launch_kernel(KernelHandle handle, LaunchContextBuilder &host_c
           }
         }
         replay_fast_hits_++;
+        if (__lt_on) {
+          std::fprintf(stderr, "[QD_LAUNCH_TRACE] ch=fast id=%d k=%s ads=%d us=%.1f\n", handle.get_launch_id(),
+                       qd_kernel->qd_kernel_attribs().name.c_str(), (int)it->second.ad_stack.publish_mode, __lt_us());
+          std::fflush(stderr);
+        }
         if (replay_launch_debug_enabled() && replay_fast_hits_ % 2000 == 0) {
           std::fprintf(stderr,
                        "[QD_LAUNCH_REPLAY] hits=%llu misses=%llu ineligible=%llu entries=%zu parked=%zuKB\n",
@@ -1273,7 +1303,13 @@ void GfxRuntime::launch_kernel(KernelHandle handle, LaunchContextBuilder &host_c
         std::memcpy(mapped, ad_stack_metadata.data(), required);
         device_->unmap(*metadata_buf);
         bindings->rw_buffer(bind.binding, *metadata_buf);
-        ctx_buffers_.push_back(std::move(metadata_buf));
+        if (replay_fast_armed) {
+          // [P3④] Hold for the replay capture below (park on success / retire on fail);
+          // same deferred-free lifetime as ctx_buffers_ in both outcomes.
+          replay_pending_metadata_bufs.push_back(std::move(metadata_buf));
+        } else {
+          ctx_buffers_.push_back(std::move(metadata_buf));
+        }
       } else if (bind.buffer.type == BufferType::Args) {
         bindings->buffer(bind.binding, args_buffer ? *args_buffer : kDeviceNullAllocation);
       } else if (bind.buffer.type == BufferType::Rets) {
@@ -1389,9 +1425,13 @@ void GfxRuntime::launch_kernel(KernelHandle handle, LaunchContextBuilder &host_c
     bool replay_captured = false;
     if (replay_fast_armed) {
       replay_captured = replay_launch_capture(handle.get_launch_id(), host_ctx, qd_kernel, args_buffer,
-                                              any_arrays, ext_array_grads, per_task_group_x, per_task_ad_stack);
+                                              any_arrays, ext_array_grads, per_task_group_x, per_task_ad_stack,
+                                              std::move(replay_pending_metadata_bufs));
     }
     if (!replay_captured) {
+      for (auto &md : replay_pending_metadata_bufs) {
+        ctx_buffers_.push_back(std::move(md));
+      }
       args_pending_ids_.emplace(args_buffer->alloc_id, qd_kernel->get_args_buffer_size());
       ctx_buffers_.push_back(std::move(args_buffer));
     }
@@ -1425,6 +1465,24 @@ void GfxRuntime::launch_kernel(KernelHandle handle, LaunchContextBuilder &host_c
   }
 
   submit_current_cmdlist_if_timeout();
+
+  if (__lt_on) {
+    // Cheap structural classification for the dispatch ledger (A0/A1 accounting).
+    int n_tasks = (int)task_attribs.size(), n_allocas = 0, n_bound = 0, n_mr = 0, n_cp = 0, n_lg = 0;
+    for (const auto &t : task_attribs) {
+      n_allocas += t.ad_stack.allocas.empty() ? 0 : 1;
+      n_bound += t.ad_stack.bound_expr.has_value() ? 1 : 0;
+      n_mr += t.ad_stack.max_reducer_specs.empty() ? 0 : 1;
+      n_cp += t.checkpoint_id >= 0 ? 1 : 0;
+      n_lg += t.task_type == OffloadedTaskType::listgen ? 1 : 0;
+    }
+    std::fprintf(stderr,
+                 "[QD_LAUNCH_TRACE] ch=%s id=%d k=%s tasks=%d ad=%d be=%d mr=%d cp=%d lg=%d ret=%d mode=%d us=%.1f\n",
+                 replay_fast_armed ? "full-armed" : "full", handle.get_launch_id(),
+                 qd_kernel->qd_kernel_attribs().name.c_str(), n_tasks, n_allocas, n_bound, n_mr, n_cp, n_lg,
+                 qd_kernel->get_ret_buffer_size() != 0 ? 1 : 0, last_adstack_publish_mode_, __lt_us());
+    std::fflush(stderr);
+  }
 }
 
 // [P3③ QD_LAUNCH_REPLAY_FAST] ---- verified-replay fast path (see runtime.h contract) ----
@@ -1439,6 +1497,18 @@ bool GfxRuntime::replay_launch_fast_enabled() {
 
 bool GfxRuntime::replay_launch_debug_enabled() {
   static const bool on = std::getenv("QD_LAUNCH_REPLAY_DEBUG") != nullptr;
+  return on;
+}
+
+bool GfxRuntime::replay_launch_adstack_enabled() {
+  // [P3④ QD_LAUNCH_REPLAY_ADSTACK] Sub-gate of the replay fast path for the adstack
+  // safe subset (plain allocas + stable AdStack* binds); "0" rolls back to the P3③
+  // conservative refusal. Runtime-only caching, no codegen difference, so (like
+  // QD_LAUNCH_REPLAY_FAST) it does not enter the compilation cache key.
+  static const bool on = [] {
+    const char *v = std::getenv("QD_LAUNCH_REPLAY_ADSTACK");
+    return !(v != nullptr && std::string(v) == "0");
+  }();
   return on;
 }
 
@@ -1459,12 +1529,19 @@ bool GfxRuntime::replay_launch_kernel_eligible(const CompiledQuadrantsKernel *ke
   if (args_forensic_on) {
     return false;  // forensic mode requires per-launch encode snapshots
   }
+  const bool adstack_subset = replay_launch_adstack_enabled();
   const auto &task_attribs = kernel->qd_kernel_attribs().tasks_attribs;
   for (const auto &attribs : task_attribs) {
-    if (!attribs.ad_stack.allocas.empty() || !attribs.ad_stack.max_reducer_specs.empty() ||
-        attribs.ad_stack.bound_expr.has_value()) {
+    if (!attribs.ad_stack.max_reducer_specs.empty() || attribs.ad_stack.bound_expr.has_value()) {
+      // Data-dependent per-launch reducers (read live device data to size the heap /
+      // substitute SizeExpr trees) stay refused under the adstack subset too.
       ok = false;
-      adstack = true;  // per-launch adstack sizer / metadata / heap / reducer channels
+      adstack = true;
+    } else if (!adstack_subset && !attribs.ad_stack.allocas.empty()) {
+      // [P3④] With QD_LAUNCH_REPLAY_ADSTACK=0, roll back to the P3③ conservative
+      // refusal for every adstack-bearing task.
+      ok = false;
+      adstack = true;
     }
     if (attribs.task_type == OffloadedTaskType::listgen) {
       ok = false;  // per-launch listgen zero-fill
@@ -1481,9 +1558,26 @@ bool GfxRuntime::replay_launch_kernel_eligible(const CompiledQuadrantsKernel *ke
         case BufferType::ListGen:
         case BufferType::ExtArr:
           break;  // stable / caller-arg bindings only
+        case BufferType::AdStackOverflow:
+        case BufferType::AdStackRowCounter:
+        case BufferType::AdStackTaskRegistryId:
+        case BufferType::AdStackHeapFloat:
+        case BufferType::AdStackHeapInt:
+        case BufferType::AdStackMetadata:
+          // [P3④] Cacheable AdStack* bind family: runtime-resident buffers whose
+          // identity is re-validated per replay (see replay_launch_validate) plus
+          // parked per-task metadata uploads (byte-validated per replay). Only
+          // reachable for adstack-subset kernels: bound_expr tasks (the sole source of
+          // AdStackBoundRowCapacity binds) are refused above, so that bind type falls
+          // to the default refusal branch.
+          if (!adstack_subset) {
+            ok = false;
+            adstack = true;
+          }
+          break;
         default:
           ok = false;
-          adstack = true;  // AdStack* bind family (grow-on-demand or per-launch buffers)
+          adstack = true;  // AdStackBoundRowCapacity and any future per-launch buffer
       }
     }
   }
@@ -1505,7 +1599,7 @@ bool GfxRuntime::replay_launch_kernel_eligible(const CompiledQuadrantsKernel *ke
 }
 
 bool GfxRuntime::replay_launch_validate(const ReplayLaunchEntry &entry, int launch_id,
-                                        const LaunchContextBuilder &host_ctx) const {
+                                        const LaunchContextBuilder &host_ctx) {
   static uint64_t v_id = 0, v_struct = 0, v_bytes = 0, v_map = 0;
   const bool dbg = replay_launch_debug_enabled();
   if (entry.launch_id != launch_id) {
@@ -1567,6 +1661,42 @@ bool GfxRuntime::replay_launch_validate(const ReplayLaunchEntry &entry, int laun
       return false;
     }
   }
+  // (c) [P3④] adstack safe subset: parked per-task metadata buffers plus the
+  //     runtime-resident adstack buffers must still be the exact objects the capture
+  //     bound (grow-on-demand reallocs by any other launch invalidate the entry), and
+  //     the metadata the full path would publish right now must be byte-identical to
+  //     the parked snapshot (generation-counter drift via AdStackCache ⇒ miss).
+  if (entry.ad_stack.publish_mode != 0) {
+    const auto same = [](const DeviceAllocationUnique &cur, const DeviceAllocation &snap) {
+      const bool cur_valid = cur != nullptr;
+      const bool snap_valid = snap.device != nullptr;
+      if (cur_valid != snap_valid) {
+        return false;
+      }
+      return !cur_valid || *cur == snap;
+    };
+    if (!same(adstack_heap_buffer_float_, entry.ad_stack.heap_float) ||
+        adstack_heap_buffer_float_size_ != entry.ad_stack.heap_float_size ||
+        !same(adstack_heap_buffer_int_, entry.ad_stack.heap_int) ||
+        adstack_heap_buffer_int_size_ != entry.ad_stack.heap_int_size ||
+        !same(adstack_row_counter_buffer_, entry.ad_stack.row_counter) ||
+        adstack_row_counter_buffer_size_ != entry.ad_stack.row_counter_size ||
+        !same(adstack_task_registry_id_buffer_, entry.ad_stack.task_registry_id) ||
+        adstack_task_registry_id_buffer_size_ != entry.ad_stack.task_registry_id_size ||
+        !same(adstack_overflow_buffer_, entry.ad_stack.overflow)) {
+      replay_adstack_buf_drift_++;
+      return false;
+    }
+    const auto *kern = (launch_id >= 0 && launch_id < (int)qd_kernels_.size()) ? qd_kernels_[launch_id].get() : nullptr;
+    if (kern == nullptr) {
+      return false;
+    }
+    if (!replay_adstack_metadata_matches(entry, const_cast<LaunchContextBuilder &>(host_ctx),
+                                         kern->qd_kernel_attribs().tasks_attribs, entry.ad_stack.publish_mode)) {
+      replay_adstack_md_miss_++;
+      return false;
+    }
+  }
   return true;
 }
 
@@ -1579,12 +1709,8 @@ void GfxRuntime::replay_launch_dispatch(const ReplayLaunchEntry &entry, int laun
   };
   auto __f_t0 = __f_now();
   const auto &task_attribs = kernel->qd_kernel_attribs().tasks_attribs;
-  // Keep the adstack write-set bookkeeping (global state consulted by later reverse-mode
-  // sizer evaluations) exactly as the full path would have done.
-  if (program_impl_ != nullptr) {
-    bump_writes_for_kernel_spirv(program_impl_->program, &host_ctx, task_attribs,
-                                 kernel->qd_kernel_attribs().ctx_attribs.arr_access);
-  }
+  // (The adstack write-set bump already ran in launch_kernel's fast-path arming block,
+  // before entry validation -- see the ordering note there.)
   for (const auto &kv : entry.any_arrays) {
     ndarrays_in_use_.insert(kv.second.alloc_id);
   }
@@ -1594,6 +1720,32 @@ void GfxRuntime::replay_launch_dispatch(const ReplayLaunchEntry &entry, int laun
   auto __f_t1 = __f_now();
   if (__facc_on) __facc.fast_book += std::chrono::duration<double, std::micro>(__f_t1 - __f_t0).count();
   ensure_current_cmdlist();
+  // [P3④] adstack-subset per-launch device/host side effects, re-emitted byte-for-byte
+  // as the full path would have done:
+  //   - AdStackRowCounter zero-fill + barrier (the full path clears at task 0's bind,
+  //     every launch; the in-kernel LCA-block atomic claims start from 0 each launch);
+  //   - AdStackTaskRegistryId slot rewrite (registry ids are stable per compiled kernel,
+  //     but the buffer is shared, so the full path rewrites this kernel's slots before
+  //     dispatch -- mirror it to keep device-visible bytes identical).
+  if (entry.ad_stack.publish_mode != 0) {
+    replay_adstack_hits_++;
+    if (entry.ad_stack.needs_row_counter_clear && adstack_row_counter_buffer_) {
+      current_cmdlist_->buffer_fill(adstack_row_counter_buffer_->get_ptr(0), kBufferSizeEntireSize, /*data=*/0);
+      current_cmdlist_->buffer_barrier(*adstack_row_counter_buffer_);
+    }
+    if (adstack_task_registry_id_buffer_) {
+      const size_t needed_bytes = std::max<size_t>(task_attribs.size(), 1) * sizeof(uint32_t);
+      void *mapped = nullptr;
+      if (device_->map_range(adstack_task_registry_id_buffer_->get_ptr(0), needed_bytes, &mapped) ==
+          RhiResult::success) {
+        uint32_t *slots = reinterpret_cast<uint32_t *>(mapped);
+        for (size_t ti = 0; ti < task_attribs.size(); ++ti) {
+          slots[ti] = task_attribs[ti].ad_stack.registry_id;
+        }
+        device_->unmap(*adstack_task_registry_id_buffer_);
+      }
+    }
+  }
   const bool psb = device_->get_caps().get(DeviceCapability::spirv_has_physical_storage_buffer);
   for (size_t i = 0; i < task_attribs.size(); ++i) {
     auto vp = kernel->get_pipeline((int)i);
@@ -1622,7 +1774,8 @@ bool GfxRuntime::replay_launch_capture(int launch_id, LaunchContextBuilder &host
                                        const std::unordered_map<int, DeviceAllocation> &any_arrays,
                                        const std::unordered_map<int, DeviceAllocation> &ext_array_grads,
                                        const std::vector<int> &per_task_group_x,
-                                       const std::vector<PerTaskAdStackRuntime> &per_task_ad_stack) {
+                                       const std::vector<PerTaskAdStackRuntime> &per_task_ad_stack,
+                                       std::vector<DeviceAllocationUnique> &&pending_metadata_bufs) {
   if (!replay_launch_kernel_eligible(kernel)) {
     replay_ineligible_++;
     if (replay_launch_debug_enabled()) {
@@ -1644,13 +1797,47 @@ bool GfxRuntime::replay_launch_capture(int launch_id, LaunchContextBuilder &host
       return false;
     }
   }
+  const auto &task_attribs = kernel->qd_kernel_attribs().tasks_attribs;
+  // [P3④] Adstack safe subset: park the per-task metadata buffers this launch just
+  // uploaded (the launch_kernel bind loop held them in `pending_metadata_bufs` instead
+  // of retiring to ctx_buffers_) and snapshot the runtime-resident adstack buffers'
+  // identity + the publish mode for per-replay validation. Kernels without adstack
+  // tasks take none of this (publish_mode stays 0).
+  const bool any_adstack_task =
+      std::any_of(task_attribs.begin(), task_attribs.end(),
+                  [](const spirv::TaskAttributes &t) { return !t.ad_stack.allocas.empty(); });
+  size_t parked_md_bytes = 0;
+  std::vector<size_t> md_bind_task_indices;
+  if (any_adstack_task) {
+    size_t n_md = 0;
+    for (size_t ti = 0; ti < task_attribs.size(); ++ti) {
+      for (const auto &bind : task_attribs[ti].buffer_binds) {
+        if (bind.buffer.type == BufferType::AdStackMetadata) {
+          md_bind_task_indices.push_back(ti);
+          n_md++;
+          break;
+        }
+      }
+    }
+    if (n_md != pending_metadata_bufs.size()) {
+      return false;  // structural mismatch vs the bind loop's hold; retire below
+    }
+    for (size_t k = 0; k < n_md; ++k) {
+      if (pending_metadata_bufs[k] == nullptr || per_task_ad_stack[md_bind_task_indices[k]].metadata.empty()) {
+        return false;
+      }
+      parked_md_bytes += per_task_ad_stack[md_bind_task_indices[k]].metadata.size() * sizeof(uint32_t);
+    }
+  } else if (!pending_metadata_bufs.empty()) {
+    return false;
+  }
   // Bounded cache (RSS gate): entries are tiny (a few maps + one parked args buffer of
   // typically <1KB), but cap the count and total parked bytes anyway.
   constexpr size_t kMaxEntries = 4096;
   constexpr size_t kMaxParkedBytes = 64ull << 20;
   const size_t args_sz = kernel->get_args_buffer_size();
   if (replay_launch_cache_.size() >= kMaxEntries ||
-      replay_launch_parked_bytes_ + args_sz > kMaxParkedBytes) {
+      replay_launch_parked_bytes_ + args_sz + parked_md_bytes > kMaxParkedBytes) {
     return false;
   }
   ReplayLaunchEntry entry;
@@ -1667,14 +1854,56 @@ bool GfxRuntime::replay_launch_capture(int launch_id, LaunchContextBuilder &host
   entry.ext_array_grads = ext_array_grads;
   entry.per_task_group_x = per_task_group_x;
   entry.per_task_ad_stack = per_task_ad_stack;
+  if (any_adstack_task) {
+    ReplayAdStackState &ads = entry.ad_stack;
+    ads.per_task_metadata_bufs.resize(task_attribs.size());  // value-init: all nullptr
+    for (size_t k = 0; k < md_bind_task_indices.size(); ++k) {
+      const size_t ti = md_bind_task_indices[k];
+      ads.per_task_metadata_bufs[ti] = std::move(pending_metadata_bufs[k]);
+    }
+    for (size_t ti = 0; ti < task_attribs.size(); ++ti) {
+      for (const auto &bind : task_attribs[ti].buffer_binds) {
+        if (bind.buffer.type == BufferType::AdStackRowCounter && ti == 0) {
+          // Match the full path exactly: the zero-fill is emitted while processing
+          // task 0's binds (`if (i == 0)` inside the bind branch), so only a row-
+          // counter bind ON TASK 0 triggers it.
+          ads.needs_row_counter_clear = true;
+        }
+      }
+    }
+    if (adstack_heap_buffer_float_) {
+      ads.heap_float = *adstack_heap_buffer_float_;
+      ads.heap_float_size = adstack_heap_buffer_float_size_;
+    }
+    if (adstack_heap_buffer_int_) {
+      ads.heap_int = *adstack_heap_buffer_int_;
+      ads.heap_int_size = adstack_heap_buffer_int_size_;
+    }
+    if (adstack_row_counter_buffer_) {
+      ads.row_counter = *adstack_row_counter_buffer_;
+      ads.row_counter_size = adstack_row_counter_buffer_size_;
+    }
+    if (adstack_task_registry_id_buffer_) {
+      ads.task_registry_id = *adstack_task_registry_id_buffer_;
+      ads.task_registry_id_size = adstack_task_registry_id_buffer_size_;
+    }
+    if (adstack_overflow_buffer_) {
+      ads.overflow = *adstack_overflow_buffer_;
+    }
+    // Mode mirrors the branch publish_adstack_metadata_spirv actually took this launch
+    // (recorded in last_adstack_publish_mode_): 1 = host-resolvable host eval, 2 =
+    // per-task cache hit / device sizer. Structural, so it stays valid across replays.
+    ads.publish_mode = last_adstack_publish_mode_;
+  }
   // Populate the per-task resource sets with the SAME bind walk the full path
-  // performed this launch (eligibility already excluded every AdStack* / listgen /
-  // checkpoint bind type, so the walk is the stable three cases below). Runs BEFORE
-  // the args buffer is parked so the Args slot binds the live allocation.
+  // performed this launch (eligibility already excluded listgen / checkpoint bind
+  // types; the adstack subset's AdStack* binds are served from the parked metadata
+  // buffers / the runtime-resident members snapshot above). Runs BEFORE the args
+  // buffer is parked so the Args slot binds the live allocation.
   {
-    const auto &task_attribs = kernel->qd_kernel_attribs().tasks_attribs;
     entry.per_task_bindings.reserve(task_attribs.size());
-    for (const auto &attribs : task_attribs) {
+    for (size_t ti = 0; ti < task_attribs.size(); ++ti) {
+      const auto &attribs = task_attribs[ti];
       std::unique_ptr<ShaderResourceSet> bindings = device_->create_resource_set_unique();
       for (const auto &bind : attribs.buffer_binds) {
         if (bind.buffer.type == BufferType::ExtArr) {
@@ -1685,6 +1914,26 @@ bool GfxRuntime::replay_launch_capture(int launch_id, LaunchContextBuilder &host
           bindings->buffer(bind.binding, args_buffer ? *args_buffer : kDeviceNullAllocation);
         } else if (bind.buffer.type == BufferType::Rets) {
           bindings->rw_buffer(bind.binding, kDeviceNullAllocation);  // unreachable: rets refuse eligibility
+        } else if (bind.buffer.type == BufferType::AdStackMetadata) {
+          // Parked per-task buffer (null unreachable: capture refused on mismatch above).
+          bindings->rw_buffer(bind.binding, entry.ad_stack.per_task_metadata_bufs[ti]
+                                                ? *entry.ad_stack.per_task_metadata_bufs[ti]
+                                                : kDeviceNullAllocation);
+        } else if (bind.buffer.type == BufferType::AdStackHeapFloat) {
+          bindings->rw_buffer(bind.binding,
+                              adstack_heap_buffer_float_ ? *adstack_heap_buffer_float_ : kDeviceNullAllocation);
+        } else if (bind.buffer.type == BufferType::AdStackHeapInt) {
+          bindings->rw_buffer(bind.binding,
+                              adstack_heap_buffer_int_ ? *adstack_heap_buffer_int_ : kDeviceNullAllocation);
+        } else if (bind.buffer.type == BufferType::AdStackRowCounter) {
+          bindings->rw_buffer(bind.binding,
+                              adstack_row_counter_buffer_ ? *adstack_row_counter_buffer_ : kDeviceNullAllocation);
+        } else if (bind.buffer.type == BufferType::AdStackOverflow) {
+          bindings->rw_buffer(bind.binding,
+                              adstack_overflow_buffer_ ? *adstack_overflow_buffer_ : kDeviceNullAllocation);
+        } else if (bind.buffer.type == BufferType::AdStackTaskRegistryId) {
+          bindings->rw_buffer(bind.binding, adstack_task_registry_id_buffer_ ? *adstack_task_registry_id_buffer_
+                                                                             : kDeviceNullAllocation);
         } else {
           DeviceAllocation *alloc = kernel->get_buffer_bind(bind.buffer);
           bindings->rw_buffer(bind.binding, alloc ? *alloc : kDeviceNullAllocation);
@@ -1697,6 +1946,7 @@ bool GfxRuntime::replay_launch_capture(int launch_id, LaunchContextBuilder &host
     entry.args_buf = std::move(args_buffer);  // parked: never enters ctx_buffers_ / R3b pool
     replay_launch_parked_bytes_ += args_sz;
   }
+  replay_launch_parked_bytes_ += parked_md_bytes;
   entry.array_ptrs_snapshot = host_ctx.array_ptrs;
   entry.dev_alloc_type_snapshot = host_ctx.device_allocation_type;
   replay_launch_cache_[&host_ctx] = std::move(entry);
@@ -1712,6 +1962,13 @@ void GfxRuntime::replay_launch_drop(const LaunchContextBuilder *ctx) {
     replay_launch_parked_bytes_ -= it->second.args_size;
     // Deferred free at the next drain point; no pending-id so it is freed (not pooled).
     ctx_buffers_.push_back(std::move(it->second.args_buf));
+  }
+  for (size_t ti = 0; ti < it->second.ad_stack.per_task_metadata_bufs.size(); ++ti) {
+    auto &md = it->second.ad_stack.per_task_metadata_bufs[ti];
+    if (md) {
+      replay_launch_parked_bytes_ -= it->second.per_task_ad_stack[ti].metadata.size() * sizeof(uint32_t);
+      ctx_buffers_.push_back(std::move(md));
+    }
   }
   replay_launch_cache_.erase(it);
 }

@@ -211,7 +211,50 @@ class QD_DLL_EXPORT GfxRuntime {
   // 不进编译缓存键(无代码生成差异)。QD_LAUNCH_REPLAY_DEBUG=1 每 2000 发打一次
   // 命中/失配/结构拒绝账。QD_ARGS_FORENSIC=1 时跳过 forensics(该通道要求逐发
   // 编码快照; 取证时须关快路径)。
+  //
+  // [P3④ QD_LAUNCH_REPLAY_ADSTACK] adstack 安全子集扩展(§一百二十五 定向③):
+  // 反向 grad 核几乎全部带 ad_stack allocas, P3③ 的保守拒绝使重放快路径对反向
+  // 不生效。本扩展把"任一 task 带 adstack allocas / adstack 系 bind 即拒"收窄为
+  // 只拒**数据依赖逐发变化**的通道, 允许纯 allocas + 稳定 bind 族:
+  //   拒(不变): rets / checkpoint / listgen / graph_do_while / bound_expr(lazy
+  //   行数 reducer 逐发读设备数据定堆行数)/ max_reducer_specs(同类)/ 非零外
+  //   部宿主数组(kNone)。AdStackBoundRowCapacity bind 防御性拒。
+  //   允(新): ad_stack.allocas(size_expr 任意)+ AdStack{Overflow,RowCounter,
+  //   TaskRegistryId,HeapFloat,HeapInt,Metadata} binds。逐位论证:
+  //   - metadata 字节 = SizeExpr 求值产物。命中校验每发调 replay_adstack_metadata_
+  //     matches(): host-resolvable 树重走 host 求值, ExternalTensorRead 树走
+  //     AdStackCache::try_per_task_ad_stack_cache_hit(代数计数器复核, 漂移即失配
+  //     回全路径 —— 与全路径自身的缓存判定同一判据), 产物与停驻快照 memcmp。
+  //   - 重放期 adstack 堆容量/布局不变: heap/row-counter/registry/overflow 为
+  //     runtime 常驻成员, 命中校验做指针+尺寸同一性(被增长 → 失配回全路径重捕)。
+  //     §一百二十四 的容量自动抬升发生在编译期, 重放期不变成立。
+  //   - RowCounter 清零 / TaskRegistryId 重写是逐发设备/宿主副作用: 快路径在
+  //     dispatch 时原样重发(buffer_fill+barrier / map+写 slots), 字节级对齐全路径。
+  // 门: QD_LAUNCH_REPLAY_ADSTACK(默认 1; "0" 回退 P3③ 保守拒绝)。进程内运行时
+  // 缓存, 不进编译缓存键(无代码生成差异)。
   // =====================================================================
+  struct ReplayAdStackState {
+    // Per-task parked metadata device buffers (parallel to tasks; null where the task has
+    // no AdStackMetadata bind). Contents are frozen at capture; byte-identity with the
+    // live publish decision is re-proved on every replay via replay_adstack_metadata_matches.
+    std::vector<DeviceAllocationUnique> per_task_metadata_bufs;
+    // Runtime-resident buffer identity at capture; any drift (grow-on-demand realloc by
+    // another launch) invalidates the entry.
+    DeviceAllocation heap_float{};
+    size_t heap_float_size{0};
+    DeviceAllocation heap_int{};
+    size_t heap_int_size{0};
+    DeviceAllocation row_counter{};
+    size_t row_counter_size{0};
+    DeviceAllocation task_registry_id{};
+    size_t task_registry_id_size{0};
+    DeviceAllocation overflow{};
+    bool needs_row_counter_clear{false};
+    // 0 = kernel has no adstack tasks; 1 = all size-exprs host-resolvable at capture;
+    // 2 = device-sizer / per-task cache path (structural, codegen-immutable).
+    int publish_mode{0};
+  };
+
   struct ReplayLaunchEntry {
     int launch_id{-1};
     size_t args_size{0};                              // parked device args buffer size (0 = no args buffer)
@@ -230,13 +273,16 @@ class QD_DLL_EXPORT GfxRuntime {
     std::vector<std::unique_ptr<ShaderResourceSet>> per_task_bindings;
     std::unordered_map<ArgArrayPtrKey, void *, ArgArrayPtrKeyHasher> array_ptrs_snapshot;
     std::unordered_map<int, LaunchContextBuilder::DevAllocType> dev_alloc_type_snapshot;
+    // [P3④] non-null only for adstack-subset kernels (QD_LAUNCH_REPLAY_ADSTACK).
+    ReplayAdStackState ad_stack;
   };
 
   static bool replay_launch_fast_enabled();
   static bool replay_launch_debug_enabled();
+  static bool replay_launch_adstack_enabled();
   static bool replay_launch_kernel_eligible(const CompiledQuadrantsKernel *kernel);
   bool replay_launch_validate(const ReplayLaunchEntry &entry, int launch_id,
-                              const LaunchContextBuilder &host_ctx) const;
+                              const LaunchContextBuilder &host_ctx);
   void replay_launch_dispatch(const ReplayLaunchEntry &entry, int launch_id, LaunchContextBuilder &host_ctx,
                               CompiledQuadrantsKernel *kernel);
   bool replay_launch_capture(int launch_id, LaunchContextBuilder &host_ctx,
@@ -245,12 +291,25 @@ class QD_DLL_EXPORT GfxRuntime {
                              const std::unordered_map<int, DeviceAllocation> &any_arrays,
                              const std::unordered_map<int, DeviceAllocation> &ext_array_grads,
                              const std::vector<int> &per_task_group_x,
-                             const std::vector<PerTaskAdStackRuntime> &per_task_ad_stack);
+                             const std::vector<PerTaskAdStackRuntime> &per_task_ad_stack,
+                             std::vector<DeviceAllocationUnique> &&pending_metadata_bufs);
   void replay_launch_drop(const LaunchContextBuilder *ctx);
+
+  // [P3④ QD_LAUNCH_REPLAY_ADSTACK] True iff a full-path `publish_adstack_metadata_spirv`
+  // call with the CURRENT global state (arg bytes already memcmp-validated by the caller,
+  // generation counters as tracked by AdStackCache) would produce metadata identical to
+  // the entry's parked snapshot for every adstack-bearing task. Mirrors the publish
+  // decision tree's cheap branches (host-resolvable host-eval / per-task cache hit);
+  // any drift returns false so the caller falls back to the full path. Implementation
+  // lives next to the sizer in adstack_sizer_launch.cpp.
+  bool replay_adstack_metadata_matches(const ReplayLaunchEntry &entry, LaunchContextBuilder &host_ctx,
+                                       const std::vector<quadrants::lang::spirv::TaskAttributes> &task_attribs,
+                                       int publish_mode);
 
   std::unordered_map<const LaunchContextBuilder *, ReplayLaunchEntry> replay_launch_cache_;
   size_t replay_launch_parked_bytes_{0};
   uint64_t replay_fast_hits_{0}, replay_fast_misses_{0}, replay_ineligible_{0}, replay_cap_knone_{0};
+  uint64_t replay_adstack_hits_{0}, replay_adstack_md_miss_{0}, replay_adstack_buf_drift_{0};
 
   // Walks each task's `SerializedSizeExpr` trees, encodes them into device bytecode, dispatches the on-device
   // sizer compute shader once per adstack-bearing task, and reads back per-task `[stride_float, stride_int,
@@ -409,6 +468,13 @@ class QD_DLL_EXPORT GfxRuntime {
   // BufferType::AdStackOverflow and then reused across launches; synchronize() reads it, raises if non-zero, and
   // zeros it for the next window.
   std::unique_ptr<DeviceAllocationGuard> adstack_overflow_buffer_;
+
+  // [P3④ QD_LAUNCH_REPLAY_ADSTACK] Publish branch `publish_adstack_metadata_spirv`
+  // took on its most recent call: 0 = no adstack tasks, 1 = all size-exprs host-
+  // resolvable (host eval), 2 = per-task cache hit / device sizer. Read by the replay
+  // fast-path capture (same launch, single-threaded host) to select the per-replay
+  // validation branch in `replay_adstack_metadata_matches`.
+  int last_adstack_publish_mode_{0};
 
   // Per-task atomic-counter array (`uint[num_tasks_in_kernel]`) that the SPIR-V codegen `OpAtomicIAdd`s into at the
   // LCA-block claim site, slot `task_id_in_kernel`. Allocated lazily on first bind, grown lazily when a kernel with
