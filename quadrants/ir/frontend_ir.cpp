@@ -421,9 +421,15 @@ void BinaryOpExpression::flatten(FlattenContext *ctx) {
     // the constant without flattening X (X was only ever flattened into the
     // never-taken arm). Bit patterns are unchanged: the folded form hands the
     // consumer the exact stmt value the alloca path would have loaded.
+    // QD_LOGIC_FOLD split off QD_SEG_GRID_CONST after a flaky CPU-side
+    // out-of-bounds store surfaced in the contact-release (nefc==0) reverse
+    // replay path (§一百一十九 incident): the fold is the only seg-grid-const
+    // change that takes effect on Arch::cpu, and the crash reproduced on CPU.
+    // Default 0 until the fold is exonerated or fixed; QD_SEG_GRID_CONST below
+    // (offload ArgLoad demote, metal/vulkan-only) stays default ON.
     static const bool seg_grid_const = [] {
-      const char *env = std::getenv("QD_SEG_GRID_CONST");
-      return !(env != nullptr && std::string(env) == "0");
+      const char *env = std::getenv("QD_LOGIC_FOLD");
+      return env != nullptr && std::string(env) == "1";
     }();
     if (seg_grid_const && lhs_stmt->is<ConstStmt>()) {
       const auto lhs_val = lhs_stmt->as<ConstStmt>()->val.val_i32;

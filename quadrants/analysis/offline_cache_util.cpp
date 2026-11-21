@@ -94,10 +94,11 @@ static std::string get_codegen_env_fingerprint() {
       // binary for an identical config.
       "QD_ADSTACK_META_LIFT",
       // perf/seg-grid-const: scalar-int-arg range ends skip the global-tmp
-      // device roundtrip (prep serial task + volatile read-back), and
-      // constant-LHS scalar logical ops fold away the short-circuit alloca
-      // dance. Both change the compiled binary for an identical config.
+      // device roundtrip (prep serial task + volatile read-back).
       "QD_SEG_GRID_CONST",
+      // const-LHS logical fold split off after the flaky CPU-side OOB store
+      // incident; controls the fold independently of the demote.
+      "QD_LOGIC_FOLD",
   };
   BinaryOutputSerializer serializer;
   serializer.initialize();
