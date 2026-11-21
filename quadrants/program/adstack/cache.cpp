@@ -55,6 +55,23 @@ bool replay_observation_is_fresh(const AdStackCache::SizeExprReadObservation &ob
       arg_indices.push_back(obs.arg_shape_axis);
       return static_cast<int64_t>(ctx->get_struct_arg_host<int32_t>(arg_indices)) == obs.observed_value;
     }
+    case Obs::ArgScalarObs: {
+      // §一百二十三 sizer2: scalar kernel argument (`argload`). Same value-comparison contract as
+      // `ExternalShapeObs` - the argument lives in launch-arg metadata, so a changed value (e.g. a different
+      // `__n1` pair count on the next dispatch) must invalidate the cached size. The width follows the recorded
+      // `prim_dt` because scalar int slots are typed in the args struct.
+      if (ctx == nullptr || obs.arg_id_path.empty()) {
+        return false;
+      }
+      std::vector<int> arg_indices(obs.arg_id_path.begin(), obs.arg_id_path.end());
+      int64_t v = 0;
+      if (static_cast<PrimitiveTypeID>(obs.prim_dt) == PrimitiveTypeID::i64) {
+        v = ctx->get_struct_arg_host<int64_t>(arg_indices);
+      } else {
+        v = static_cast<int64_t>(ctx->get_struct_arg_host<int32_t>(arg_indices));
+      }
+      return v == obs.observed_value;
+    }
   }
   return false;
 }
@@ -792,6 +809,7 @@ void AdStackCache::capture_diagnose_snapshot(const LaunchContextBuilder &ctx) {
   diagnose_snapshot_.data_ptrs.clear();
   diagnose_snapshot_.dev_alloc_types.clear();
   diagnose_snapshot_.shapes.clear();
+  diagnose_snapshot_.scalar_int_args.clear();
   // Pull just the data-pointer slot for each arg; the grad-pointer slot is irrelevant to size_expr leaves.
   for (const auto &kv : ctx.array_ptrs) {
     if (kv.first.ptr_type == TypeFactory::DATA_PTR_POS_IN_NDARRAY) {
@@ -807,6 +825,7 @@ void AdStackCache::capture_diagnose_snapshot(const LaunchContextBuilder &ctx) {
     std::vector<int32_t> shape32(kv.second.begin(), kv.second.end());
     diagnose_snapshot_.shapes[kv.first] = std::move(shape32);
   }
+  diagnose_snapshot_.scalar_int_args = ctx.scalar_int_args;
   diagnose_snapshot_.valid = true;
 }
 

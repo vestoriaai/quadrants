@@ -1044,6 +1044,25 @@ std::unique_ptr<SizeExpr> build_value_expr(Stmt *stmt, IRNode *root, int32_t *va
     }
     return SizeExpr::make_external_tensor_shape(std::move(path), static_cast<int32_t>(shape->axis));
   }
+  if (auto *arg = stmt->cast<ArgLoadStmt>()) {
+    // §一百二十三 sizer2: scalar integer kernel argument (`__n0: int` / `__n1: int` walker / pair counts).
+    // A range-for bounded by such an arg (`for e in range(__n1)`) previously fell out of the grammar: adaptive
+    // stacks inside it hard-errored with "unresolved shape" and fixed-capacity stacks were silently left at the
+    // configured size, which is the mechanism-(b) overflow behind the contact-release broadphase reverse_grad
+    // (counter-stash depth __n1 + 2 vs ad_stack_size=256). The value resolves per-launch from the typed launch
+    // args struct slot; products like `range(__n0 * __n1)` compose through `expr_mul`'s dynamic `Mul` node.
+    // Pointer / non-integer argloads stay outside the grammar.
+    if (arg->is_ptr || arg->arg_id.empty()) {
+      return nullptr;
+    }
+    const auto &dt = arg->ret_type;
+    if (!dt->is_primitive(PrimitiveTypeID::i32) && !dt->is_primitive(PrimitiveTypeID::i64)) {
+      return nullptr;
+    }
+    std::vector<int32_t> path(arg->arg_id.begin(), arg->arg_id.end());
+    return SizeExpr::make_arg_scalar(std::move(path),
+                                     static_cast<int64_t>(dt->cast<PrimitiveType>()->type));
+  }
   if (auto *unary = stmt->cast<UnaryOpStmt>()) {
     // Integer-to-integer casts (frontends routinely wrap loop indices with an explicit integer cast) are
     // value-preserving for the small integer ranges that bound adstack depth, so we can pass the operand's
@@ -1368,7 +1387,14 @@ bool determine_ad_stack_size(IRNode *root, const CompileConfig &config) {
     auto *ad_stack = s->cast<AdStackAllocaStmt>();
     return ad_stack != nullptr && ad_stack->max_size == 0;
   });
-  if (adaptive_allocas.empty()) {
+  // §一百二十三 sizer2: fixed-capacity stacks (compiled with `ad_stack_size = N > 0`) participate in the
+  // capacity-raise pass below even when no adaptive stack exists (the contact-release broadphase kernel is
+  // all-fixed), so the early exit no longer fires on such kernels.
+  auto fixed_allocas = irpass::analysis::gather_statements(root, [&](Stmt *s) {
+    auto *ad_stack = s->cast<AdStackAllocaStmt>();
+    return ad_stack != nullptr && ad_stack->max_size > 0 && ad_stack->size_expr == nullptr;
+  });
+  if (adaptive_allocas.empty() && fixed_allocas.empty()) {
     return false;
   }
   // Phase 1: Bellman-Ford on the CFG. Precise pass: tracks push/pop dynamics per basic block and takes max across
@@ -1376,9 +1402,15 @@ bool determine_ad_stack_size(IRNode *root, const CompileConfig &config) {
   // exactly. Stacks that hit a positive loop are left with `max_size = 0` for the structural pre-pass below to try
   // to bound; there is no size-fallback anymore - any stack still at `max_size = 0` with a shape outside the
   // `SizeExpr` grammar is a hard compile error (the `QD_ERROR` branch below).
-  auto cfg = analysis::build_cfg(root);
-  cfg->simplify_graph();
-  cfg->determine_ad_stack_size();
+  // §一百二十三 sizer2: fixed-capacity stacks join the DP when any exist, classifying them for the capacity-raise
+  // pass below (balanced -> tight constant, positive-loop / cross-offload-deferred -> the deep class needing the
+  // symbolic per-launch publication).
+  std::unordered_map<AdStackAllocaStmt *, ControlFlowGraph::FixedStackDPResult> fixed_dp;
+  if (!adaptive_allocas.empty() || !fixed_allocas.empty()) {
+    auto cfg = analysis::build_cfg(root);
+    cfg->simplify_graph();
+    cfg->determine_ad_stack_size(fixed_allocas.empty() ? nullptr : &fixed_dp);
+  }
   // Phase 2: structural / symbolic pre-pass on residual adaptive stacks. Walks up from every push site and builds a
   // `SizeExpr` upper bound from the enclosing loop bounds. Constant shapes collapse to a `Const` leaf and are also
   // written into `max_size` so downstream consumers that still read compile-time values (e.g. heap-stride
@@ -1467,6 +1499,61 @@ bool determine_ad_stack_size(IRNode *root, const CompileConfig &config) {
         " or a shape the pre-pass already recognises, or extend the `SizeExpr` grammar to cover this shape.",
         alloca->get_last_tb(), dump_hint);
   }
+  // §一百二十三 sizer2 (机理(b) 治本第二刀): fixed-capacity raise. Kernels compiled with
+  // `ad_stack_size = N > 0` (mujoqo's plan / bptt suites use 256) previously bypassed this pass entirely - the
+  // collection above only gathers `max_size == 0` adaptive stacks - so a reverse-mode body whose real per-thread
+  // depth exceeds the configured N overflowed at runtime (contact-release broadphase: counter-stash loops
+  // `for e in range(__n1)` push unbalanced once per iteration, need __n1 + 2 while capacity stayed 256; the
+  // QD_ADSTACK_GUARD saturation signal caught it deterministically). Raise the capacity only where a provable
+  // bound exceeds the configured size, classified by the phase-1 DP:
+  //   - BALANCED stacks (push/pop pairs converge; the autodiff majority) resolve to a tight constant -> raise
+  //     `max_size` at compile time only. No `size_expr` is published, so the launcher's per-launch path is
+  //     byte-identical to the pre-raise kernel (this keeps the wall-clock overhead at zero - an earlier draft
+  //     published `Max(configured, structural-bound)` trees for every fixed stack and cost ~+2.8% wall on the
+  //     plan replay scenario purely in per-launch tree evaluation).
+  //   - POSITIVE-LOOP / cross-offload-deferred stacks (the deep class; the broadphase counter stash) get the
+  //     structural walk and, when it bounds them, `size_expr = Max(configured, bound)` so the per-launch
+  //     evaluator sizes the heap to the live need while never shrinking below the user's configured floor. The
+  //     walk still sees the pre-`offload_to_executable` form, which is sound for the post-transform kernel:
+  //     `scalarize` splits a tensor stack into element-wise lockstep scalar stacks (same depth per component),
+  //     and `make_cpu_multithreaded_range_for` re-dispatches the offload trip as per-thread chunks whose union
+  //     is the original range, with the per-body-execution `stack_init` reset bounding each chunk's depth by a
+  //     single body execution (the alloca-scope stop above already models exactly this).
+  // Stacks missing from the DP map had no push/pop activity at all; unresolvable deep stacks keep the
+  // configured size silently (no hard error): a fixed capacity is a user contract the release path has
+  // historically honoured, and the GUARD remains the detector of last resort.
+  for (Stmt *s : fixed_allocas) {
+    auto *alloca = s->as<AdStackAllocaStmt>();
+    auto dp_it = fixed_dp.find(alloca);
+    if (dp_it == fixed_dp.end() || !dp_it->second.active) {
+      continue;  // No push/pop activity: nothing to raise.
+    }
+    const auto &dp = dp_it->second;
+    if (!dp.has_positive_loop && !dp.deferred_cross_offload) {
+      // Balanced: the DP's max-walk IS the tight bound. Compile-time-only raise.
+      const int64_t c = std::max<int64_t>(dp.max_size, 1);
+      if (c > static_cast<int64_t>(alloca->max_size)) {
+        alloca->max_size = static_cast<std::size_t>(c);
+      }
+      continue;
+    }
+    t_cycle_detected = false;
+    t_on_path.clear();
+    t_loadtop_subst_zero.clear();
+    auto bound = compute_bounded_adstack_size(alloca, root);
+    if (!bound.bounded) {
+      continue;  // Keep the user-configured capacity; the runtime guard still detects a genuine overflow.
+    }
+    if (bound.expr->kind == SizeExpr::Kind::Const) {
+      const int64_t c = std::max<int64_t>(bound.expr->const_value, 1);
+      if (c > static_cast<int64_t>(alloca->max_size)) {
+        alloca->max_size = static_cast<std::size_t>(c);
+      }
+    } else {
+      alloca->size_expr = expr_max(SizeExpr::make_const(static_cast<int64_t>(alloca->max_size)),
+                                    std::move(bound.expr));
+    }
+  }
   // Build a per-task `SizeExpr` for each adstack-bearing parallel range-for offload's loop trip count, captured
   // here BEFORE `make_cpu_multithreaded_range_for` rewrites the user loop into chunks. The same `SizeExpr`
   // grammar `compute_bounded_adstack_size` uses for per-thread stack sizing applies: integer constants, scalar
@@ -1476,46 +1563,50 @@ bool determine_ad_stack_size(IRNode *root, const CompileConfig &config) {
   // so the heap needs at most `evaluate(loop_trip_count_expr)` rows regardless of how many cells of an
   // oversized gating SNode the reducer counted). Skipped for non-range-for offloads (struct-for / mesh-for /
   // serial / listgen / gc) because their iteration model does not fit the simple `[begin, end)` walk the
-  // expression captures; those tasks fall back to the unclipped reducer count.
-  auto offloaded_tasks = irpass::analysis::gather_statements(root, [&](Stmt *s) { return s->is<OffloadedStmt>(); });
-  for (Stmt *s : offloaded_tasks) {
-    auto *task = s->as<OffloadedStmt>();
-    if (task->task_type != OffloadedTaskType::range_for) {
-      continue;
-    }
-    bool has_adstack = false;
-    irpass::analysis::gather_statements(task, [&](Stmt *inner) {
-      if (inner->is<AdStackAllocaStmt>()) {
-        has_adstack = true;
+  // expression captures; those tasks fall back to the unclipped reducer count. §一百二十三 sizer2: gated on the
+  // adaptive set being non-empty so all-fixed kernels keep exactly their pre-raise behaviour for the float-heap
+  // clip (the early exit above used to skip this whole section for them before the fixed-raise pass existed).
+  if (!adaptive_allocas.empty()) {
+    auto offloaded_tasks = irpass::analysis::gather_statements(root, [&](Stmt *s) { return s->is<OffloadedStmt>(); });
+    for (Stmt *s : offloaded_tasks) {
+      auto *task = s->as<OffloadedStmt>();
+      if (task->task_type != OffloadedTaskType::range_for) {
+        continue;
       }
-      return false;
-    });
-    if (!has_adstack) {
-      continue;
+      bool has_adstack = false;
+      irpass::analysis::gather_statements(task, [&](Stmt *inner) {
+        if (inner->is<AdStackAllocaStmt>()) {
+          has_adstack = true;
+        }
+        return false;
+      });
+      if (!has_adstack) {
+        continue;
+      }
+      int32_t var_id_counter = 0;
+      auto end_e = resolve_loop_end(task, root, &var_id_counter);
+      if (!end_e) {
+        continue;
+      }
+      auto begin_e = resolve_loop_begin_lower_bound(task);
+      auto trip = expr_sub(std::move(end_e), std::move(begin_e));
+      if (!trip) {
+        continue;
+      }
+      if (trip->kind == SizeExpr::Kind::Const && trip->const_value < 0) {
+        trip = SizeExpr::make_const(0);
+      }
+      // Refuse trees that would force the host evaluator to enumerate an inner index domain at launch. The
+      // trip count of `[begin, end)` is a scalar bound by construction; a `MaxOverRange` / `BoundVariable`
+      // node here means `resolve_loop_end` walked through a `LoopIndexStmt` whose enclosing loop end ends up
+      // as the `MaxOverRange` end (typically the dispatched-thread count of an outer offload), and the
+      // resulting tree would trip `evaluate_node`'s 1<<24 guard at every launch. Skip the clip for these
+      // tasks; the runtime falls back to the unclipped reducer count, same as the runtime-bound path.
+      if (size_expr_contains_inner_domain_enumeration(trip.get())) {
+        continue;
+      }
+      task->pre_chunk_loop_trip_count_expr = std::shared_ptr<SizeExpr>(std::move(trip));
     }
-    int32_t var_id_counter = 0;
-    auto end_e = resolve_loop_end(task, root, &var_id_counter);
-    if (!end_e) {
-      continue;
-    }
-    auto begin_e = resolve_loop_begin_lower_bound(task);
-    auto trip = expr_sub(std::move(end_e), std::move(begin_e));
-    if (!trip) {
-      continue;
-    }
-    if (trip->kind == SizeExpr::Kind::Const && trip->const_value < 0) {
-      trip = SizeExpr::make_const(0);
-    }
-    // Refuse trees that would force the host evaluator to enumerate an inner index domain at launch. The
-    // trip count of `[begin, end)` is a scalar bound by construction; a `MaxOverRange` / `BoundVariable`
-    // node here means `resolve_loop_end` walked through a `LoopIndexStmt` whose enclosing loop end ends up
-    // as the `MaxOverRange` end (typically the dispatched-thread count of an outer offload), and the
-    // resulting tree would trip `evaluate_node`'s 1<<24 guard at every launch. Skip the clip for these
-    // tasks; the runtime falls back to the unclipped reducer count, same as the runtime-bound path.
-    if (size_expr_contains_inner_domain_enumeration(trip.get())) {
-      continue;
-    }
-    task->pre_chunk_loop_trip_count_expr = std::shared_ptr<SizeExpr>(std::move(trip));
   }
   return true;
 }

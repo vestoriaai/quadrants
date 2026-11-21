@@ -50,7 +50,7 @@ class AdStackCache {
   // cache to stay correct. `observed_value` is unused for these kinds. ExternalShapeObs has no gen counter (shapes
   // live in launch-arg metadata, not buffer content) and falls back to value comparison against `observed_value`.
   struct SizeExprReadObservation {
-    enum Kind : uint8_t { FieldLoadObs, ExternalShapeObs, ExternalReadObs };
+    enum Kind : uint8_t { FieldLoadObs, ExternalShapeObs, ExternalReadObs, ArgScalarObs };
     Kind kind;
     int snode_id;
     std::vector<int> indices;
@@ -383,6 +383,10 @@ class AdStackCache {
     // diagnose evaluator does not need a live `LaunchContextBuilder` to resolve `ExternalTensorShape` or
     // multi-axis `ExternalTensorRead` strides.
     std::unordered_map<int, std::vector<int32_t>> shapes;
+    // §一百二十三 sizer2: per-arg scalar integer values mirrored from `LaunchContextBuilder::scalar_int_args`
+    // so the diagnose evaluator can resolve `SizeExpr::ArgScalar` leaves (scalar trip-count args) without a
+    // live launch context.
+    std::unordered_map<int, int64> scalar_int_args;
   };
   // Capture the per-launch fields the diagnose evaluator needs (see `DiagnoseLaunchSnapshot`'s definition for
   // the design rationale and field-by-field semantics). Called eagerly from `Program::launch_kernel` only on

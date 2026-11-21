@@ -235,6 +235,12 @@ void LaunchContextBuilder::set_arg_int(int arg_id, int64 d) {
                  "Assigning scalar value to external (numpy) array argument is "
                  "not allowed.");
 
+  // §一百二十三 sizer2: mirror the value for the adstack diagnose snapshot / `SizeExpr::ArgScalar` replay.
+  // Only the signed integer widths the grammar admits are recorded.
+  if (dt->is_primitive(PrimitiveTypeID::i32) || dt->is_primitive(PrimitiveTypeID::i64)) {
+    scalar_int_args[arg_id] = d;
+  }
+
   if (dt->is_primitive(PrimitiveTypeID::i32)) {
     set_arg(arg_id, (int32)d);
   } else if (dt->is_primitive(PrimitiveTypeID::i64)) {

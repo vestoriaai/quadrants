@@ -1148,19 +1148,28 @@ def _overflowing_compute(n_elements=1, n_iter=64):
     # adstack preamble pushes = 66 pushes, comfortably above the `ad_stack_size=32` override that every caller
     # places on the `@test_utils.test` decorator; `n_elements` controls how many threads run the overflowing loop
     # in parallel.
+    #
+    # §一百二十三 sizer2: the trip count is routed through `int(n_iter_f[None])` - an f32 field read cast to i32 -
+    # deliberately OUTSIDE the `SizeExpr` grammar (the `GlobalLoadStmt` handler only resolves i32 / i64 loads).
+    # The fixed-capacity raise added in that knife auto-corrects a configured `ad_stack_size` below a *provable*
+    # need (const / arg-bounded trips), so a plain `range(n_iter)` would be silently raised to 66 and never
+    # overflow. Feeding the bound from an unresolvable f32 field restores the documented misconfiguration
+    # premise ("a peak push count the sizer cannot foresee") for the runtime-detector contract these tests pin.
+    n_iter_f = qd.field(qd.f32)
     x = qd.field(qd.f32)
     y = qd.field(qd.f32)
     qd.root.dense(qd.i, n_elements).place(x, x.grad)
-    qd.root.place(y, y.grad)
+    qd.root.place(y, y.grad, n_iter_f)
 
     @qd.kernel
     def compute():
         for i in x:
             v = x[i]
-            for _ in range(n_iter):
+            for _ in range(int(n_iter_f[None])):
                 y[None] += qd.sin(v)
                 v = v + 1.0
 
+    n_iter_f[None] = float(n_iter)
     for i in range(n_elements):
         x[i] = 0.1 + 0.01 * i
     y[None] = 0.0
@@ -1326,7 +1335,9 @@ def test_adstack_overflow_caught_then_clean_teardown(tmp_path, force_sync):
     # `debug=True` is required because release-build LLVM codegen elides the per-push bounds check on the
     # premise the sizer's bound is tight, so a manually-misconfigured `ad_stack_size=32` kernel only flips
     # the runtime overflow flag in debug mode. Without the flag set there is no flag for the teardown
-    # guard to swallow, and the bug this test pins cannot trigger.
+    # guard to swallow, and the bug this test pins cannot trigger. §一百二十三 sizer2: the trip count is
+    # fed from `int(n_iter_f[None])` (f32 field cast - outside the `SizeExpr` grammar) so the
+    # fixed-capacity raise cannot foresee the 66-push peak and the misconfiguration premise holds.
     child_script = textwrap.dedent(
         f"""
         from contextlib import nullcontext
@@ -1339,18 +1350,20 @@ def test_adstack_overflow_caught_then_clean_teardown(tmp_path, force_sync):
 
         x = qd.field(qd.f32)
         y = qd.field(qd.f32)
+        n_iter_f = qd.field(qd.f32)
         qd.root.dense(qd.i, 1).place(x, x.grad)
-        qd.root.place(y, y.grad)
+        qd.root.place(y, y.grad, n_iter_f)
 
         @qd.kernel
         def compute():
             for i in x:
                 v = x[i]
-                for _ in range(64):
+                for _ in range(int(n_iter_f[None])):
                     y[None] += qd.sin(v)
                     v = v + 1.0
 
         x[0] = 0.1
+        n_iter_f[None] = 64.0
         y[None] = 0.0
         compute()
         y.grad[None] = 1.0

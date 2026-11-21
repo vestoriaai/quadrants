@@ -230,6 +230,11 @@ class LaunchContextBuilder {
   // walk `args_type` element offsets. The args-type walk would emit spurious "Cannot treat as TensorType"
   // diagnostics on out-of-rank axis lookups; mirroring shapes once at set-time is both cheaper and quieter.
   std::unordered_map<int, std::vector<int>> ndarray_shapes;
+  // §一百二十三 sizer2: per-arg scalar integer values, populated by `set_arg_int` (incl. the bulk `set_args_int`
+  // path, which delegates here). Mirrors the typed `arg_buffer_` slots so the adstack diagnose snapshot can
+  // resolve `SizeExpr::ArgScalar` leaves (scalar trip-count args like `__n0` / `__n1`) without a live
+  // args-struct walk.
+  std::unordered_map<int, int64> scalar_int_args;
 };
 
 }  // namespace quadrants::lang

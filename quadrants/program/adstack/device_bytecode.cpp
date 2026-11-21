@@ -77,6 +77,7 @@ std::vector<std::unordered_set<int32_t>> compute_free_vars(const SerializedSizeE
     switch (static_cast<SizeExpr::Kind>(node.kind)) {
       case SizeExpr::Kind::Const:
       case SizeExpr::Kind::ExternalTensorShape:
+      case SizeExpr::Kind::ArgScalar:
         break;
       case SizeExpr::Kind::BoundVariable:
         fv.insert(node.var_id);
@@ -425,6 +426,16 @@ int32_t encode_subtree(const SerializedSizeExpr &src,
       QD_ERROR(
           "Adstack SizeExpr ExternalTensorShape at node {} escaped host folding: this is an encoder invariant"
           " violation - shape nodes are always closed and should have been emitted as Const.",
+          src_idx);
+      return -1;
+    }
+    case SizeExpr::Kind::ArgScalar: {
+      // Same invariant as `ExternalTensorShape`: an `ArgScalar` leaf has no free vars and is host-resolvable
+      // through `evaluate_node`'s launch-context read, so the host-fold branch above substitutes it with a
+      // `kConst` before this switch is ever reached.
+      QD_ERROR(
+          "Adstack SizeExpr ArgScalar at node {} escaped host folding: this is an encoder invariant violation -"
+          " arg-scalar nodes are always closed and should have been emitted as Const.",
           src_idx);
       return -1;
     }

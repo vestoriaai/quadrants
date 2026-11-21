@@ -1268,7 +1268,8 @@ std::unordered_set<SNode *> ControlFlowGraph::gather_loaded_snodes() {
   return snodes;
 }
 
-void ControlFlowGraph::determine_ad_stack_size() {
+void ControlFlowGraph::determine_ad_stack_size(
+    std::unordered_map<AdStackAllocaStmt *, FixedStackDPResult> *fixed_results) {
   /**
    * Determine the necessary size of every adaptive AD-stack on the control-flow graph (CFG). For each AD-stack we
    * compute the maximum running net push count along any walk from the kernel entry. AD-stacks whose forward kernel
@@ -1307,8 +1308,11 @@ void ControlFlowGraph::determine_ad_stack_size() {
 
   // Map AdStackAllocaStmt* to a contiguous int index. Only stacks whose `max_size` is still 0 (i.e. unresolved by an
   // earlier pass) participate in the DP; resolved stacks are skipped so the pass cannot clobber them.
+  // §一百二十三 sizer2: fixed-capacity stacks (`max_size > 0`) join the DP when the caller passed a
+  // `fixed_results` map - their bounds come back through the map instead of the `max_size` mutation below.
   std::unordered_map<AdStackAllocaStmt *, int> stack_id;
   std::vector<AdStackAllocaStmt *> stacks;
+  std::vector<bool> stack_is_fixed;
 
   std::unordered_map<CFGNode *, int> node_ids;
   for (int i = 0; i < num_nodes; i++)
@@ -1318,11 +1322,13 @@ void ControlFlowGraph::determine_ad_stack_size() {
     for (int j = nodes[i]->begin_location; j < nodes[i]->end_location; j++) {
       Stmt *stmt = nodes[i]->block->statements[j].get();
       if (auto *stack = stmt->cast<AdStackAllocaStmt>()) {
-        if (stack->max_size != 0) {
+        const bool is_fixed = stack->max_size != 0;
+        if (is_fixed && fixed_results == nullptr) {
           continue;
         }
         if (stack_id.emplace(stack, static_cast<int>(stacks.size())).second) {
           stacks.push_back(stack);
+          stack_is_fixed.push_back(is_fixed);
         }
       }
     }
@@ -1376,9 +1382,10 @@ void ControlFlowGraph::determine_ad_stack_size() {
       Stmt *stmt = nodes[i]->block->statements[j].get();
       if (auto *stack_push = stmt->cast<AdStackPushStmt>()) {
         auto *stack = stack_push->stack->as<AdStackAllocaStmt>();
-        if (stack->max_size == 0 /*adaptive*/) {
-          auto it = stack_id.find(stack);
-          QD_ASSERT(it != stack_id.end());
+        // §一百二十三 sizer2: gate on DP participation (`stack_id`) rather than the adaptive-only
+        // `max_size == 0` check so fixed-capacity stacks join when the caller requested their bounds.
+        auto it = stack_id.find(stack);
+        if (it != stack_id.end()) {
           const int sid = it->second;
           stack_active[sid] = true;
           OffloadedStmt *push_offload = nearest_offloaded_ancestor(stack_push);
@@ -1394,9 +1401,8 @@ void ControlFlowGraph::determine_ad_stack_size() {
         }
       } else if (auto *stack_pop = stmt->cast<AdStackPopStmt>()) {
         auto *stack = stack_pop->stack->as<AdStackAllocaStmt>();
-        if (stack->max_size == 0 /*adaptive*/) {
-          auto it = stack_id.find(stack);
-          QD_ASSERT(it != stack_id.end());
+        auto it = stack_id.find(stack);
+        if (it != stack_id.end()) {
           const int sid = it->second;
           stack_active[sid] = true;
           increased_size[sid][i]--;
@@ -1725,6 +1731,11 @@ void ControlFlowGraph::determine_ad_stack_size() {
   // Broadcast representative results to every active stack.
   for (int sid = 0; sid < num_stacks; sid++) {
     AdStackAllocaStmt *stack = stacks[sid];
+    if (stack_is_fixed[sid] && !stack_active[sid]) {
+      // §一百二十三 sizer2: a fixed-capacity stack with no push/pop activity is nothing to raise (and not the
+      // autodiff-verifier's "should have been eliminated" case this warning was written for).
+      continue;
+    }
     if (!stack_active[sid]) {
       // No push/pop in the CFG: the DP would visit reachable nodes with all-zero edge weights and settle with
       // `max_size = 0`, no positive loop. Reproduce that result directly.
@@ -1732,6 +1743,16 @@ void ControlFlowGraph::determine_ad_stack_size() {
       continue;
     }
     const DPResult &res = rep_results[stack_to_rep[sid]];
+    if (stack_is_fixed[sid]) {
+      // §一百二十三 sizer2: fixed-capacity participant - report through the map, never mutate `max_size` here.
+      FixedStackDPResult out;
+      out.active = true;
+      out.max_size = res.max_size;
+      out.has_positive_loop = res.has_positive_loop;
+      out.deferred_cross_offload = stack_deferred[sid];
+      (*fixed_results)[stack] = out;
+      continue;
+    }
     if (stack_deferred[sid]) {
       // §一百二十二 adfix: cross-offload accumulation shape (push inside a parallel offload body, count-reset
       // alloca outside it). The single-pass DP cannot soundly bound it (see the scan above) - leave

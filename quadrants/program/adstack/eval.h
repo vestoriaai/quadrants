@@ -86,6 +86,14 @@ int64_t evaluate_external_tensor_shape(const SerializedSizeExprNode &node,
                                        LaunchContextBuilder *ctx,
                                        std::vector<AdStackCache::SizeExprReadObservation> *reads);
 
+// §一百二十三 sizer2: scalar i32 / i64 kernel argument leaf (`argload[...]`, e.g. the `__n0` / `__n1` trip counts).
+// Reads the typed slot from the kernel arg buffer via `LaunchContextBuilder::get_struct_arg_host` and (when `reads`
+// is non-null) appends an `ArgScalarObs` observation carrying the observed value so a changed argument invalidates
+// the per-launch size cache.
+int64_t evaluate_arg_scalar(const SerializedSizeExprNode &node,
+                            LaunchContextBuilder *ctx,
+                            std::vector<AdStackCache::SizeExprReadObservation> *reads);
+
 // Internal helper exposed for the cache replay path (`replay_one_observation`). Reads SNode `snode_id` at `indices`
 // through the launch-scoped read cache so multiple size-expr trees evaluated within the same outer launch share a
 // single reader-kernel dispatch per `(snode_id, indices)` pair.
