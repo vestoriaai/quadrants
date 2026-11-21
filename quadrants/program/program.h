@@ -153,6 +153,15 @@ class QD_DLL_EXPORT Program {
   // at synchronize(); LLVM polls at the batch-end call below.
   void launch_kernel_in_batch(const CompiledKernelData &compiled_kernel_data, LaunchContextBuilder &ctx);
 
+  // [P3③ QD_LAUNCH_REPLAY_FAST] >0 while a `launch_kernel_batch` replay entry is on
+  // the call stack. The gfx replay-launch fast path engages ONLY under this marker:
+  // the batch entry is reachable exclusively from recorded-plan replay executors
+  // (QD_PLAN / QD_PLAN_AD pair ops), so eager and lane launches keep the byte-exact
+  // full launch path regardless of the env gate.
+  int batch_replay_depth() const {
+    return batch_replay_depth_;
+  }
+
   std::size_t get_graph_cache_size() {
     return program_impl_->get_kernel_launcher().get_graph_cache_size();
   }
@@ -432,6 +441,7 @@ class QD_DLL_EXPORT Program {
   static std::atomic<int> num_instances_;
   bool finalized_{false};
   size_t num_offloaded_tasks_on_last_call_{0};
+  int batch_replay_depth_{0};
 
   // TODO: Move ndarrays_ to be managed by runtime
   std::unordered_map<void *, std::unique_ptr<Ndarray>> ndarrays_;

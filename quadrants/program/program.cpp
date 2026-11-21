@@ -172,7 +172,15 @@ void Program::launch_kernel_in_batch(const CompiledKernelData &compiled_kernel_d
   // [R5c] See program.h. Skips: eager diagnose capture (batch captures once), the
   // per-launch overflow poll (batch polls once), and the LLVM debug runtime check.
   num_offloaded_tasks_on_last_call_ = compiled_kernel_data.num_tasks();
-  program_impl_->get_kernel_launcher().launch_kernel(compiled_kernel_data, ctx);
+  // [P3③ QD_LAUNCH_REPLAY_FAST] Mark the replay channel for the gfx fast path.
+  ++batch_replay_depth_;
+  try {
+    program_impl_->get_kernel_launcher().launch_kernel(compiled_kernel_data, ctx);
+  } catch (...) {
+    --batch_replay_depth_;
+    throw;
+  }
+  --batch_replay_depth_;
 }
 
 void Program::launch_kernel(const CompiledKernelData &compiled_kernel_data, LaunchContextBuilder &ctx) {

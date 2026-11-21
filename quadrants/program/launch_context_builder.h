@@ -153,6 +153,15 @@ class LaunchContextBuilder {
 
   RuntimeContext &get_context();
 
+  // [P3③ QD_LAUNCH_REPLAY_FAST] Read-only view of the typed args backing store for the gfx
+  // replay-launch fast path's per-launch identity check (`memcmp` against the snapshot taken
+  // when the cache entry was created). The bytes are the SAME store the setters write and the
+  // SPIR-V `HostDeviceContextBlitter` bakes device pointers into, so byte equality after a
+  // completed launch is exactly "no semantic arg input changed since the snapshotted launch".
+  const char *arg_bytes() const {
+    return arg_buffer_.get();
+  }
+
  private:
   TypedConstant fetch_ret_impl(int offset, const Type *dt);
   CallableBase *kernel_;

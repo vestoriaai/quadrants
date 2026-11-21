@@ -856,7 +856,11 @@ RhiResult MetalCommandList::dispatch(uint32_t x, uint32_t y, uint32_t z) noexcep
   NSUInteger local_y = current_pipeline_->workgroup_size().y;
   NSUInteger local_z = current_pipeline_->workgroup_size().z;
 
-  std::vector<MetalShaderResource> shader_resources = current_shader_resource_set_->resources();
+  // [P3③] Bind by const reference instead of copying: nothing mutates the current
+  // set between `bind_shader_resources` and this dispatch (the set object is
+  // cmdlist-owned and only replaced by the NEXT bind call), so the per-dispatch
+  // vector copy was pure allocation overhead on the replay hot path.
+  const std::vector<MetalShaderResource> &shader_resources = current_shader_resource_set_->resources();
 
   @autoreleasepool {
     // Reuse the persistent compute encoder across consecutive dispatches in
