@@ -3,10 +3,12 @@
 #include "quadrants/ir/transforms.h"
 #include "quadrants/ir/analysis.h"
 #include "quadrants/ir/visitors.h"
+#include "quadrants/ir/type_utils.h"
 #include "quadrants/program/program.h"
 
 #include <algorithm>
 #include <set>
+#include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -15,6 +17,25 @@ namespace quadrants::lang {
 
 namespace irpass {
 namespace {
+// perf/seg-grid-const (QD_SEG_GRID_CONST, default ON): a range-for whose end is
+// a scalar integer kernel argument (`for t in range(__total: int)`, the
+// segmented-copy / zero-fill launcher pattern) no longer routes the bound
+// through the global-tmp device roundtrip (prep serial task stores the arg to
+// gtmp; the range task reads it back through a volatile device load). Scalar
+// int ArgLoad leaves are accepted as "demotable", so the offloader clones the
+// end expression into the range task and the SPIR-V codegen re-materializes it
+// from the launch args buffer directly (constant address space, uniform). The
+// prep serial task becomes empty and is erased by simplify. Numerics are
+// bitwise identical: the same value bounds the same loop, only its transport
+// changes. QD_SEG_GRID_CONST=0 restores the gtmp roundtrip.
+bool seg_grid_const_enabled() {
+  static const bool enabled = [] {
+    const char *env = std::getenv("QD_SEG_GRID_CONST");
+    return !(env != nullptr && std::string(env) == "0");
+  }();
+  return enabled;
+}
+
 bool demotable_axis_load(Stmt *stmt) {
   // Stmt involving simple arithmetic of ExternalTensorShapeAlongAxisStmt
   // shouldn't be saved in global tmp, just clone them to each shader
@@ -23,7 +44,19 @@ bool demotable_axis_load(Stmt *stmt) {
     return false;
   int n_op = stmt->num_operands();
   if (n_op == 0) {
-    return stmt->is<ExternalTensorShapeAlongAxisStmt>() || stmt->is<ConstStmt>();
+    if (stmt->is<ExternalTensorShapeAlongAxisStmt>() || stmt->is<ConstStmt>())
+      return true;
+    // perf/seg-grid-const: scalar integer kernel arguments are launch-args
+    // buffer reads in the shader, so the same "no gtmp roundtrip" treatment
+    // applies. Pointer args (and degenerate no-load argloads) are excluded.
+    if (seg_grid_const_enabled()) {
+      if (auto *arg = stmt->cast<ArgLoadStmt>()) {
+        if (!arg->is_ptr && arg->create_load && arg->arg_id.size() == 1 &&
+            is_integral(arg->ret_type))
+          return true;
+      }
+    }
+    return false;
   }
   for (int i = 0; i < n_op; i++) {
     auto op = stmt->operand(i);

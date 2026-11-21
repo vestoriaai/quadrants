@@ -93,6 +93,11 @@ static std::string get_codegen_env_fingerprint() {
       // the task entry block in SPIR-V codegen, so it changes the compiled
       // binary for an identical config.
       "QD_ADSTACK_META_LIFT",
+      // perf/seg-grid-const: scalar-int-arg range ends skip the global-tmp
+      // device roundtrip (prep serial task + volatile read-back), and
+      // constant-LHS scalar logical ops fold away the short-circuit alloca
+      // dance. Both change the compiled binary for an identical config.
+      "QD_SEG_GRID_CONST",
   };
   BinaryOutputSerializer serializer;
   serializer.initialize();

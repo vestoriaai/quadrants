@@ -34,6 +34,11 @@ CODEGEN_ENV_VARS = (
     # perf/adstack-meta-lift: lifts per-alloca AdStackMetadata loads to the
     # task entry block in SPIR-V codegen (compiled-binary change).
     "QD_ADSTACK_META_LIFT",
+    # perf/seg-grid-const: scalar-int-arg range ends skip the global-tmp
+    # device roundtrip (prep serial task + volatile read-back), and
+    # constant-LHS scalar logical ops fold away the short-circuit alloca
+    # dance (compiled-binary change).
+    "QD_SEG_GRID_CONST",
 )
 
 # Exact key names that do not feed codegen. Matched by full name rather than by prefix, so that config fields added
