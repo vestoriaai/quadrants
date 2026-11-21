@@ -3296,6 +3296,15 @@ void TaskCodeGenLLVM::visit(AdStackPopStmt *stmt) {
   builder->CreateStore(new_count, count_alloca);
 }
 
+// QD_ADSTACK_CHECK=1 probe gate (§一百一十九 foldfix): see visit(AdStackPushStmt).
+static bool ad_stack_force_check() {
+  static const bool v = [] {
+    const char *env = std::getenv("QD_ADSTACK_CHECK");
+    return env != nullptr && std::string(env) == "1";
+  }();
+  return v;
+}
+
 void TaskCodeGenLLVM::visit(AdStackPushStmt *stmt) {
   auto stack = stmt->stack->as<AdStackAllocaStmt>();
   // Autodiff-bootstrap const-init pushes (identified by the shared static-adstack analysis): keep the count_var
@@ -3325,10 +3334,13 @@ void TaskCodeGenLLVM::visit(AdStackPushStmt *stmt) {
     }
     return;
   }
-  if (compile_config.debug) {
+  if (compile_config.debug || ad_stack_force_check()) {
     // Debug build: route through the bounds-checking helper so any sizer bug surfaces as an overflow flag at sync. The
     // `max_size` load is only needed on this path.
-    ensure_ad_stack_metadata_llvm();
+    // QD_ADSTACK_CHECK=1 (probe; §一百一十九 foldfix): route RELEASE builds through the same bounds-checking
+    // helper, to census real production-code push overflows (the release inline path drops the check under the
+    // assumption that `determine_ad_stack_size` bounds every path - exactly the assumption under investigation
+    // for the flaky CPU OOB store incident).
     auto *i64ty = llvm::Type::getInt64Ty(*llvm_context);
     llvm::Value *stack_id_i64 = llvm::ConstantInt::get(i64ty, static_cast<uint64_t>(stack->stack_id));
     llvm::Value *max_size_addr = builder->CreateGEP(i64ty, ad_stack_max_sizes_ptr_llvm_, stack_id_i64);

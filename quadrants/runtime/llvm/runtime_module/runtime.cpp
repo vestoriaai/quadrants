@@ -675,6 +675,41 @@ i32 quadrants_assert_format_ctx(RuntimeContext *context,
                                 const char *format,
                                 int num_arguments,
                                 uint64 *arguments) {
+#if !ARCH_cuda && !ARCH_amdgpu
+  // QD_OOB_SOFT=1 (probe; §一百一十九 foldfix): log-and-continue mode for CPU bounds-check
+  // failures. Each distinct assert site (deduped by format-string identity, fixed-size table -
+  // no STL containers here: this TU is JIT-linked as bitcode and unresolved C++ symbols break
+  // every kernel that references the assert path) reports once via the runtime's host_printf,
+  // then returns 0 so the checked access proceeds. Used to census every OOB site across a full
+  // scenario without aborting at the first failure; fatal behavior unchanged when env unset.
+  static const bool oob_soft = [] {
+    const char *env = std::getenv("QD_OOB_SOFT");
+    return env != nullptr && env[0] == '1' && env[1] == 0;
+  }();
+  if (oob_soft && test == 0) {
+    static const char *seen[1024];
+    static int seen_n = 0;
+    bool first = true;
+    for (int i = 0; i < seen_n; i++) {
+      if (seen[i] == format) {
+        first = false;
+        break;
+      }
+    }
+    if (first && seen_n < 1024) {
+      seen[seen_n++] = format;
+    }
+    if (first) {
+      context->runtime->host_printf(
+          "[QD_OOB_SOFT] OOB continuing: fmt=%s idx=%d,%d,%d,%d,%d,%d,%d,%d\n", format,
+          num_arguments > 0 ? (int)arguments[0] : 0, num_arguments > 1 ? (int)arguments[1] : 0,
+          num_arguments > 2 ? (int)arguments[2] : 0, num_arguments > 3 ? (int)arguments[3] : 0,
+          num_arguments > 4 ? (int)arguments[4] : 0, num_arguments > 5 ? (int)arguments[5] : 0,
+          num_arguments > 6 ? (int)arguments[6] : 0, num_arguments > 7 ? (int)arguments[7] : 0);
+    }
+    return 0;
+  }
+#endif
   quadrants_assert_format(context->runtime, test, format, num_arguments, arguments);
 #if !ARCH_cuda && !ARCH_amdgpu
   if (enable_assert && test == 0) {
