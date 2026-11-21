@@ -792,6 +792,10 @@ void GfxRuntime::launch_kernel(KernelHandle handle, LaunchContextBuilder &host_c
       std::any_of(task_attribs.begin(), task_attribs.end(),
                   [](const spirv::TaskAttributes &t) { return !t.ad_stack.max_reducer_specs.empty(); });
   quadrants::lang::MaxReducerResultMap max_reducer_results;
+  // [P3⑤] Per-launch max-reducer ledger fields (zeroed here so launches without
+  // max-reducer tasks do not inherit the previous launch's counts in the trace).
+  last_max_reducer_cache_hits_ = 0;
+  last_max_reducer_gpu_dispatches_ = 0;
   if (any_max_reducer_task) {
     max_reducer_results = dispatch_max_reducers(host_ctx, args_buffer.get(), any_arrays, task_attribs,
                                                 qd_kernel->qd_kernel_attribs().name);
@@ -1476,12 +1480,37 @@ void GfxRuntime::launch_kernel(KernelHandle handle, LaunchContextBuilder &host_c
       n_cp += t.checkpoint_id >= 0 ? 1 : 0;
       n_lg += t.task_type == OffloadedTaskType::listgen ? 1 : 0;
     }
+    // [P3⑤] sz = publish outcome for THIS launch (0 none / 1 host-resolvable /
+    // 2 per-task cache hit / 3 sizer dispatched); mrH/mrD = max-reducer spec cache
+    // hits / GPU dispatch levels this launch. Lets the ledger distinguish a cheap
+    // cached publish from a real sizer round-trip (a mode=2 trace field alone says
+    // only that the kernel is ExternalTensorRead-bearing, not that the sizer ran).
     std::fprintf(stderr,
-                 "[QD_LAUNCH_TRACE] ch=%s id=%d k=%s tasks=%d ad=%d be=%d mr=%d cp=%d lg=%d ret=%d mode=%d us=%.1f\n",
+                 "[QD_LAUNCH_TRACE] ch=%s id=%d k=%s tasks=%d ad=%d be=%d mr=%d cp=%d lg=%d ret=%d mode=%d sz=%d "
+                 "mrH=%u mrD=%u us=%.1f\n",
                  replay_fast_armed ? "full-armed" : "full", handle.get_launch_id(),
                  qd_kernel->qd_kernel_attribs().name.c_str(), n_tasks, n_allocas, n_bound, n_mr, n_cp, n_lg,
-                 qd_kernel->get_ret_buffer_size() != 0 ? 1 : 0, last_adstack_publish_mode_, __lt_us());
+                 qd_kernel->get_ret_buffer_size() != 0 ? 1 : 0, last_adstack_publish_mode_,
+                 last_adstack_publish_outcome_, last_max_reducer_cache_hits_, last_max_reducer_gpu_dispatches_,
+                 __lt_us());
     std::fflush(stderr);
+    // [P3⑤] Cumulative sizer-infrastructure ledger, every 2000 full-path launches.
+    // Steady-state replayed workloads expect publish hit/miss ratios pinned after
+    // warm-up and stall-pair counts flat; growth in flight = genuine size drift.
+    static uint64_t n_sizer_stats_printed = 0;
+    if (++n_sizer_stats_printed % 2000 == 0) {
+      std::fprintf(stderr,
+                   "[QD_SIZER_STATS] publish[none/hostres/hit/sizer]=%llu/%llu/%llu/%llu mr_hit=%llu mr_dispatch=%llu "
+                   "stall_pairs=%llu\n",
+                   (unsigned long long)sizer_publish_outcome_counts_[0],
+                   (unsigned long long)sizer_publish_outcome_counts_[1],
+                   (unsigned long long)sizer_publish_outcome_counts_[2],
+                   (unsigned long long)sizer_publish_outcome_counts_[3],
+                   (unsigned long long)max_reducer_cache_hits_total_,
+                   (unsigned long long)max_reducer_gpu_dispatches_total_,
+                   (unsigned long long)sizer_gpu_stall_pairs_total_);
+      std::fflush(stderr);
+    }
   }
 }
 

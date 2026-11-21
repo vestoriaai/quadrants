@@ -206,6 +206,8 @@ std::vector<PerTaskAdStackRuntime> GfxRuntime::publish_adstack_metadata_spirv(
 
   if (adstack_task_indices.empty()) {
     last_adstack_publish_mode_ = 0;
+    last_adstack_publish_outcome_ = 0;
+    sizer_publish_outcome_counts_[0]++;
     return per_task_ad_stack;
   }
 
@@ -307,6 +309,8 @@ std::vector<PerTaskAdStackRuntime> GfxRuntime::publish_adstack_metadata_spirv(
     eval_per_task_metadata_on_host(adstack_task_indices, task_attribs, program_impl_->program, host_ctx,
                                    per_task_ad_stack, max_reducer_results);
     last_adstack_publish_mode_ = 1;
+    last_adstack_publish_outcome_ = 1;
+    sizer_publish_outcome_counts_[1]++;
     // [P3④ QD_LAUNCH_REPLAY_ADSTACK] Record per-task entries on the host-resolvable
     // branch too (same dep-set walk the sizer path uses below): the replay fast path's
     // per-launch validation then checks generation counters instead of re-running the
@@ -374,6 +378,13 @@ std::vector<PerTaskAdStackRuntime> GfxRuntime::publish_adstack_metadata_spirv(
       }
     }
     if (all_hit) {
+      // [P3⑤] Mode-2 per-task cache hit: the on-device sizer, its `flush() +
+      // wait_idle()` stall pair, and the blocking metadata readback are all elided.
+      // This is the steady-state outcome for every adstack kernel whose size-exprs
+      // read data that has not been written since the entry was recorded (the giant
+      // reverse kernels' model-topology row counts sit here for the whole run).
+      last_adstack_publish_outcome_ = 2;
+      sizer_publish_outcome_counts_[2]++;
       return per_task_ad_stack;
     }
     // Reset per-task strides clobbered by partial hits above; the GPU sizer pipeline below repopulates
@@ -385,6 +396,10 @@ std::vector<PerTaskAdStackRuntime> GfxRuntime::publish_adstack_metadata_spirv(
       per_task_ad_stack[ti].stride_int = task_attribs[ti].ad_stack.per_thread_stride_int_compile_time;
     }
   }
+  // [P3⑤] Mode-2 cache miss (or first-ever launch for a task): the on-device sizer
+  // pipeline below runs to completion for at least one task.
+  last_adstack_publish_outcome_ = 3;
+  sizer_publish_outcome_counts_[3]++;
 
   QD_ERROR_IF(!device_->get_caps().get(DeviceCapability::spirv_has_physical_storage_buffer) ||
                   !device_->get_caps().get(DeviceCapability::spirv_has_int64) ||
@@ -501,6 +516,7 @@ std::vector<PerTaskAdStackRuntime> GfxRuntime::publish_adstack_metadata_spirv(
   // `qd.sync()`.
   flush();
   device_->wait_idle();
+  sizer_gpu_stall_pairs_total_++;  // [P3⑤] sizer-miss GPU-host stall pair (see header ledger comment)
   auto [sizer_cmdlist, cmdlist_res] = device_->get_compute_stream()->new_command_list_unique();
   QD_ASSERT_INFO(cmdlist_res == RhiResult::success, "Failed to create adstack sizer cmdlist");
 

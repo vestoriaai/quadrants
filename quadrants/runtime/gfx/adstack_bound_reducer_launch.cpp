@@ -346,6 +346,7 @@ std::unordered_map<int, uint32_t> GfxRuntime::dispatch_adstack_bound_reducers(
   // ndarray contents on Apple Silicon and undercounts.
   flush();
   device_->wait_idle();
+  sizer_gpu_stall_pairs_total_++;  // [P3⑤] bound-reducer prelude GPU-host stall pair (sizer ledger)
 
   // Zero the counter slots through a fresh cmdlist (RHI does not expose a host-side fill on a host_read-only
   // allocation, and we want the clear ordered before the reducer dispatch). buffer_fill is the same primitive the

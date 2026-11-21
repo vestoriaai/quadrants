@@ -476,6 +476,31 @@ class QD_DLL_EXPORT GfxRuntime {
   // validation branch in `replay_adstack_metadata_matches`.
   int last_adstack_publish_mode_{0};
 
+  // [P3⑤ QD_LAUNCH_TRACE sizer ledger] Per-launch publish outcome plus cumulative
+  // counters for the sizer / max-reducer / bound-reducer cache machinery. Pure
+  // accounting: no launch-path behavior depends on these. Outcome codes refine
+  // `last_adstack_publish_mode_`: 0 = no adstack tasks; 1 = host-resolvable publish
+  // (host eval, no GPU round-trip); 2 = per-task metadata cache hit (the on-device
+  // sizer AND its `flush()+wait_idle()` pair are elided); 3 = cache miss -> the
+  // on-device sizer dispatched (GPU stall pair + submit_synced readback). The
+  // cumulative counters exist so a trace consumer can audit, per process, how many
+  // sizer / max-reducer GPU round-trips actually fired versus how many launches were
+  // served from cache -- the P3⑤ A0 dissection found the giant reverse kernels take
+  // outcome 2 on every steady-state launch (one outcome-3 dispatch per kernel per
+  // process), while a ledger that smeared the cold-start outcome-3 launches into
+  // per-launch averages had previously been misread as a recurring per-launch cost.
+  int last_adstack_publish_outcome_{0};
+  uint32_t last_max_reducer_cache_hits_{0};
+  uint32_t last_max_reducer_gpu_dispatches_{0};
+  uint64_t sizer_publish_outcome_counts_[4]{0, 0, 0, 0};
+  uint64_t max_reducer_cache_hits_total_{0};
+  uint64_t max_reducer_gpu_dispatches_total_{0};
+  // Number of `flush(); device_->wait_idle();` GPU-host stall pairs executed inside
+  // the adstack sizing infrastructure (sizer miss path, per max-reducer dispatch
+  // level, bound-reducer prelude). Steady-state replayed workloads should hold this
+  // at (one-time cold start) + (genuine size-drift events).
+  uint64_t sizer_gpu_stall_pairs_total_{0};
+
   // Per-task atomic-counter array (`uint[num_tasks_in_kernel]`) that the SPIR-V codegen `OpAtomicIAdd`s into at the
   // LCA-block claim site, slot `task_id_in_kernel`. Allocated lazily on first bind, grown lazily when a kernel with
   // more tasks than the current allocation lands, and zeroed exactly once per kernel-launch (gated on `i == 0` in the
