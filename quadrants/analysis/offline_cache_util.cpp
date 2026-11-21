@@ -89,6 +89,10 @@ static std::string get_codegen_env_fingerprint() {
       // perf/vec-selective (P2a): flips the whole family above per kernel
       // class, so it changes the compiled binary for an identical config.
       "QD_VEC_SELECTIVE",
+      // perf/adstack-meta-lift: moves the per-alloca AdStackMetadata loads to
+      // the task entry block in SPIR-V codegen, so it changes the compiled
+      // binary for an identical config.
+      "QD_ADSTACK_META_LIFT",
   };
   BinaryOutputSerializer serializer;
   serializer.initialize();

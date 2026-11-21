@@ -47,6 +47,16 @@ constexpr char kAdStackMetadataBufferName[] = "adstack_metadata_buffer";
 
 constexpr int kMaxNumThreadsGridStrideLoop = 65536 * 2;
 
+// perf/adstack-meta-lift: DEFAULT ON; QD_ADSTACK_META_LIFT=0 restores per-alloca-site
+// `(offset, max_size)` metadata emission bit-for-bit. Read fresh per TaskCodegen construction
+// (= per compiled task) so an env flip mid-process cannot leave later compiles on the stale arm;
+// the env is folded into both cache-key fingerprints (offline_cache_util.cpp +
+// config_hasher.py), so a shared cache dir never reuses a binary across arms.
+bool env_adstack_meta_lift_enabled() {
+  const char *env = std::getenv("QD_ADSTACK_META_LIFT");
+  return !(env != nullptr && std::string(env) == "0");
+}
+
 using BufferType = TaskAttributes::BufferType;
 using namespace detail;
 
@@ -332,6 +342,8 @@ TaskCodegen::TaskCodegen(const Params &params)
   // stale reads when a buffer is written and re-read within the same loop.
   // Marking buffer accesses as Volatile prevents this optimization.
   use_volatile_buffer_access_ = (arch_ == Arch::metal);
+  // perf/adstack-meta-lift: see the doc on `preload_ad_stack_metadata_entries`.
+  ad_stack_meta_lift_enabled_ = env_adstack_meta_lift_enabled();
 }
 
 void TaskCodegen::fill_snode_to_root() {
@@ -2541,6 +2553,13 @@ void TaskCodegen::visit(IfStmt *if_stmt) {
 }
 
 void TaskCodegen::visit(RangeForStmt *for_stmt) {
+  // perf/adstack-meta-lift: emit this loop's bucketed AdStackMetadata loads at the current
+  // insertion point = the loop's preheader (dominates the whole loop). Guard-replay loops of
+  // reverse-grad kernels carry their alloca sites in-body; without this the blanket-volatile
+  // metadata loads re-execute every iteration (see preload_ad_stack_metadata_entries). The
+  // vectorized-emit path below never carries adstacks (vec_analyze rejects them), so emitting
+  // before the try costs at most dead loads a fallback never adopts.
+  emit_ad_stack_meta_lift_bucket(for_stmt);
   // C2 (mujocoqd/spirv-vectorize): an innermost serial range loop with
   // provably stride-1 ndarray accesses is re-emitted as
   // [align-up scalar prologue] + [float4 vector main loop] + [scalar
@@ -4017,6 +4036,10 @@ bool TaskCodegen::vec_analyze(RangeForStmt *for_stmt, std::vector<VecMemGroup> *
 }
 
 void TaskCodegen::visit(WhileStmt *stmt) {
+  // perf/adstack-meta-lift: this loop's bucketed AdStackMetadata loads at the preheader (the
+  // current insertion point, before the OpBranch into the loop head) - see
+  // preload_ad_stack_metadata_entries.
+  emit_ad_stack_meta_lift_bucket(stmt);
   spirv::Label head_label = ir_->new_label();
   spirv::Label body_label = ir_->new_label();
   spirv::Label continue_label = ir_->new_label();
@@ -4124,6 +4147,7 @@ void TaskCodegen::generate_serial_kernel(OffloadedStmt *stmt) {
   // every push site and the task-end read. See `ensure_any_overflow_signal_var` doc for details.
   ensure_any_overflow_signal_var();
   preload_ad_stack_metadata_strides();
+  preload_ad_stack_metadata_entries();
   spirv::Value cond = ir_->eq(ir_->get_global_invocation_id(0),
                               ir_->uint_immediate_number(ir_->u32_type(), 0));  // if (gl_GlobalInvocationID.x > 0)
   spirv::Label then_label = ir_->new_label();
@@ -4179,6 +4203,7 @@ void TaskCodegen::generate_range_for_kernel(OffloadedStmt *stmt) {
   ir_->start_function(kernel_function_);
   ensure_any_overflow_signal_var();
   preload_ad_stack_metadata_strides();
+  preload_ad_stack_metadata_entries();
   const std::string total_elems_name("total_elems");
   spirv::Value total_elems;
   spirv::Value begin_expr_value;
@@ -4439,6 +4464,7 @@ void TaskCodegen::generate_struct_for_kernel(OffloadedStmt *stmt) {
   ir_->start_function(kernel_function_);
   ensure_any_overflow_signal_var();
   preload_ad_stack_metadata_strides();
+  preload_ad_stack_metadata_entries();
 
   auto listgen_buffer = get_buffer_value(BufferType::ListGen, PrimitiveType::u32);
   auto listgen_count_ptr = ir_->struct_array_access(ir_->u32_type(), listgen_buffer, ir_->const_i32_zero_);
@@ -4896,6 +4922,129 @@ void TaskCodegen::preload_ad_stack_metadata_strides() {
   get_ad_stack_metadata_stride_int();
 }
 
+// perf/adstack-meta-lift (QD_ADSTACK_META_LIFT): pre-scan the task body in the exact IR order
+// `visit(AdStackAllocaStmt)` will see (Block statements in order; IfStmt true-then-false;
+// Range/Struct/While bodies), accept exactly the visitor's alloca type set (vector slot OR
+// f32/i32/u1), and bucket each accepted alloca under its OUTERMOST enclosing loop statement
+// (nullptr bucket = no loop ancestor = task entry). Bucket loads are emitted by
+// `emit_ad_stack_meta_lift_bucket` at the loop's preheader (visitor entry of the loop statement)
+// or at the task entry, so every later `visit(AdStackAllocaStmt)` adopts the preheader-cached SSA
+// ids (which dominate all use sites by construction) instead of emitting the loads at the alloca's
+// IR position - which in reverse-grad kernels sits inside the guard-replay loops: there the
+// blanket-volatile metadata buffer (metal) re-reads device memory on every iteration for
+// dispatch-constant values (~2240 loads / world / launch on kinematics_tree reverse, §一百一十六).
+// The buffer is immutable during the main kernel (host-published per launch; the on-device sizer
+// runs on its own `submit_synced` cmdlist before the main kernel is recorded), so the lifted
+// loads read identical values - numerics are bitwise unchanged, only the load count drops.
+//
+// Fail-safes: (1) the scan-accepted set is a subset of the visitor-accepted set (identical
+// predicate), so scan-assigned metadata indices are always in bounds; (2) `visit(AdStackAllocaStmt)`
+// adopts a preloaded entry only when the stmt is found, its bucket was actually emitted
+// (`offset_val.id != 0`), and the scan-assigned stack_id matches the visitor's own - any drift
+// (container kinds the scan misses, order divergence) falls back to site-local
+// `ensure_ad_stack_metadata_loaded`; orphaned loads stay dead code the backend discards.
+void TaskCodegen::preload_ad_stack_metadata_entries() {
+  if (!ad_stack_meta_lift_enabled_ || num_ad_stacks_ == 0) {
+    return;
+  }
+  uint32_t scan_stack_id = 0;
+  std::vector<const Stmt *> loop_stack;
+  std::function<void(IRNode *)> scan = [&](IRNode *node) {
+    if (auto *blk = dynamic_cast<Block *>(node)) {
+      for (auto &s : blk->statements) {
+        scan(s.get());
+      }
+    } else if (auto *alloca = dynamic_cast<AdStackAllocaStmt *>(node)) {
+      // Mirror visit(AdStackAllocaStmt)'s accepted-type dispatch exactly. Unsupported dtypes would
+      // QD_ERROR in the visitor; the scan simply skips them so the entry-load count can never
+      // exceed the count the visitor will actually allocate metadata indices for.
+      const bool vec_slot = is_vector_adstack_slot_dtype(alloca->ret_type);
+      const bool scalar_ok = alloca->ret_type == PrimitiveType::f32 ||
+                             alloca->ret_type == PrimitiveType::i32 || alloca->ret_type == PrimitiveType::u1;
+      if (vec_slot || scalar_ok) {
+        // stack_id numbering must count EVERY visitor-accepted alloca in pre-order (root ones
+        // included) or every later id shifts and the visitor's cross-check rejects them all.
+        const uint32_t my_scan_stack_id = scan_stack_id++;
+        // Root-level allocas (no IR loop ancestor) keep site-local emission: their loads already
+        // execute once per thread (the codegen grid-stride wrapper iterates ~once per thread), so
+        // lifting buys nothing and only extends live ranges - measured +33% ktime on
+        // next_activation reverse (282 root allocas) when lifted unconditionally. Allocas inside
+        // at least one IR loop (guard-replay loops) are the dynamic-amplification case the lift
+        // targets.
+        if (loop_stack.empty()) {
+          return;
+        }
+        AdStackMetaLiftVals vals;
+        vals.scan_stack_id = my_scan_stack_id;
+        ad_stack_meta_lift_vals_[alloca] = vals;
+        ad_stack_meta_lift_buckets_[loop_stack.front()].push_back(alloca);
+      }
+    } else if (auto *if_stmt = dynamic_cast<IfStmt *>(node)) {
+      if (if_stmt->true_statements)
+        scan(if_stmt->true_statements.get());
+      if (if_stmt->false_statements)
+        scan(if_stmt->false_statements.get());
+    } else if (auto *range_for = dynamic_cast<RangeForStmt *>(node)) {
+      loop_stack.push_back(range_for);
+      scan(range_for->body.get());
+      loop_stack.pop_back();
+    } else if (auto *struct_for = dynamic_cast<StructForStmt *>(node)) {
+      loop_stack.push_back(struct_for);
+      scan(struct_for->body.get());
+      loop_stack.pop_back();
+    } else if (auto *while_stmt = dynamic_cast<WhileStmt *>(node)) {
+      loop_stack.push_back(while_stmt);
+      scan(while_stmt->body.get());
+      loop_stack.pop_back();
+    }
+  };
+  scan(task_ir_->body.get());
+}
+
+// Emit the metadata load pair (+ derived adjoint offset) for every alloca bucketed under
+// `loop_stmt` at the CURRENT insertion point. Callers place the insertion point at a loop
+// statement's visitor entry - i.e. the loop's preheader - so the emitted ids dominate every use
+// site of the bucket. Safe to call twice for the same bucket (second call is a no-op). Root
+// allocas are never bucketed (site-local; see the scan above).
+void TaskCodegen::emit_ad_stack_meta_lift_bucket(const Stmt *loop_stmt) {
+  if (!ad_stack_meta_lift_enabled_) {
+    return;
+  }
+  auto bucket_it = ad_stack_meta_lift_buckets_.find(loop_stmt);
+  if (bucket_it == ad_stack_meta_lift_buckets_.end()) {
+    return;
+  }
+  spirv::Value buf = get_ad_stack_metadata_buffer();
+  for (const AdStackAllocaStmt *alloca : bucket_it->second) {
+    AdStackMetaLiftVals &vals = ad_stack_meta_lift_vals_[alloca];
+    if (vals.offset_val.id != 0) {
+      continue;  // already emitted (duplicate visitor entry / re-walked loop)
+    }
+    const uint32_t stack_id = vals.scan_stack_id;
+    const uint32_t header = 2;  // slots 0, 1 are the two strides
+    spirv::Value off_idx = ir_->uint_immediate_number(ir_->i32_type(), header + 2u * stack_id);
+    spirv::Value max_idx = ir_->uint_immediate_number(ir_->i32_type(), header + 2u * stack_id + 1);
+    spirv::Value off_ptr = ir_->struct_array_access(ir_->u32_type(), buf, off_idx);
+    spirv::Value max_ptr = ir_->struct_array_access(ir_->u32_type(), buf, max_idx);
+    vals.offset_val = ir_->load_variable(off_ptr, ir_->u32_type());
+    vals.max_size_val = ir_->load_variable(max_ptr, ir_->u32_type());
+    // Adjacent-offset derivation identical to ensure_ad_stack_metadata_loaded: float-heap slots
+    // only; vector slots advance the adjoint half by max_size * padded slot width.
+    const bool vec_slot = is_vector_adstack_slot_dtype(alloca->ret_type);
+    const bool is_float_heap = vec_slot || alloca->ret_type == PrimitiveType::f32;
+    if (is_float_heap) {
+      if (vec_slot) {
+        vals.adjoint_offset_val =
+            ir_->add(vals.offset_val, ir_->mul(vals.max_size_val,
+                                               ir_->uint_immediate_number(
+                                                   ir_->u32_type(), vec_slot_padded_width(alloca->ret_type))));
+      } else {
+        vals.adjoint_offset_val = ir_->add(vals.offset_val, vals.max_size_val);
+      }
+    }
+  }
+}
+
 spirv::Value TaskCodegen::get_ad_stack_heap_thread_base_float() {
   // `row_id * per_thread_stride`. `row_id` is loaded fresh at every call from the Function-scope
   // `ad_stack_row_id_var_float_` (declared at the first alloca visit, written at the float Lowest Common Ancestor (LCA)
@@ -5195,6 +5344,25 @@ void TaskCodegen::visit(AdStackAllocaStmt *stmt) {
   // body and reuse them from the backward body, which `spirv-val` rejects and strict drivers (MoltenVK, Adreno)
   // refuse at pipeline creation. Eager emission mirrors the existing discipline for
   // `get_ad_stack_heap_thread_base_{float,int}()` at the same site.
+  //
+  // perf/adstack-meta-lift (QD_ADSTACK_META_LIFT): when the pre-scan bucketed exactly this stmt
+  // AND its bucket was emitted (preheader / task entry, which dominates every use site, so the
+  // 2.16 discipline holds a fortiori) AND the scan-assigned stack_id matches this visitor's own,
+  // adopt the preloaded ids instead - the loads stop re-executing on every guard-replay loop
+  // iteration (values are dispatch-constant; see preload_ad_stack_metadata_entries). Any miss
+  // falls through to the site-local emission above, so correctness never depends on the scan.
+  if (ad_stack_meta_lift_enabled_) {
+    auto it = ad_stack_meta_lift_vals_.find(stmt);
+    if (it != ad_stack_meta_lift_vals_.end() && it->second.offset_val.id != 0 &&
+        it->second.scan_stack_id == info.stack_id) {
+      info.offset_val = it->second.offset_val;
+      info.max_size_val = it->second.max_size_val;
+      info.adjoint_offset_val = it->second.adjoint_offset_val;
+      task_attribs_.ad_stack.allocas.push_back(std::move(attribs));
+      ad_stacks_[stmt] = info;
+      return;
+    }
+  }
   ensure_ad_stack_metadata_loaded(info);
   task_attribs_.ad_stack.allocas.push_back(std::move(attribs));
   ad_stacks_[stmt] = info;

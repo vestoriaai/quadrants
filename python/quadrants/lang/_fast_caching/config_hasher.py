@@ -31,6 +31,9 @@ CODEGEN_ENV_VARS = (
     # perf/vec-selective (P2a): re-interprets the family above per kernel
     # class, so it changes compiled binaries for an identical config.
     "QD_VEC_SELECTIVE",
+    # perf/adstack-meta-lift: lifts per-alloca AdStackMetadata loads to the
+    # task entry block in SPIR-V codegen (compiled-binary change).
+    "QD_ADSTACK_META_LIFT",
 )
 
 # Exact key names that do not feed codegen. Matched by full name rather than by prefix, so that config fields added

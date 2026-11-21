@@ -481,6 +481,51 @@ class TaskCodegen : public IRVisitor {
   spirv::Value get_ad_stack_metadata_stride_int();
   void preload_ad_stack_metadata_strides();
   void ensure_ad_stack_metadata_loaded(AdStackSpirv &info);
+  // perf/adstack-meta-lift (QD_ADSTACK_META_LIFT, default ON): for every AdStackAllocaStmt that
+  // lives inside at least one IR loop, emit its `(offset, max_size)` metadata load pair at the
+  // preheader of the alloca's OUTERMOST enclosing loop instead of at the alloca's IR position, so
+  // `visit(AdStackAllocaStmt)` reuses the preheader-cached SSA ids. In reverse-grad kernels the
+  // guard-replay loops carry the alloca sites in their bodies, and the AdStackMetadata buffer
+  // keeps the metal blanket-volatile decoration (MoltenVK LICM workaround, see `load_buffer`'s A5
+  // note) - so every loop iteration re-reads device memory for values that are constant for the
+  // whole dispatch. House profile (docs ledger §一百一十六): kinematics_tree reverse spends ~12%
+  // of its 3.34ms/cycle on exactly these constant-index volatile reloads (2240 loads / world /
+  // launch). Safety: the metadata buffer is immutable during the main kernel - host-published per
+  // launch (`publish_adstack_metadata` / copy_h2d) and the only device-side writer is the
+  // on-device sizer shader, which runs on its own `submit_synced` cmdlist before the main kernel
+  // is recorded (runtime/gfx/adstack_sizer_launch.cpp). Lifting changes only the load count,
+  // never the loaded values: numerics stay bitwise identical, and QD_ADSTACK_META_LIFT=0 restores
+  // site-local emission bit-for-bit (env is in both cache-key fingerprints, see
+  // get_codegen_env_fingerprint / CODEGEN_ENV_VARS).
+  //
+  // Root allocas (no IR loop ancestor) are deliberately NOT lifted: their site-local loads
+  // already execute once per thread (the codegen grid-stride wrapper iterates ~once per thread),
+  // so lifting buys nothing and only extends live ranges - an unconditional entry lift measured
+  // +33% ktime on next_activation reverse (282 root metadata words all live from entry ->
+  // register-pressure spills), offsetting the kinematics win. Preheader bucketing keeps each
+  // loop's metadata live only across that loop.
+  void preload_ad_stack_metadata_entries();
+  // Emit the lifted metadata loads bucketed under `loop_stmt` (an IR loop statement whose body
+  // contains the bucket's allocas). Called from the loop statement visitors
+  // (`visit(RangeForStmt)` / `visit(WhileStmt)`) at visitor entry - the current insertion point is
+  // then the loop's preheader, which dominates the whole loop.
+  void emit_ad_stack_meta_lift_bucket(const Stmt *loop_stmt);
+  struct AdStackMetaLiftVals {
+    // SPIR-V ids of the emitted loads; `offset_val.id == 0` marks "bucket never emitted" (loop
+    // container the scan descended into but codegen never visits) - `visit(AdStackAllocaStmt)`
+    // then falls back to site-local emission.
+    spirv::Value offset_val;
+    spirv::Value max_size_val;
+    spirv::Value adjoint_offset_val;
+    // stack_id the pre-scan assigned (IR pre-order over the visitor-accepted type set). The
+    // visitor cross-checks it against its own id; drift -> site-local fallback. The metadata
+    // buffer index (2 + 2*stack_id) derived from the scan id is always in bounds because the
+    // scan-accepted set is a subset of the visitor-accepted set.
+    uint32_t scan_stack_id{0};
+  };
+  std::unordered_map<const Stmt *, AdStackMetaLiftVals> ad_stack_meta_lift_vals_;
+  std::unordered_map<const Stmt *, std::vector<const AdStackAllocaStmt *>> ad_stack_meta_lift_buckets_;
+  bool ad_stack_meta_lift_enabled_{false};
   // Lazy-allocate the per-task overflow-signal accumulator at the function entry block. See the member
   // doc on `any_overflow_signal_var_` for the design rationale.
   spirv::Value ensure_any_overflow_signal_var();
