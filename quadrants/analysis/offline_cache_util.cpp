@@ -99,6 +99,11 @@ static std::string get_codegen_env_fingerprint() {
       // const-LHS logical fold split off after the flaky CPU-side OOB store
       // incident; controls the fold independently of the demote.
       "QD_LOGIC_FOLD",
+      // §一百二十二 adfix: saturating adstack push bound check on the release
+      // inline push (LLVM) and the SPIR-V push/pop. Changes the compiled
+      // kernel on both backends; =0 restores the unguarded instruction
+      // sequence.
+      "QD_ADSTACK_GUARD",
   };
   BinaryOutputSerializer serializer;
   serializer.initialize();

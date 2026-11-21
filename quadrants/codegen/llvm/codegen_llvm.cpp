@@ -67,6 +67,10 @@ FunctionCreationGuard::~FunctionCreationGuard() {
     mb->builder->CreateBr(final);
   }
   mb->builder->SetInsertPoint(final);
+  // QD_ADSTACK_GUARD (§一百二十二 adfix): the guarded pushes ran INSIDE this nested body function, so the
+  // per-thread drop-flag alloca lives here - emit the single conditional overflow signal before this function's
+  // ret (the task-level finalize runs on the OUTER wrapper and cannot reference this alloca).
+  mb->emit_ad_stack_guard_task_end_signal();
   mb->builder->CreateRetVoid();
   mb->returned = false;
 
@@ -148,6 +152,40 @@ CodeGenStmtGuard make_while_after_loop_guard(TaskCodeGenLLVM *cg) {
 }  // namespace
 
 // TaskCodeGenLLVM
+
+// QD_ADSTACK_CHECK=1 probe gate (§一百一十九 foldfix, fidelity fixed §一百二十二 adfix): when set, EVERY adstack op
+// (alloca init incl. the lazy-float LCA-block init / push / pop / load-top / load-top-adj / acc-adjoint) routes
+// through the bounds-checking runtime helpers, exactly like a debug build, so the pinned-host overflow flag measures
+// a faithful execution. The original probe gated only the push: in a release build the alloca still zeroed the count
+// ALLOCA (register) while stack_push incremented the heap u64 header - which nothing initialized or decremented - so
+// the header grew monotonically across loop iterations and manufactured "Adstack overflow" on kernels whose real
+// per-iteration depth is small (census offenders _next_time/_next_position had analyzer bounds [3,3,...] matching a
+// correct per-iteration reset; the "underestimation" evidence in §一百二十二 was this artifact).
+static bool ad_stack_force_check() {
+  static const bool v = [] {
+    const char *env = std::getenv("QD_ADSTACK_CHECK");
+    return env != nullptr && std::string(env) == "1";
+  }();
+  return v;
+}
+
+// QD_ADSTACK_GUARD (§一百二十二 adfix, default ON; =0 restores the unguarded release push bit-for-bit): saturating
+// push bound check on the RELEASE inline path. The release push used to store the slot at
+// `base + 8 + count * entry_size` with no `count < max_size` comparison under the assumption that
+// `determine_ad_stack_size` bounds every path; any under-bound (analyzer gap, cross-offload accumulation, cached
+// stale sizing) then wrote past the stack's span into neighbouring per-thread stacks. The guard clamps the slot
+// index to `min(count, max_size - 1)` and saturates the count at `max_size` (both via select, branch-free), so an
+// overflow drops the pushed value instead of corrupting memory. `max_size` comes from the same per-launch metadata
+// array the bounds-checked path reads; LICM hoists the load out of enclosing loops. Part of the compile cache-key
+// env fingerprint (see offline_cache_util.cpp) because it changes the compiled kernel.
+static bool ad_stack_guard_enabled() {
+  static const bool v = [] {
+    const char *env = std::getenv("QD_ADSTACK_GUARD");
+    return !(env != nullptr && std::string(env) == "0");
+  }();
+  return v;
+}
+
 void TaskCodeGenLLVM::visit(Block *stmt_list) {
   // Float-heap lazy row claim at the IR-level Lowest Common Ancestor (LCA) of every f32 push / load-top site. Mirrors
   // the SPIR-V codegen's `visit(Block *)` pivot. Active only when the shared static analysis captured a gating
@@ -159,12 +197,15 @@ void TaskCodeGenLLVM::visit(Block *stmt_list) {
   if (ad_stack_static_bound_expr_.has_value() && ad_stack_lca_block_float_ir_ != nullptr &&
       stmt_list == ad_stack_lca_block_float_ir_) {
     emit_ad_stack_row_claim_llvm();
-    if (compile_config.debug) {
-      // Debug build: route the heap-header `stack_init` (writes the u64 count word at offset 0) through the
-      // freshly-claimed row so the first `stack_push` reads count = 0. The alloca-site path skipped this call
-      // intentionally - at that IR position `row_id_var` was still its UINT32_MAX entry-block init, so
-      // `get_ad_stack_base_llvm(stack)` would have addressed off the heap. Now that the LCA-block atomic-rmw has stored
-      // the per-thread row id we can safely materialise the per-stack base and zero its header.
+    if (compile_config.debug || ad_stack_force_check()) {
+      // Debug build (and the QD_ADSTACK_CHECK probe, §一百二十二 adfix fidelity): route the heap-header
+      // `stack_init` (writes the u64 count word at offset 0) through the freshly-claimed row so the first
+      // `stack_push` reads count = 0. The alloca-site path skipped this call intentionally - at that IR position
+      // `row_id_var` was still its UINT32_MAX entry-block init, so `get_ad_stack_base_llvm(stack)` would have
+      // addressed off the heap. Now that the LCA-block atomic-rmw has stored the per-thread row id we can safely
+      // materialise the per-stack base and zero its header. Without the probe in this gate, check-gated pushes
+      // onto lazy-float stacks increment heap headers that nothing ever zeroes - a manufactured overflow the
+      // debug build (which this probe mirrors) does not have.
       for (AdStackAllocaStmt *lazy_stmt : ad_stack_lazy_float_allocas_) {
         call("stack_init", get_ad_stack_base_llvm(lazy_stmt));
       }
@@ -2258,6 +2299,7 @@ std::string TaskCodeGenLLVM::init_offloaded_task_function(OffloadedStmt *stmt, s
   ad_stack_max_sizes_ptr_llvm_ = nullptr;
   ad_stack_count_alloca_llvm_.clear();
   ad_stack_row_id_var_float_llvm_ = nullptr;
+  ad_stack_guard_drop_flag_llvm_ = nullptr;
   ad_stack_bootstrap_pushes_.clear();
   ad_stack_lazy_float_allocas_.clear();
   ad_stack_static_bound_expr_.reset();
@@ -2459,6 +2501,34 @@ std::string TaskCodeGenLLVM::init_offloaded_task_function(OffloadedStmt *stmt, s
 // Note: `TaskCodeGenLLVM::emit_checkpoint_gate_prologue(int cp_id)` lives in `codegen_llvm_checkpoint.cpp` (same
 // translation-unit-split pattern as `codegen_llvm_quant.cpp`).
 
+// QD_ADSTACK_GUARD (§一百二十二 adfix): single emission of the release-form overflow signal at the end of the
+// function that owns the drop-flag alloca (the nested CPU parallel body function via ~FunctionCreationGuard, or
+// the task function itself via finalize_offloaded_task_function). A set flag means at least one push saturated,
+// so raise through the same pinned-host plumbing `stack_push` uses (`stack_push_guard_overflow`) - making the
+// guard a production-form DETECTOR (the QD_ADSTACK_CHECK probe mirrors the debug build's heap-header counting,
+// which is a different semantics on lazy-float stacks and cannot stand in for release counting). Idempotent:
+// clears the member so exactly one emission happens per flag.
+void TaskCodeGenLLVM::emit_ad_stack_guard_task_end_signal() {
+  if (ad_stack_guard_drop_flag_llvm_ == nullptr || !ad_stack_guard_enabled()) {
+    return;
+  }
+  auto *i1ty = llvm::Type::getInt1Ty(*llvm_context);
+  auto *i64ty = llvm::Type::getInt64Ty(*llvm_context);
+  llvm::Value *dropped = builder->CreateLoad(i1ty, ad_stack_guard_drop_flag_llvm_);
+  llvm::BasicBlock *signal_bb =
+      llvm::BasicBlock::Create(*llvm_context, "adstack_guard_signal", final_block->getParent());
+  llvm::BasicBlock *ret_bb =
+      llvm::BasicBlock::Create(*llvm_context, "adstack_guard_ret", final_block->getParent());
+  builder->CreateCondBr(dropped, signal_bb, ret_bb);
+  builder->SetInsertPoint(signal_bb);
+  llvm::Value *registry_id_const = llvm::ConstantInt::get(
+      i64ty, current_task != nullptr ? static_cast<uint64_t>(current_task->ad_stack.registry_id) : 0u);
+  call("stack_push_guard_overflow", get_runtime(), registry_id_const);
+  builder->CreateBr(ret_bb);
+  builder->SetInsertPoint(ret_bb);
+  ad_stack_guard_drop_flag_llvm_ = nullptr;
+}
+
 void TaskCodeGenLLVM::finalize_offloaded_task_function() {
   if (!returned) {
     builder->CreateBr(final_block);
@@ -2466,6 +2536,7 @@ void TaskCodeGenLLVM::finalize_offloaded_task_function() {
     returned = false;
   }
   builder->SetInsertPoint(final_block);
+  emit_ad_stack_guard_task_end_signal();
   builder->CreateRetVoid();
 
   // Propagate per-thread adstack stride into the OffloadedTask so the host-side kernel launcher can
@@ -3091,6 +3162,23 @@ llvm::Value *TaskCodeGenLLVM::ensure_ad_stack_count_alloca_llvm(const AdStackAll
   return count_alloca;
 }
 
+// QD_ADSTACK_GUARD (§一百二十二 adfix): per-task i1 "any push saturated" accumulator, entry-block alloca so
+// `mem2reg` promotes it to SSA across the guarded push sites. Read once at task finalize to emit a single
+// conditional overflow signal (see finalize_offloaded_task_function).
+llvm::Value *TaskCodeGenLLVM::ensure_ad_stack_guard_drop_flag_llvm() {
+  if (ad_stack_guard_drop_flag_llvm_ != nullptr) {
+    return ad_stack_guard_drop_flag_llvm_;
+  }
+  llvm::IRBuilderBase::InsertPointGuard guard(*builder);
+  builder->SetInsertPoint(entry_block, entry_block->getFirstInsertionPt());
+  auto *i1ty = llvm::Type::getInt1Ty(*llvm_context);
+  llvm::Value *flag_alloca = builder->CreateAlloca(i1ty);
+  builder->CreateStore(llvm::ConstantInt::getFalse(*llvm_context), flag_alloca);
+  ad_stack_guard_drop_flag_llvm_ = flag_alloca;
+  return flag_alloca;
+}
+
+
 // True if the sizer has resolved this stack to a compile-time `max_size == 1` (a single-slot snapshot whose count
 // is provably either 0 or 1 at every program point). The Const SizeExpr check rejects placeholder cases where
 // `determine_ad_stack_size` set `max_size = 1` because the symbolic bound is non-Const and the runtime evaluates
@@ -3196,7 +3284,7 @@ void TaskCodeGenLLVM::visit(AdStackAllocaStmt *stmt) {
                         is_vector_adstack_slot_dtype(stmt->dt);
   if (is_float && ad_stack_static_bound_expr_.has_value()) {
     ad_stack_lazy_float_allocas_.insert(stmt);
-    if (compile_config.debug) {
+    if (compile_config.debug || ad_stack_force_check()) {
       // Skip the `stack_init` call here when the alloca lives ABOVE the LCA block: `get_ad_stack_base_llvm(stmt)` would
       // emit `heap_float + row_id_var * stride_float + offset` while `row_id_var` is still its entry-block UINT32_MAX
       // init at this IR position (the LCA-block atomic-rmw row claim runs strictly later, after the gate IfStmt is
@@ -3255,7 +3343,11 @@ void TaskCodeGenLLVM::visit(AdStackAllocaStmt *stmt) {
   llvm::Value *total_offset = builder->CreateAdd(slice_offset, offset);
   llvm::Value *stack_ptr = builder->CreateGEP(i8ty, heap_base, total_offset);
   llvm_val[stmt] = stack_ptr;
-  if (compile_config.debug) {
+  if (compile_config.debug || ad_stack_force_check()) {
+    // QD_ADSTACK_CHECK fidelity (§一百二十二 adfix): zero the heap u64 count header as well. Without this, a
+    // check-gated push increments a header that no alloca-path store ever reset (the release path below writes the
+    // count ALLOCA, not the header), so the header accumulates across loop iterations and the probe manufactures
+    // overflows on kernels whose real depth is per-iteration-reset and small.
     call("stack_init", llvm_val[stmt]);
     return;
   }
@@ -3275,7 +3367,9 @@ void TaskCodeGenLLVM::visit(AdStackAllocaStmt *stmt) {
 }
 
 void TaskCodeGenLLVM::visit(AdStackPopStmt *stmt) {
-  if (compile_config.debug) {
+  if (compile_config.debug || ad_stack_force_check()) {
+    // QD_ADSTACK_CHECK fidelity (§一百二十二 adfix): pop through the helper too, so the heap u64 header the
+    // check-gated push increments is actually decremented by the matching pops (release pops the count alloca).
     call("stack_pop", get_ad_stack_base_llvm(stmt->stack->as<AdStackAllocaStmt>()));
     return;
   }
@@ -3294,15 +3388,6 @@ void TaskCodeGenLLVM::visit(AdStackPopStmt *stmt) {
   llvm::Value *positive = builder->CreateICmpUGT(count, zero);
   llvm::Value *new_count = builder->CreateSelect(positive, count_minus_one, zero);
   builder->CreateStore(new_count, count_alloca);
-}
-
-// QD_ADSTACK_CHECK=1 probe gate (§一百一十九 foldfix): see visit(AdStackPushStmt).
-static bool ad_stack_force_check() {
-  static const bool v = [] {
-    const char *env = std::getenv("QD_ADSTACK_CHECK");
-    return env != nullptr && std::string(env) == "1";
-  }();
-  return v;
 }
 
 void TaskCodeGenLLVM::visit(AdStackPushStmt *stmt) {
@@ -3330,6 +3415,16 @@ void TaskCodeGenLLVM::visit(AdStackPushStmt *stmt) {
       llvm::Value *count_alloca = ensure_ad_stack_count_alloca_llvm(stack);
       llvm::Value *old_count = builder->CreateLoad(i64ty, count_alloca);
       llvm::Value *new_count = builder->CreateAdd(old_count, llvm::ConstantInt::get(i64ty, 1));
+      if (ad_stack_guard_enabled()) {
+        // QD_ADSTACK_GUARD: saturate the bootstrap count too, so no codegen shape can walk the count past max_size
+        // (the matching reverse pop clamps at 0, so a saturated pair still balances).
+        ensure_ad_stack_metadata_llvm();
+        llvm::Value *stack_id_i64 = llvm::ConstantInt::get(i64ty, static_cast<uint64_t>(stack->stack_id));
+        llvm::Value *max_size_addr = builder->CreateGEP(i64ty, ad_stack_max_sizes_ptr_llvm_, stack_id_i64);
+        llvm::Value *max_size = builder->CreateLoad(i64ty, max_size_addr);
+        llvm::Value *in_bounds = builder->CreateICmpULT(old_count, max_size);
+        new_count = builder->CreateSelect(in_bounds, new_count, old_count);
+      }
       builder->CreateStore(new_count, count_alloca);
     }
     return;
@@ -3358,10 +3453,15 @@ void TaskCodeGenLLVM::visit(AdStackPushStmt *stmt) {
   }
   // Release build, multi-slot: emit the push as inline IR against the per-stack count alloca. After `mem2reg` promotes
   // the alloca to SSA, `GVN` folds the chain of `count++` across consecutive unrolled pushes; the only surviving memory
-  // traffic in the unrolled body is the slot stores themselves. The runtime overflow check is dropped on this path
-  // because `determine_ad_stack_size` produces a valid upper bound on per-thread push count along every execution path
-  // (any unresolved stack is a hard compile error), so the `n + 1 > max_num_elements` guard inside `stack_push` is dead
-  // in correct compilations. Single-slot stacks below skip the count alloca entirely - slot is fixed at offset 8.
+  // traffic in the unrolled body is the slot stores themselves. QD_ADSTACK_GUARD (default ON, §一百二十二 adfix): the
+  // historical assumption that `determine_ad_stack_size` bounds every path was falsified as a class (analyzer gaps /
+  // cross-offload accumulation shapes), and an under-bound made this inline store write past the stack's span into
+  // neighbouring per-thread adstacks - the silent data-corruption vector behind the flaky CPU OOB store incident. The
+  // guard clamps the slot index to `min(count, max_size - 1)` and saturates the count (`count < max ? count + 1 :
+  // count`), branch-free via select; on a legal kernel the compare is provably true and the emitted value chain is
+  // unchanged (the slot store address and the count are bit-identical when `count < max_size`). QD_ADSTACK_GUARD=0
+  // restores the exact unguarded instruction sequence. Single-slot stacks below skip the count alloca entirely - slot
+  // is fixed at offset 8, so no guard is needed (capacity 1 is compile-time proven).
   llvm::Value *primal_ptr;
   if (is_compile_time_single_slot(stack)) {
     primal_ptr = emit_ad_stack_single_slot_ptr(stack, /*adjoint_offset_bytes=*/0);
@@ -3370,14 +3470,37 @@ void TaskCodeGenLLVM::visit(AdStackPushStmt *stmt) {
     auto *i8ty = llvm::Type::getInt8Ty(*llvm_context);
     llvm::Value *count_alloca = ensure_ad_stack_count_alloca_llvm(stack);
     llvm::Value *old_count = builder->CreateLoad(i64ty, count_alloca);
+    llvm::Value *store_idx = old_count;
     llvm::Value *new_count = builder->CreateAdd(old_count, llvm::ConstantInt::get(i64ty, 1));
+    if (ad_stack_guard_enabled()) {
+      ensure_ad_stack_metadata_llvm();
+      llvm::Value *stack_id_i64 = llvm::ConstantInt::get(i64ty, static_cast<uint64_t>(stack->stack_id));
+      llvm::Value *max_size_addr = builder->CreateGEP(i64ty, ad_stack_max_sizes_ptr_llvm_, stack_id_i64);
+      llvm::Value *max_size = builder->CreateLoad(i64ty, max_size_addr);
+      llvm::Value *in_bounds = builder->CreateICmpULT(old_count, max_size);
+      // Saturating count: pinned at max_size once full. `max_size` is floored at 1 by the metadata publisher, so
+      // `max_size - 1` is well-defined and the overflow slot index clamps to the last legal slot.
+      new_count = builder->CreateSelect(in_bounds, new_count, old_count);
+      llvm::Value *last_slot = builder->CreateSub(max_size, llvm::ConstantInt::get(i64ty, 1));
+      store_idx = builder->CreateSelect(in_bounds, old_count, last_slot);
+      // Detection without per-push control flow (a per-push cold branch cost ~14% whole-scenario compile time
+      // via 3 extra basic blocks per push site): OR `!in_bounds` into the per-task drop-flag alloca; the task
+      // finalize hook turns a set flag into ONE `stack_push_guard_overflow` call (same pinned-host plumbing as
+      // `stack_push`'s overflow arm), so the release form RAISES at the next sync instead of silently
+      // saturating. After mem2reg this is a single `or` + `not` per push.
+      llvm::Value *drop_flag = ensure_ad_stack_guard_drop_flag_llvm();
+      llvm::Value *prev_drop = builder->CreateLoad(llvm::Type::getInt1Ty(*llvm_context), drop_flag);
+      llvm::Value *merged_drop = builder->CreateOr(prev_drop, builder->CreateNot(in_bounds));
+      builder->CreateStore(merged_drop, drop_flag);
+    }
     builder->CreateStore(new_count, count_alloca);
-    // Slot is at index `new_count - 1`, which equals `old_count`. Skip the saturating-subtract that
-    // `emit_ad_stack_top_slot_ptr` does because we just incremented and `new_count` is provably >= 1.
+    // Slot is at index `new_count - 1`, which equals `old_count` on the in-bounds path (and the clamped last slot on
+    // the saturated path). Skip the saturating-subtract that `emit_ad_stack_top_slot_ptr` does because we just
+    // incremented and `new_count` is provably >= 1 on the in-bounds path.
     std::size_t entry_size = stack->entry_size_in_bytes();
     llvm::Value *slot_offset =
         builder->CreateAdd(llvm::ConstantInt::get(i64ty, sizeof(int64)),
-                           builder->CreateMul(old_count, llvm::ConstantInt::get(i64ty, entry_size)));
+                           builder->CreateMul(store_idx, llvm::ConstantInt::get(i64ty, entry_size)));
     primal_ptr = builder->CreateGEP(i8ty, get_ad_stack_base_llvm(stack), slot_offset);
   }
   // Zero the primal+adjoint slot pair to match `stack_push`'s `memset(top_primal, 0, 2 * element_size)`. Without this,
@@ -3409,7 +3532,7 @@ void TaskCodeGenLLVM::visit(AdStackLoadTopStmt *stmt) {
                    "AdStackLoadTopStmt(return_ptr=true) reached CPU codegen on a non-vector-adstack stack; "
                    "scalarize should have split it (real_matrix_scalarize=True).");
     llvm::Value *primal_ptr;
-    if (compile_config.debug) {
+    if (compile_config.debug || ad_stack_force_check()) {
       primal_ptr = call("stack_top_primal", get_ad_stack_base_llvm(stack),
                         tlctx->get_constant(stack->element_size_in_bytes()));
     } else if (is_compile_time_single_slot(stack)) {
@@ -3425,7 +3548,7 @@ void TaskCodeGenLLVM::visit(AdStackLoadTopStmt *stmt) {
     llvm_val[stmt] = primal_ptr;
     return;
   }
-  if (compile_config.debug) {
+  if (compile_config.debug || ad_stack_force_check()) {
     auto primal_ptr =
         call("stack_top_primal", get_ad_stack_base_llvm(stack), tlctx->get_constant(stack->element_size_in_bytes()));
     auto primal_ty = tlctx->get_data_type(stmt->ret_type);
@@ -3449,7 +3572,7 @@ void TaskCodeGenLLVM::visit(AdStackLoadTopStmt *stmt) {
 
 void TaskCodeGenLLVM::visit(AdStackLoadTopAdjStmt *stmt) {
   auto stack = stmt->stack->as<AdStackAllocaStmt>();
-  if (compile_config.debug) {
+  if (compile_config.debug || ad_stack_force_check()) {
     auto adjoint =
         call("stack_top_adjoint", get_ad_stack_base_llvm(stack), tlctx->get_constant(stack->element_size_in_bytes()));
     auto adjoint_ty = tlctx->get_data_type(stmt->ret_type);
@@ -3474,7 +3597,7 @@ void TaskCodeGenLLVM::visit(AdStackLoadTopAdjStmt *stmt) {
 void TaskCodeGenLLVM::visit(AdStackAccAdjointStmt *stmt) {
   auto stack = stmt->stack->as<AdStackAllocaStmt>();
   llvm::Value *adjoint_ptr;
-  if (compile_config.debug) {
+  if (compile_config.debug || ad_stack_force_check()) {
     adjoint_ptr =
         call("stack_top_adjoint", get_ad_stack_base_llvm(stack), tlctx->get_constant(stack->element_size_in_bytes()));
   } else if (is_compile_time_single_slot(stack)) {

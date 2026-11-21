@@ -1274,7 +1274,10 @@ void ControlFlowGraph::determine_ad_stack_size() {
    * compute the maximum running net push count along any walk from the kernel entry. AD-stacks whose forward kernel
    * contains a positive cycle (pushes > pops around a loop) are left at `max_size = 0`, and the caller routes them
    * through the structural bounded-loop pre-pass for a symbolic `SizeExpr`, hard-erroring if the grammar still
-   * cannot resolve them. There is no compile-time size fallback.
+   * cannot resolve them. There is no compile-time size fallback. Stacks whose push sites live inside an offloaded
+   * parallel task body while their count-reset alloca lives outside it are ALSO left at `max_size = 0` (§一百二十二
+   * adfix): the CFG models such a body as a single pass with no iteration back edge, so the DP would count one
+   * execution's pushes while the runtime accumulates one net-push delta per parallel iteration.
    *
    * Implementation notes for compile-time perf on large reverse-mode kernels:
    *   1. Per-stack per-node pre-aggregates (`max_increased_size`, `increased_size`) are stored in dense
@@ -1341,6 +1344,33 @@ void ControlFlowGraph::determine_ad_stack_size() {
   // the original "Unused autodiff stack" warning here.
   std::vector<bool> stack_active(num_stacks, false);
 
+  // §一百二十二 adfix soundness rule: the CFG builder treats an offloaded parallel task body as a straight-line
+  // region WITHOUT an iteration back edge (build_cfg visit(OffloadedStmt) descends into the body but, unlike
+  // visit(RangeForStmt), never closes the loop; only RangeForStmt / WhileStmt bodies become cycles). A stack whose
+  // PUSH lives inside such a parallel body while its ALLOCA (the per-execution count reset - `stack_init` on the
+  // checked path, the count-alloca zero store on the release path) lives OUTSIDE that body accumulates one
+  // iteration's net pushes per parallel iteration at runtime, while the single-pass DP below counts the body as
+  // executing once - a silent underestimate exactly of the kind behind the adstack-overflow class this pass exists
+  // to prevent. When the alloca IS inside the same offload body the reset re-executes per iteration and the
+  // single-pass bound is sound. Stacks matching the unsound shape are left at `max_size = 0` here (same treatment
+  // as a positive loop) so the structural pre-pass sizes them with the offload's trip count as a multiplier, or
+  // hard-errors - never a wrong small bound.
+  auto nearest_offloaded_ancestor = [](Stmt *stmt) -> OffloadedStmt * {
+    for (Block *b = stmt->parent; b != nullptr; b = (b->parent_stmt() ? b->parent_stmt()->parent : nullptr)) {
+      if (auto *parent_stmt = b->parent_stmt()) {
+        if (auto *off = parent_stmt->cast<OffloadedStmt>()) {
+          return off;
+        }
+      }
+    }
+    return nullptr;
+  };
+  auto offload_is_parallel = [](const OffloadedStmt *off) -> bool {
+    return off->task_type == OffloadedTaskType::range_for || off->task_type == OffloadedTaskType::struct_for ||
+           off->task_type == OffloadedTaskType::mesh_for;
+  };
+  std::vector<bool> stack_deferred(num_stacks, false);
+
   for (int i = 0; i < num_nodes; i++) {
     for (int j = nodes[i]->begin_location; j < nodes[i]->end_location; j++) {
       Stmt *stmt = nodes[i]->block->statements[j].get();
@@ -1351,6 +1381,11 @@ void ControlFlowGraph::determine_ad_stack_size() {
           QD_ASSERT(it != stack_id.end());
           const int sid = it->second;
           stack_active[sid] = true;
+          OffloadedStmt *push_offload = nearest_offloaded_ancestor(stack_push);
+          if (push_offload != nullptr && offload_is_parallel(push_offload) &&
+              push_offload != nearest_offloaded_ancestor(stack)) {
+            stack_deferred[sid] = true;
+          }
           int &cur = increased_size[sid][i];
           cur++;
           if (cur > max_increased_size[sid][i]) {
@@ -1697,7 +1732,11 @@ void ControlFlowGraph::determine_ad_stack_size() {
       continue;
     }
     const DPResult &res = rep_results[stack_to_rep[sid]];
-    if (res.has_positive_loop) {
+    if (stack_deferred[sid]) {
+      // §一百二十二 adfix: cross-offload accumulation shape (push inside a parallel offload body, count-reset
+      // alloca outside it). The single-pass DP cannot soundly bound it (see the scan above) - leave
+      // `max_size = 0` for the structural pre-pass, exactly like the positive-loop case.
+    } else if (res.has_positive_loop) {
       // Leave `max_size = 0` so the structural bounded-loop pre-pass in `irpass::determine_ad_stack_size` gets a
       // chance to derive a symbolic bound (a statically-bounded inner loop whose push-only body defeats the
       // longest-path computation, resolved from the outer ranges). If it also cannot, the caller emits a hard

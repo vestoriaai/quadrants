@@ -40,6 +40,10 @@ CODEGEN_ENV_VARS = (
     # const-LHS logical fold split off after the flaky CPU-side OOB store
     # incident; controls the fold independently of the demote.
     "QD_LOGIC_FOLD",
+    # §一百二十二 adfix: saturating adstack push bound check on the release
+    # inline push (LLVM) and the SPIR-V push/pop (compiled-binary change on
+    # both backends; =0 restores the unguarded sequence).
+    "QD_ADSTACK_GUARD",
 )
 
 # Exact key names that do not feed codegen. Matched by full name rather than by prefix, so that config fields added

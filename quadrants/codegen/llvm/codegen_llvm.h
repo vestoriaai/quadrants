@@ -159,6 +159,14 @@ class TaskCodeGenLLVM : public IRVisitor, public LLVMModuleBuilder {
   // the release path.
   std::unordered_map<const AdStackAllocaStmt *, llvm::Value *> ad_stack_count_alloca_llvm_;
 
+  // QD_ADSTACK_GUARD (§一百二十二 adfix): per-thread i1 accumulator "some push saturated in this task", lazily
+  // alloca'd at the entry block. Each guarded push ORs `!in_bounds` into it (one or + not after mem2reg); the
+  // task-finalize hook emits ONE conditional call to `stack_push_guard_overflow` at function exit. This keeps
+  // release-form overflow detection without any per-push control flow - a per-push cold branch measurably regressed
+  // whole-scenario compile time by ~14% (3 extra basic blocks per push site, thousands of push sites per reverse
+  // kernel).
+  llvm::Value *ad_stack_guard_drop_flag_llvm_ = nullptr;
+
   std::unordered_map<const Stmt *, std::vector<llvm::Value *>> loop_vars_llvm;
 
   std::unordered_map<Function *, llvm::Function *> func_map;
@@ -483,6 +491,8 @@ class TaskCodeGenLLVM : public IRVisitor, public LLVMModuleBuilder {
 
   void ensure_ad_stack_metadata_llvm();
   llvm::Value *ensure_ad_stack_count_alloca_llvm(const AdStackAllocaStmt *stack);
+  llvm::Value *ensure_ad_stack_guard_drop_flag_llvm();
+  void emit_ad_stack_guard_task_end_signal();
   llvm::Value *emit_ad_stack_top_slot_ptr(const AdStackAllocaStmt *stack,
                                           llvm::Value *count,
                                           std::size_t adjoint_offset_bytes);

@@ -5453,6 +5453,22 @@ spirv::SType TaskCodegen::ad_stack_backing_type(const AdStackSpirv &info) const 
   return info.elem_type;
 }
 
+// QD_ADSTACK_GUARD (§一百二十二 adfix, default ON; =0 restores the unguarded push/pop bit-for-bit): saturating push
+// bound check on the SPIR-V / Metal side, mirroring the LLVM release-path guard in codegen_llvm.cpp. The plain push
+// used to (a) store the slot at raw `count` with no `count < max_size` comparison and (b) increment `count`
+// unconditionally, so an under-sized stack wrote past its per-thread slice into neighbouring slots before the
+// always-on task-end overflow signal could raise. Under the guard the slot index clamps to `min(count, max - 1)` and
+// the count saturates at `max` (both OpSelect, no branch); on a legal kernel the compare is true and the value chain
+// is unchanged. The pop visitor clamps at 0 under the guard so a saturated count cannot wrap u32 on the trailing pops
+// of an overflowed pass. Part of the compile cache-key env fingerprint (offline_cache_util.cpp).
+static bool spirv_ad_stack_guard_enabled() {
+  static const bool v = [] {
+    const char *env = std::getenv("QD_ADSTACK_GUARD");
+    return !(env != nullptr && std::string(env) == "0");
+  }();
+  return v;
+}
+
 void TaskCodegen::visit(AdStackPushStmt *stmt) {
   task_has_adstack_push_ = true;
   auto &info = ad_stacks_.at(stmt->stack);
@@ -5476,17 +5492,29 @@ void TaskCodegen::visit(AdStackPushStmt *stmt) {
     }
   }
   spirv::Value one = ir_->uint_immediate_number(ir_->u32_type(), 1);
+  // QD_ADSTACK_GUARD: `store_idx = count` in-bounds / `max - 1` saturated; `new_count = count + 1` in-bounds /
+  // pinned at `count` (== max) saturated. `max_size_val` is floored at 1 by the metadata publisher, so `max - 1`
+  // never wraps. Both fold to the raw operands when the guard is off.
+  spirv::Value store_idx = count;
+  spirv::Value new_count = ir_->add(count, one);
+  spirv::Value max_val = info.max_size_val;
+  if (spirv_ad_stack_guard_enabled()) {
+    spirv::Value in_bounds = ir_->lt(count, max_val);
+    spirv::Value last_slot = ir_->sub(max_val, one);
+    store_idx = ir_->select(in_bounds, count, last_slot);
+    new_count = ir_->select(in_bounds, new_count, count);
+  }
 
   // Autodiff-bootstrap const-init pushes on the float heap: keep `count_var` balanced with the matching reverse pop,
   // but skip the slot store. These pushes execute on every thread regardless of any later gating, while the float heap
   // row claim only fires on threads that reach the LCA (inside the gate); skipping the LCA contribution (handled in
-  // the pre-pass above) is what shrinks the heap, but it leaves `row_id_var` as UINT32_MAX for never-gated threads, so a
-  // slot store here would write the bootstrap value into row UINT32_MAX (out of bounds, arbitrary heap corruption).
+  // the pre-pass above) is what shrinks the heap, but it leaves `row_id_var` as UINT32_MAX for never-gated threads, so
+  // a slot store here would write the bootstrap value into row UINT32_MAX (out of bounds, arbitrary heap corruption).
   // Dropping the store is safe because the matching reverse pop never reads the slot back via `load_top` - it only
   // mutates `count_var`. Limited to the pre-pass-recognized bootstrap set so non-bootstrap const pushes (e.g.
   // const-folded payloads at deeper sites) keep their slot stores.
   if (info.heap_kind != AdStackHeapKind::heap_int && ad_stack_bootstrap_pushes_.count(stmt) != 0) {
-    ir_->store_variable(info.count_var, ir_->add(count, one));
+    ir_->store_variable(info.count_var, new_count);
     return;
   }
 
@@ -5495,7 +5523,6 @@ void TaskCodegen::visit(AdStackPushStmt *stmt) {
   // operations (compare + max-update). One conditional `OpAtomicUMax` to the host-visible AdStackOverflow
   // buffer is emitted ONCE per task at task-end (see `emit_adstack_task_end_overflow_check`), so push
   // sites do not touch global memory for overflow signaling.
-  spirv::Value max_val = info.max_size_val;
   if (wide_slot) {
     // Wide primal: per-granule undef-padded vec4 store; adjoint: per-granule zero vec4.
     const std::vector<uint32_t> widths = wide_chunk_widths(info.value_width);
@@ -5503,39 +5530,45 @@ void TaskCodegen::visit(AdStackPushStmt *stmt) {
     spirv::Value zero4 = ir_->get_composite_zero(vec4_type);
     for (uint32_t g = 0; g < widths.size(); g++) {
       spirv::Value chunk = wide_chunk_extract(*ir_, val, widths[g], g);
-      spirv::Value primal_g = ad_stack_slot_granule_ptr(info, count, /*primal=*/true, g);
+      spirv::Value primal_g = ad_stack_slot_granule_ptr(info, store_idx, /*primal=*/true, g);
       ir_->store_variable(primal_g, vec_pad_to_slot_width(*ir_, chunk, kVecSlotWidthF32Elems));
-      spirv::Value adjoint_g = ad_stack_slot_granule_ptr(info, count, /*primal=*/false, g);
+      spirv::Value adjoint_g = ad_stack_slot_granule_ptr(info, store_idx, /*primal=*/false, g);
       ir_->store_variable(adjoint_g, zero4);
     }
-    ir_->store_variable(info.count_var, ir_->add(count, one));
+    ir_->store_variable(info.count_var, new_count);
     emit_adstack_push_overflow_update(info, count, max_val);
     return;
   }
-  spirv::Value primal_ptr = ad_stack_slot_ptr(info, count, /*primal=*/true);
+  spirv::Value primal_ptr = ad_stack_slot_ptr(info, store_idx, /*primal=*/true);
   ir_->store_variable(primal_ptr, val);
   if (info.heap_kind != AdStackHeapKind::heap_int) {
-    spirv::Value adjoint_ptr = ad_stack_slot_ptr(info, count, /*primal=*/false);
+    spirv::Value adjoint_ptr = ad_stack_slot_ptr(info, store_idx, /*primal=*/false);
     if (info.is_vector_slot) {
       ir_->store_variable(adjoint_ptr, ir_->get_composite_zero(backing_type));
     } else {
       ir_->store_variable(adjoint_ptr, ir_->get_zero(ad_stack_backing_type(info)));
     }
   }
-  ir_->store_variable(info.count_var, ir_->add(count, one));
+  ir_->store_variable(info.count_var, new_count);
   emit_adstack_push_overflow_update(info, count, max_val);
 }
 
 void TaskCodegen::visit(AdStackPopStmt *stmt) {
-  // Intentionally unclamped, unlike the LLVM runtime's stack_pop. The forward AdStackPushStmt now increments
-  // count unconditionally (the in-bounds check folded into a clamp + OpSelect there), so push and pop are
-  // balanced and count returns to zero at the end of a balanced reverse pass even when intervening pushes
-  // overflowed. The LoadTop*/AccAdjoint visitors still clamp idx to max_size-1 so the OpAccessChain stays
-  // in-bounds when count is currently above max_size on the overflow path, and the host raises a RuntimeError
-  // at the next synchronize() before any garbage adjoint reaches user code.
+  // QD_ADSTACK_GUARD (§一百二十二 adfix): under the guard the push SATURATES `count` at max instead of incrementing
+  // past it, so the trailing pops of an overflowed pass would otherwise wrap the u32 count below zero and turn the
+  // unclamped LoadTop idx `count - 1` into a huge OOB index - worse than the pre-guard state. Clamp the pop at 0 to
+  // keep count in [0, max] on every path. Guard off keeps the historical unclamped decrement (push and pop then
+  // balance exactly by construction, matching the comment that was here before).
   auto &info = ad_stacks_.at(stmt->stack);
   spirv::Value count = ir_->load_variable(info.count_var, ir_->u32_type());
   spirv::Value one = ir_->uint_immediate_number(ir_->u32_type(), 1);
+  spirv::Value zero = ir_->uint_immediate_number(ir_->u32_type(), 0);
+  if (spirv_ad_stack_guard_enabled()) {
+    spirv::Value decremented = ir_->sub(count, one);
+    spirv::Value positive = ir_->gt(count, zero);
+    ir_->store_variable(info.count_var, ir_->select(positive, decremented, zero));
+    return;
+  }
   ir_->store_variable(info.count_var, ir_->sub(count, one));
 }
 

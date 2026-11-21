@@ -819,6 +819,27 @@ void stack_pop(Ptr stack) {
   }
 }
 
+// QD_ADSTACK_GUARD (§一百二十二 adfix): cold-path overflow signal for the release inline saturating push in
+// codegen_llvm.cpp. The guard clamps the slot store and saturates the count register-side, so unlike
+// `stack_push` there is no helper call on the hot path to raise from; the codegen emits a conditional call to
+// THIS helper on the `count >= max_size` branch only. Same pinned-host plumbing as `stack_push`'s overflow arm
+// below (flag store + first-overflow-wins task-id cmpxchg), so the host raise site and its diagnosis work
+// unchanged. This is what makes the guard a production-form overflow DETECTOR, not just a mitigation: the
+// QD_ADSTACK_CHECK probe mirrors the debug build (heap-header counting), which has its own accumulation shape
+// on lazy-float stacks (shared claimed-row headers), so it cannot stand in for release-form counting.
+void stack_push_guard_overflow(LLVMRuntime *runtime, i64 task_registry_id) {
+  i64 *flag_ptr = runtime->adstack_overflow_flag_dev_ptr;
+  if (flag_ptr != nullptr) {
+    __atomic_store_n(flag_ptr, (i64)1, __ATOMIC_RELAXED);
+  }
+  i64 *task_id_ptr = runtime->adstack_overflow_task_id_dev_ptr;
+  if (task_id_ptr != nullptr && task_registry_id != 0) {
+    i64 expected = 0;
+    __atomic_compare_exchange_n(task_id_ptr, &expected, task_registry_id, /*weak=*/false, __ATOMIC_RELAXED,
+                                __ATOMIC_RELAXED);
+  }
+}
+
 void stack_push(LLVMRuntime *runtime,
                 Ptr stack,
                 size_t max_num_elements,

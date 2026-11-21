@@ -33,6 +33,11 @@ namespace {
 //     by `max`).
 //   - Non-iterating containers (`IfStmt`, ...) pass through without affecting the multiplier - one
 //     enclosing execution equals one push, and max-across-branches is handled in phase 1.
+//   - An enclosing `OffloadedStmt` contributes its trip count like a range-for when it is a parallel range_for
+//     task (§一百二十二 adfix: the phase-1 CFG models an offloaded body as a single pass, so stacks deferred
+//     from phase 1 for cross-offload accumulation are sized here from the task's [begin, end)); parallel
+//     struct_for / mesh_for tasks are unbounded; serial / listgen / gc tasks execute once per thread and pass
+//     through.
 //   - `StructForStmt` and `WhileStmt` are unbounded at compile time, as are range-fors whose bounds use shapes
 //     outside the grammar. There is no size-fallback: any alloca still unresolved after phases 1 and 2 is a
 //     hard compile error so overflows surface at compile time rather than silently over-allocating at runtime.
@@ -1276,6 +1281,44 @@ AdStackBoundResult compute_bounded_adstack_size(AdStackAllocaStmt *alloca, IRNod
           return result;
         }
         multiplier = std::move(new_multiplier);
+      } else if (auto *offload = parent->cast<OffloadedStmt>()) {
+        // §一百二十二 adfix: an enclosing offloaded task iterates at runtime (a parallel range_for /
+        // struct_for body executes once per dispatched work item per thread), so it is a trip-count multiplier
+        // exactly like a RangeForStmt - previously it fell through the "non-iterating container" case, which is
+        // why the phase-1 deferral of cross-offload stacks (control_flow_graph.cpp) had no way to resolve here.
+        // The alloca-scope stop above already returns before this branch when the alloca lives inside the same
+        // offload body (per-execution reset), so reaching here means the count genuinely compounds across the
+        // task's iterations. `resolve_loop_end` handles the const / end_stmt / global-tmp forms of the end;
+        // serial / listgen / gc tasks execute once per thread and pass through without a multiplier.
+        if (offload->task_type == OffloadedTaskType::range_for) {
+          auto end_e = resolve_loop_end(offload, root, &var_id_counter);
+          if (!end_e) {
+            result.bounded = false;
+            result.expr = nullptr;
+            result.cycle_detected = t_cycle_detected;
+            return result;
+          }
+          auto begin_lower = resolve_loop_begin_lower_bound(offload);
+          std::unique_ptr<SizeExpr> trip = expr_sub(std::move(end_e), std::move(begin_lower));
+          if (trip->kind == SizeExpr::Kind::Const && trip->const_value < 0) {
+            trip = SizeExpr::make_const(0);
+          }
+          auto new_multiplier = expr_mul(std::move(multiplier), std::move(trip));
+          if (!new_multiplier) {
+            result.bounded = false;
+            result.expr = nullptr;
+            return result;
+          }
+          multiplier = std::move(new_multiplier);
+        } else if (offload->task_type == OffloadedTaskType::struct_for ||
+                   offload->task_type == OffloadedTaskType::mesh_for) {
+          // Parallel struct-for / mesh-for bodies iterate over the snode / mesh relation - unbounded at
+          // compile time for this pass (same policy as a StructForStmt parent above).
+          result.bounded = false;
+          result.expr = nullptr;
+          return result;
+        }
+        // OffloadedTaskType::serial / listgen / gc: one execution per thread - no multiplier.
       } else if (parent->is<StructForStmt>() || parent->is<WhileStmt>()) {
         // Struct-for siblings inside an offloaded body or any while-loop are unbounded at
         // compile-time.
