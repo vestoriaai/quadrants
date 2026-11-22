@@ -149,11 +149,9 @@ inline bool latency_chain_rule(const std::string &kernel_name) {
 // offline-cache key also carries the loaded-lib fingerprint, which changes
 // with this wheel.
 inline const std::vector<std::string> &tn_native_default_names() {
-  // M2 batch-proven set (§一百三十五). Red-light kernels drop out of THIS
-  // list (fallback stays available via explicit listing) - the list is the
-  // default-on decision record. The set below is the CANDIDATE set for the
-  // batch gates; entries that fail any gate are removed before release and
-  // recorded in the ledger.
+  // M2 batch-proven set (§一百三十五) + M3 gap-piece admissions (§一百三十六).
+  // Red-light kernels drop out of THIS list (fallback stays available via
+  // explicit listing) - the list is the default-on decision record.
   static const std::vector<std::string> names = {
       // ---- S1 pure-element (M1 first three + M2 wide-3/4 batch) ----
       "subtree_com_init",             // M1 首核 (vec3)
@@ -173,13 +171,20 @@ inline const std::vector<std::string> &tn_native_default_names() {
       "flex_edges",                   // S2 行结构 (flex 族)
       "flex_nodes",                   // S2 行结构 (flex 族)
       "transmission_while_pw_spec",   // S2 行结构 (while 已预特化为两层 a3 形态)
+      // ---- M3 缺口件收编 (规划器 v2, §一百三十六; 双侧逐位+ktime+套件过门) ----
+      "subtree_accumulate_vec3",           // [M3-1] RMW routing-only (伴随不消费原值, twin-free)
+      "subtree_accumulate_vec10_skiproot", // [M3-1] 同上 (vec10, 窗外部分标量化同 cinert 例)
+      "next_time",                         // [M3-1] RMW routing-only (int 溢位置位/时间步进)
+      "loss_terminal",                     // [M3-2] 归约汇收 atomics (L[None]+= 类, 反向擦除+均匀种子)
   };
-  // 刻意不入默认 (缺口/红灯记录, 详见台账 §一百三十五): next_time 与
-  // subtree_accumulate 族 (in-place RMW → 残差 twin 件, M3); loss_terminal/
-  // kern 闭包核 (forward atomics); friction/equality 族 (atomics);
-  // _M/tendon_armature (while); next_position (planner-clean 但 census-S4
-  // 散射重, 形态未过门 → M3); flex_vertices/flex_face_kinematics (深度 ≥3/
-  // while); kinematics_tree/apply_ft (S3/S4, M3 主刀面)。
+  // 刻意不入默认 (缺口/红灯记录, 详见台账 §一百三十五/§一百三十六):
+  // next_position (M3 逐位门红灯——T≥2 轨迹确定性 ULP 级联, rel_p95~1e-6,
+  // 双臂与 FD 等距、T=1 逐位; 机理=多发射 collect-zero 链上的舍入差级联,
+  // 第二刀 twin-launch 候选); kern 闭包核 (consumed RMW → twin 件判定已入
+  // saves[]); equality×4/friction_tendon/apply_ft (planner 已放行汇收形,
+  // 逐位+ktime 门未跑=M4 候选); friction_dof (深嵌套); _M/tendon_armature/
+  // flex_face_kinematics (while); flex_vertices (深度 ≥3); kinematics_tree
+  // (S4 层调度件, 第二刀主刀面)。
   return names;
 }
 
