@@ -1726,8 +1726,20 @@ inline bool vector_adstack_slot_enabled() {
   static const bool enabled = [] {
     const char *env_ad = std::getenv("QD_VECTOR_ADSTACK");
     const char *env_v1 = std::getenv("QD_SCALARIZE_VEC_EXEMPT");
-    return env_ad != nullptr && std::string(env_ad) == "1" && env_v1 != nullptr &&
-           std::string(env_v1) == "1";
+    // P2b LSE-3 (§一百二十八): QD_ADSTACK_LSE3 arms the SAME slot machinery for
+    // width-4 f32 tensor adstacks kept whole by scalarize's
+    // `is_lse3_adstack_dtype` (transforms/scalarize.cpp) - the xquat fleet
+    // class of _kinematics_tree reverse. It does NOT arm the exempt-arithmetic
+    // keep-whole family (is_exempt_vec_type still requires QD_SCALARIZE_VEC_EXEMPT):
+    // with LSE3 alone, split tensor arithmetic crosses stack boundaries through
+    // MatrixInit reassembly and A42 parking, and the tensor-dt adstacks that
+    // reach codegen are exactly the kept-whole width-4 slots this predicate
+    // must size/type as padded vector slots (inside the [3, MAXW] window).
+    const char *env_lse3 = std::getenv("QD_ADSTACK_LSE3");
+    const bool vec_pair = env_ad != nullptr && std::string(env_ad) == "1" && env_v1 != nullptr &&
+                          std::string(env_v1) == "1";
+    const bool lse3 = env_lse3 != nullptr && std::string(env_lse3) == "1";
+    return vec_pair || lse3;
   }();
   return enabled;
 }

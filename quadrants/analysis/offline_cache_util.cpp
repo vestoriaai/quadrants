@@ -104,6 +104,11 @@ static std::string get_codegen_env_fingerprint() {
       // kernel on both backends; =0 restores the unguarded instruction
       // sequence.
       "QD_ADSTACK_GUARD",
+      // P2b LSE-2/LSE-3 (§一百二十八): IR-layer adstack transforms at the tail
+      // of offload_to_executable (push->load-top SSA relay; per-lane stack
+      // quad fusion into Tensor[4] slots). Both change the compiled kernel.
+      "QD_ADSTACK_LSE2",
+      "QD_ADSTACK_LSE3",
   };
   BinaryOutputSerializer serializer;
   serializer.initialize();

@@ -179,8 +179,71 @@ bool is_exempt_int_mask_type(const DataType &dt) {
 
 // True when `dt` (an AdStackAllocaStmt::dt) belongs to the vector-adstack
 // exempt class (see vector_adstack_enabled above).
+//
+// P2b LSE-3 first cluster (§一百二十八, env QD_ADSTACK_LSE3, default OFF):
+// width-4 f32 tensor adstacks ALSO keep their whole-tensor slot - WITHOUT the
+// V1 arithmetic exemption. This is the "V1 vector passthrough" hybrid the
+// visitors below already implement: split tensor arithmetic reassembles to a
+// MatrixInit at every consumer (immediate_modifier_.replace_usages_with in
+// visit(Unary/Binary/...)), and whole-tensor load-top values feeding per-lane
+// consumers go through park_tensor_val (A42 parking: fresh tensor alloca +
+// whole store + per-lane MatrixPtr/LocalLoad reads) - which lowers to an
+// OpTypeVector value slot with register-level lane distribution on SPIR-V and
+// a mem2reg-promotable [4 x f32] alloca on CPU. Every push/pop/load-top/
+// load-top-adj/acc-adj site of the cluster then costs ONE vec4 heap slot
+// transaction instead of four scalar ones (the $430-433 xquat fleet class of
+// _kinematics_tree reverse, the heaviest per-lane cluster in the A0 census).
+// First cluster is width 4 only; the codegen slot sizing/types come from
+// statements.h is_vector_adstack_slot_dtype, which the same env arms.
+bool lse3_adstack_keep_whole_enabled() {
+  // Static caches ONLY the env constant (same contract as the sibling gates
+  // above; the offline-cache fingerprints hash the raw env per call).
+  static const bool env_on = [] {
+    const char *env = std::getenv("QD_ADSTACK_LSE3");
+    return env != nullptr && std::string(env) == "1";
+  }();
+  return env_on;
+}
+
+// LSE-3 value class: 1-D Tensor[4] x f32 (the xquat shape). Used both for
+// AdStackAllocaStmt::dt (keep-whole stacks) and for the whole-tensor
+// store/load/park statements those stacks' values flow through (the
+// whole-store keep, whole-load keep and Gather park-slot protection below
+// must accept the same class, or a kept-whole stack's A42 park would be split
+// by ScalarizePointers into per-element allocas and the parked whole-vector
+// store's dest would dangle at codegen - the null-operand/query_value failure
+// class the A42-park fix guards for the exempt class).
+bool lse3_vec4_value_type(const DataType &dt) {
+  if (!lse3_adstack_keep_whole_enabled()) {
+    return false;
+  }
+  auto p = dt.ptr_removed();
+  if (!p->is<TensorType>()) {
+    return false;
+  }
+  auto *tensor = p->cast<TensorType>();
+  return tensor->get_shape().size() == 1 && tensor->get_num_elements() == 4 &&
+         tensor->get_element_type() == PrimitiveType::f32;
+}
+
+bool is_lse3_adstack_dtype(const DataType &dt) {
+  return lse3_vec4_value_type(dt);
+}
+
+// True for the whole-tensor stores that exist ONLY because of LSE-3
+// keep-whole stacks: parks of AdStackLoadTop/AdStackLoadTopAdj values
+// (park_tensor_val products and the forward_state_spill MatrixPtr-path
+// materialization). Scoping the gather/store/load keeps to this shape leaves
+// adstack-free kernels (every FORWARD compile) bit-identical to env-off.
+bool lse3_park_store(LocalStoreStmt *st) {
+  return lse3_adstack_keep_whole_enabled() &&
+         (st->val->is<AdStackLoadTopStmt>() || st->val->is<AdStackLoadTopAdjStmt>()) &&
+         lse3_vec4_value_type(st->val->ret_type.ptr_removed()) &&
+         st->dest->is<AllocaStmt>() && lse3_vec4_value_type(st->dest->ret_type.ptr_removed());
+}
+
 bool is_vector_adstack_dtype(const DataType &dt) {
-  return vector_adstack_enabled() && is_exempt_vec_type(dt);
+  return (vector_adstack_enabled() && is_exempt_vec_type(dt)) || is_lse3_adstack_dtype(dt);
 }
 
 bool is_exempt_vec_value_stmt(Stmt *stmt) {
@@ -290,8 +353,15 @@ class Scalarize : public BasicStmtVisitor {
              return st->is<LocalStoreStmt>();
            })) {
         auto *st = s->as<LocalStoreStmt>();
-        if (st->dest->is<AllocaStmt>() && is_exempt_vec_type(st->dest->ret_type.ptr_removed()) &&
-            is_exempt_vec_type(st->val->ret_type.ptr_removed())) {
+        if (st->dest->is<AllocaStmt>() &&
+            ((vector_adstack_enabled() && is_exempt_vec_type(st->dest->ret_type.ptr_removed()) &&
+              is_exempt_vec_type(st->val->ret_type.ptr_removed())) ||
+             // P2b LSE-3: parks of kept-whole stack loads only (see
+             // lse3_park_store) - a broader lse3 shape arm would also protect
+             // ordinary frontend tensor[4] locals in adstack-free FORWARD
+             // kernels, keeping them un-split and shifting their lane
+             // lowering (~1ULP forward drift, measured on hum1).
+             lse3_park_store(st))) {
           whole_store_src_allocas_.insert(st->dest);
         }
       }
@@ -389,8 +459,12 @@ class Scalarize : public BasicStmtVisitor {
       // LoadTop parks are covered by the same predicate via their fresh
       // AllocaStmt.
       if constexpr (std::is_same_v<T, LocalStoreStmt>) {
-        if (vector_adstack_enabled() && stmt->dest->template is<AllocaStmt>() &&
-            is_exempt_vec_type(dest_dtype) && is_exempt_vec_type(val_dtype)) {
+        // P2b LSE-3: the keep applies to parks of kept-whole stack loads
+        // (lse3_park_store) - anything broader reshapes adstack-free forward
+        // kernels.
+        if (stmt->dest->template is<AllocaStmt>() &&
+            ((vector_adstack_enabled() && is_exempt_vec_type(dest_dtype) && is_exempt_vec_type(val_dtype)) ||
+             (std::is_same_v<T, LocalStoreStmt> && lse3_park_store(stmt)))) {
           return;
         }
       }
@@ -490,8 +564,9 @@ class Scalarize : public BasicStmtVisitor {
       // definition would dangle. Per-lane reads (`LocalLoad(MatrixPtr(alloca,
       // j))`) have a MatrixPtrStmt src and take the lane path below,
       // unaffected. env-off inert.
-      if (vector_adstack_enabled() && stmt->src->template is<AllocaStmt>() &&
-          whole_store_src_allocas_.count(stmt->src) > 0 && is_exempt_vec_type(src_dtype)) {
+      if (stmt->src->template is<AllocaStmt>() && whole_store_src_allocas_.count(stmt->src) > 0 &&
+          ((vector_adstack_enabled() && is_exempt_vec_type(src_dtype)) ||
+           (lse3_adstack_keep_whole_enabled() && lse3_vec4_value_type(src_dtype)))) {
         return;
       }
       // Needs scalarize
@@ -1014,20 +1089,16 @@ class Scalarize : public BasicStmtVisitor {
       // irpass::type_check(), we only check for the shape here.
       QD_ASSERT(cond_dtype.get_shape() == op2_dtype.get_shape());
       QD_ASSERT(op2_dtype.get_shape() == op3_dtype.get_shape());
-      // Scalarization for LoadStmt should have already replaced all operands
-      // to MatrixInitStmt.
-      QD_ASSERT(stmt->op1->is<MatrixInitStmt>());
-      QD_ASSERT(stmt->op2->is<MatrixInitStmt>());
-      QD_ASSERT(stmt->op3->is<MatrixInitStmt>());
-
-      auto cond_matrix_init_stmt = stmt->op1->cast<MatrixInitStmt>();
-      std::vector<Stmt *> cond_vals = cond_matrix_init_stmt->values;
-
-      auto op2_matrix_init_stmt = stmt->op2->cast<MatrixInitStmt>();
-      std::vector<Stmt *> op2_vals = op2_matrix_init_stmt->values;
-
-      auto op3_matrix_init_stmt = stmt->op3->cast<MatrixInitStmt>();
-      std::vector<Stmt *> op3_vals = op3_matrix_init_stmt->values;
+      // A42/LSE-3: a tensor operand need not be a MatrixInitStmt - a
+      // QD_ADSTACK_LSE3 kept-whole stack's whole-tensor load-top reaches here
+      // in tensor form. Park such operands and take the lanes per element,
+      // same as visit(Unary/BinaryOpStmt).
+      auto operand_lanes = [&](Stmt *v) {
+        return v->is<MatrixInitStmt>() ? v->cast<MatrixInitStmt>()->values : park_tensor_val(v, stmt);
+      };
+      std::vector<Stmt *> cond_vals = operand_lanes(stmt->op1);
+      std::vector<Stmt *> op2_vals = operand_lanes(stmt->op2);
+      std::vector<Stmt *> op3_vals = operand_lanes(stmt->op3);
 
       QD_ASSERT(cond_vals.size() == op2_vals.size());
       QD_ASSERT(op2_vals.size() == op3_vals.size());
@@ -1053,18 +1124,14 @@ class Scalarize : public BasicStmtVisitor {
     } else if (cond_dtype->is<PrimitiveType>() && (op2_dtype->is<TensorType>() || op3_dtype->is<TensorType>())) {
       QD_ASSERT(cond_dtype->is<PrimitiveType>() && op2_dtype->is<TensorType>() && op3_dtype->is<TensorType>());
       QD_ASSERT(op2_dtype.get_shape() == op3_dtype.get_shape());
-      // Scalarization for LoadStmt should have already replaced all operands
-      // to MatrixInitStmt.
-      QD_ASSERT(stmt->op2->is<MatrixInitStmt>());
-      QD_ASSERT(stmt->op3->is<MatrixInitStmt>());
-
+      // A42/LSE-3: same MatrixInit-or-park fallback as the tensor-cond branch.
+      auto operand_lanes = [&](Stmt *v) {
+        return v->is<MatrixInitStmt>() ? v->cast<MatrixInitStmt>()->values : park_tensor_val(v, stmt);
+      };
       Stmt *cond_val = stmt->op1;
 
-      auto op2_matrix_init_stmt = stmt->op2->cast<MatrixInitStmt>();
-      std::vector<Stmt *> op2_vals = op2_matrix_init_stmt->values;
-
-      auto op3_matrix_init_stmt = stmt->op3->cast<MatrixInitStmt>();
-      std::vector<Stmt *> op3_vals = op3_matrix_init_stmt->values;
+      std::vector<Stmt *> op2_vals = operand_lanes(stmt->op2);
+      std::vector<Stmt *> op3_vals = operand_lanes(stmt->op3);
 
       QD_ASSERT(op2_vals.size() == op3_vals.size());
 
@@ -1418,7 +1485,11 @@ class GatherScalarizableLocalPointers : public BasicStmtVisitor {
   // read-back (CPU-10 typing). env-off inert by construction:
   // is_exempt_vec_type() is constant-false unless QD_SCALARIZE_VEC_EXEMPT=1.
   void visit(LocalStoreStmt *stmt) override {
-    if (stmt->dest->is<AllocaStmt>() && is_exempt_vec_type(stmt->val->ret_type)) {
+    // (The LSE-3 arm covers only parks of kept-whole stack loads -
+    // lse3_park_store - keeping adstack-free kernels bit-identical to
+    // env-off.)
+    if (stmt->dest->is<AllocaStmt>() &&
+        (is_exempt_vec_type(stmt->val->ret_type) || lse3_park_store(stmt))) {
       whole_vector_store_slots_.insert(stmt->dest);
     }
   }

@@ -10,6 +10,7 @@
 #include "quadrants/program/kernel.h"
 #include "quadrants/util/lang_util.h"
 #include "quadrants/codegen/ir_dump.h"
+#include "quadrants/transforms/adstack_lse.h"
 #include <fstream>
 
 namespace quadrants::lang {
@@ -438,6 +439,19 @@ void offload_to_executable(IRNode *ir,
   }
   dump_ir("14_scalarize");
 
+  // P2b LSE-2 (§一百二十八, QD_ADSTACK_LSE2, default off, in the offline-cache
+  // env fingerprint): SSA relay for load-top sites that re-read the value
+  // pushed earlier in the same straight-line window. Runs at the very tail of
+  // the kernel pipeline - after the final scalarize, before the closing
+  // type_check - so the transformed IR goes straight to codegen. (LSE-3 is
+  // scalarize-side, see is_lse3_adstack_dtype; this second invocation catches
+  // windows that only form after function inlining / per-task offloading.)
+  if (irpass::adstack_ssa_relay(ir)) {
+    print("AdStack SSA relay (LSE-2)");
+    irpass::type_check(ir, config);
+    irpass::analysis::verify_if_debug(ir, config);
+  }
+
   // Final field registration correctness & type checking
   irpass::type_check(ir, config);
   irpass::analysis::verify_if_debug(ir, config);
@@ -544,6 +558,16 @@ void compile_function(IRNode *ir,
 
     irpass::full_simplify(ir, config, {true, autodiff_mode != AutodiffMode::kNone, func->get_name(), verbose, "final"});
     print("Simplified");
+    // P2b LSE-2 (§一百二十八, QD_ADSTACK_LSE2, default off): same SSA relay as
+    // the kernel tail - function-level adstack replay IR (the reverse_grad
+    // functions mujoqo inlines into kernels) gets its push->load-top re-reads
+    // relayed before the OptimizedIR stage snapshot, so every inlining site
+    // inherits the relayed form. (LSE-3 keep-whole happened inside the
+    // scalarize above: is_lse3_adstack_dtype.)
+    if (irpass::adstack_ssa_relay(ir)) {
+      print("AdStack SSA relay (LSE-2)");
+      irpass::type_check(ir, config);
+    }
     irpass::analysis::verify_if_debug(ir, config);
     func->set_ir_stage(Function::IRStage::OptimizedIR);
   }

@@ -3614,6 +3614,32 @@ void TaskCodeGenLLVM::visit(AdStackAccAdjointStmt *stmt) {
   // Vector adstack (perf/vector-adstack A1): a whole-tensor v accumulates with
   // one vector fadd (is_real on the element type covers the TensorType case).
   QD_ASSERT(is_real(stmt->v->ret_type.get_element_type()));
+  // P2b LSE-3 (§一百二十八): under the LSE3-only arm (QD_ADSTACK_LSE3 without
+  // the exempt pair envs) the slot types as a plain [4 x float] ARRAY - a
+  // single fadd on an array type is illegal IR. Decompose the RMW into
+  // per-lane scalar fadds (ExtractValue/FAdd/InsertValue), which is also the
+  // arithmetic shape the env-off baseline used (one scalar fadd per lane
+  // stack), so every lane's contraction form matches env-off and CPU
+  // numerics stay bitwise. The exempt pair-env path (QD_VECTOR_ADSTACK)
+  // keeps its historical vector fadd.
+  if (is_vector_adstack_slot_dtype(stack->dt) && !scalarize_vec_exempt_enabled() &&
+      !llvm::dyn_cast<llvm::FixedVectorType>(adjoint_ty)) {
+    QD_ASSERT(llvm::dyn_cast<llvm::ArrayType>(adjoint_ty) != nullptr);
+    llvm::Value *v_val = llvm_val[stmt->v];
+    auto *arr_ty = llvm::cast<llvm::ArrayType>(adjoint_ty);
+    const uint64_t n = arr_ty->getNumElements();
+    // The LSE-3 class is width 4; the array width equals the padded slot
+    // width (4 for width 4), so v_val's array lanes line up with the slot.
+    llvm::Value *accum = llvm::UndefValue::get(arr_ty);
+    for (unsigned lane = 0; lane < n; lane++) {
+      auto *old_lane = builder->CreateExtractValue(old_val, {lane});
+      auto *v_lane = builder->CreateExtractValue(v_val, {lane});
+      auto *new_lane = builder->CreateFAdd(old_lane, v_lane);
+      accum = builder->CreateInsertValue(accum, new_lane, {lane});
+    }
+    builder->CreateStore(accum, adjoint_ptr);
+    return;
+  }
   auto new_val = builder->CreateFAdd(old_val, llvm_val[stmt->v]);
   builder->CreateStore(new_val, adjoint_ptr);
 }
