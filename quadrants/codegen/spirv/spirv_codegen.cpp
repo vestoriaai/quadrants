@@ -85,8 +85,10 @@ bool wide_vec_value_class_enabled() {
   // M1 tensor-native form (QD_TN_NATIVE): listed kernels' reverse compiles
   // keep exempt-class values whole, so the >4-lane SPIR-V chunked value class
   // must admit them with the global env unset (per-call bit, outside the
-  // static-once lambda above). Widths stay bounded by scalarize's
-  // QD_VEC_EXEMPT_MAXW window - nothing wider than that reaches codegen.
+  // static-once lambda above). Widths stay bounded by scalarize's window -
+  // QD_VEC_EXEMPT_MAXW, plus the M2 per-kernel tn lift (max(env, 6), see
+  // exempt_window_max_width in transforms/scalarize.cpp) - nothing wider
+  // than that reaches codegen.
   const bool armed = enabled || vecsel::tn_native_for_current_kernel();
   // perf/vec-selective (P2a): per-kernel suppression so a shuffle-class
   // reverse kernel compiles exactly as it would with the env unset.

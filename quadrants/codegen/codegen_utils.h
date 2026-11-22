@@ -48,7 +48,11 @@ inline int codegen_vec_exempt_max_width() {
     int v = std::atoi(env);
     return v >= 3 ? v : 4;
   }();
-  return max_w;
+  // M2 tn-native lift (see exempt_window_max_width in transforms/scalarize.cpp
+  // - must track it exactly): a tn-armed kernel's compile covers the
+  // spatial-vector width 6 without the global env.
+  const int lift = vecsel::tn_native_exempt_width_lift();
+  return lift > max_w ? lift : max_w;
 }
 
 inline bool codegen_vec_exempt_value_type(const CompileConfig &config, const Type *dt) {

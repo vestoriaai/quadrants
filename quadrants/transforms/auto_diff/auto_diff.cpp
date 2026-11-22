@@ -36,24 +36,32 @@ void auto_diff(IRNode *root, const CompileConfig &config, AutodiffMode autodiff_
 
     // M1 tensor-AD channel (QD_TN_NATIVE, 素材-tensor-native-迁移评估 §2.2):
     // a per-kernel allowlisted reverse compile takes the stackless pipeline -
-    // residual plan first (S1 feasibility + save-set decision), then
+    // residual plan first (form feasibility + save-set decision), then
     // make_adjoint WITHOUT the adstack family (no promote_ssa_to_local_var /
-    // replace_local_var_with_stacks / eliminate_recomputable: the S1 plan is
+    // replace_local_var_with_stacks / eliminate_recomputable: the plan is
     // recompute-all, history-free). Downstream, scalarize keeps exempt-class
     // tensor values whole (vec_selective.h arms the exempt family for this
     // scope), so the adjoint arithmetic reaches codegen in dense tensor form.
     // An infeasible plan falls back to the scalar channel verbatim with a loud
     // gap summary - the honest-gap mechanism of the M1 skeleton.
+    // M2: the planner admits a second form (S2 row-structure: ≤2-level
+    // world×row nesting with clean body); both forms take the same stackless
+    // pipeline. Messages carry the kernel name (batch census consumes them).
     bool tn_channel = vecsel::tn_native_for_current_kernel();
     if (tn_channel) {
+      const std::string kname = vecsel::tl_gate.name != nullptr ? *vecsel::tl_gate.name : "?";
       const tn::ResidualPlan plan = tn::plan_residual_materialization(root);
-      if (!plan.s1_feasible()) {
-        QD_WARN("[tn-native] kernel falls back to the scalar AD channel: residual plan gaps: [{}]",
-                plan.gap_summary());
+      if (!plan.tensor_feasible()) {
+        QD_WARN("[tn-native] kernel {} falls back to the scalar AD channel: residual plan gaps: [{}]",
+                kname, plan.gap_summary());
         tn_channel = false;
+      } else if (plan.s1_feasible()) {
+        QD_INFO("[tn-native] S1 tensor form: kernel={} loops={} branches={} tensor-allocas={} saves=0 (recompute-all)",
+                kname, plan.n_loops, plan.n_branches, plan.n_tensor_allocas);
       } else {
-        QD_INFO("[tn-native] S1 tensor form: loops={} branches={} tensor-allocas={} saves=0 (recompute-all)",
-                plan.n_loops, plan.n_branches, plan.n_tensor_allocas);
+        QD_INFO("[tn-native] S2 row tensor form: kernel={} loops={} nested={} depth={} branches={} tensor-allocas={} saves=0 (recompute-all)",
+                kname, plan.n_loops, plan.n_nested_loops, plan.max_loop_depth, plan.n_branches,
+                plan.n_tensor_allocas);
       }
     }
 

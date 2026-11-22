@@ -31,11 +31,13 @@
 // comma/colon-separated kernel-name whitelist whose REVERSE-mode compiles take
 // the tensor-AD channel (auto_diff.cpp: stackless make_adjoint + residual
 // materialization plan) and keep exempt-class tensor values whole through
-// scalarize ("tensor form"). Default unset = empty whitelist = every kernel
-// compiles exactly as before (zero perturbation). The env is read PER CALL on
-// both ends (no static snapshot; LSE-2/§一百二十三 per-call fingerprint
-// discipline) because the offline-cache fingerprints hash the raw env per key
-// computation and a mid-process flip must re-key, not alias.
+// scalarize ("tensor form"). M1 shipped whitelist-mode (unset = empty = zero
+// perturbation); M2 flips the default ON (unset = built-in batch-proven set,
+// see tn_native_default_names; "off" restores the empty list verbatim). The
+// env is read PER CALL on both ends (no static snapshot; LSE-2/§一百二十三
+// per-call fingerprint discipline) because the offline-cache fingerprints hash
+// the raw env per key computation and a mid-process flip must re-key, not
+// alias.
 //
 // Header-only by design: the predicates are consumed from low-level headers
 // (ir/statements.h, codegen/codegen_utils.h) that must not grow link
@@ -126,18 +128,68 @@ inline bool latency_chain_rule(const std::string &kernel_name) {
 // Matching reuses the '_'-bounded token containment above, so "cdof" matches
 // "_cdof_<hash>_0_reverse_grad" but not "_flex_face_kinematics_...". Parsed
 // per call (compile-scope setup only, ~once per kernel compile): the value
-// participates in both offline-cache fingerprints, so an unset/empty list is
-// the zero-perturbation default and a flip mid-process re-keys the cache
-// instead of aliasing a scalar-form binary under a tensor-form env.
+// participates in both offline-cache fingerprints, so a flip mid-process
+// re-keys the cache instead of aliasing a scalar-form binary under a
+// tensor-form env.
+//
+// M2 默认开 (§一百三十四 M2 清单 ③): UNSET now resolves to the built-in
+// batch-proven default set ("auto" semantics) - every listed kernel's reverse
+// compile takes the tensor-AD channel with no env arming. The set contains
+// exactly the kernels that passed the M2 batch gates (CPU three-model SHA
+// bitwise + metal hum64 all-key adjudication + ktime not-worse + suites):
+// S1 pure-element set (incl. the M1 first three) plus the S2 row-structure
+// subset admitted by the v1 planner rule. Explicit values:
+//   QD_TN_NATIVE=off|none|0  -> empty list (全关态, M1 zero-perturbation form;
+//                                the A/B off arm and the off-state suites)
+//   QD_TN_NATIVE=auto        -> the built-in default set (same as unset)
+//   QD_TN_NATIVE=a:b,*       -> explicit list ("*" = every kernel, census arm)
+// Fingerprint note: both ends hash the RAW env string. unset ("") and "off"
+// hash differently though they resolve differently here - conservative
+// re-key, never aliasing. A stale M1-wheel cache cannot alias either: the
+// offline-cache key also carries the loaded-lib fingerprint, which changes
+// with this wheel.
+inline const std::vector<std::string> &tn_native_default_names() {
+  // M2 batch-proven set (§一百三十五). Red-light kernels drop out of THIS
+  // list (fallback stays available via explicit listing) - the list is the
+  // default-on decision record. The set below is the CANDIDATE set for the
+  // batch gates; entries that fail any gate are removed before release and
+  // recorded in the ledger.
+  static const std::vector<std::string> names = {
+      // ---- S1 pure-element (M1 first three + M2 wide-3/4 batch) ----
+      "subtree_com_init",             // M1 首核 (vec3)
+      "subtree_div",                  // M1 首核 (守卫除 vec3)
+      "cdof",                         // M1 首核 (spatial_vector w6; window lift below)
+      "zero_energy",                  // S1 fill
+      "geom_local_to_global",         // S1 逐 geom
+      "next_velocity",                // S1 积分
+      "compute_damping_deriv",        // S1
+      "cinert",                       // S1 逐体惯量 (mat3 部分保持标量 - exempt 只覆盖 1-D f32)
+      "compute_body_inertial_frames", // S1
+      "compute_body_matrices",        // S1
+      "site_local_to_global",         // S1
+      "qfrc_smooth",                  // S1 fill 类
+      "zero_constraint_counts",       // S1 fill 类
+      // ---- S2 row-structure (M2 v1 规则件: ≤2 层 world×行 + 张量算术) ----
+      "flex_edges",                   // S2 行结构 (flex 族)
+      "flex_nodes",                   // S2 行结构 (flex 族)
+      "transmission_while_pw_spec",   // S2 行结构 (while 已预特化为两层 a3 形态)
+  };
+  // 刻意不入默认 (缺口/红灯记录, 详见台账 §一百三十五): next_time 与
+  // subtree_accumulate 族 (in-place RMW → 残差 twin 件, M3); loss_terminal/
+  // kern 闭包核 (forward atomics); friction/equality 族 (atomics);
+  // _M/tendon_armature (while); next_position (planner-clean 但 census-S4
+  // 散射重, 形态未过门 → M3); flex_vertices/flex_face_kinematics (深度 ≥3/
+  // while); kinematics_tree/apply_ft (S3/S4, M3 主刀面)。
+  return names;
+}
+
 inline bool tn_native_name_listed(const std::string &kernel_name) {
   const char *env = std::getenv("QD_TN_NATIVE");
-  if (env == nullptr) {
+  const std::string list(env == nullptr ? "auto" : env);
+  if (list.empty() || list == "off" || list == "none" || list == "0") {
     return false;
   }
-  const std::string list(env);
-  if (list.empty()) {
-    return false;
-  }
+  const bool use_default = list == "auto";
   std::size_t pos = 0;
   while (pos <= list.size()) {
     std::size_t end = list.find_first_of(",:", pos);
@@ -152,8 +204,25 @@ inline bool tn_native_name_listed(const std::string &kernel_name) {
     }
     pos = end + 1;
   }
+  if (use_default) {
+    for (const auto &a : tn_native_default_names()) {
+      if (contains_name_token(kernel_name, a)) {
+        return true;
+      }
+    }
+  }
   return false;
 }
+
+// M2 exempt-window lift for tn-armed kernels: the tensor form of a listed
+// kernel keeps exempt-class values whole, and cdof's spatial_vector operands
+// are width 6 - beyond the default [3,4] window. Rather than requiring the
+// global QD_VEC_EXEMPT_MAXW env (M1's armed protocol), the per-kernel tn bit
+// lifts the window max to at least 6 for THAT kernel's compile only (see
+// tn_native_exempt_width_lift below, defined after the gate predicates).
+// The lift is a pure function of the two fingerprinted envs (QD_TN_NATIVE
+// raw + QD_VEC_EXEMPT_MAXW raw), so cache keys stay sound without new
+// entries.
 
 // Per-thread compile context. `name` aliases the RAII object's owned copy.
 struct GateState {
@@ -238,6 +307,15 @@ inline bool suppressed_for_current_kernel() {
 // process default.
 inline bool tn_native_for_current_kernel() {
   return tl_gate.tn_native;
+}
+
+// M2 exempt-window lift for tn-armed kernels (see the block comment at the
+// whitelist): cdof's spatial_vector width 6 rides the per-kernel tn bit, no
+// global QD_VEC_EXEMPT_MAXW arming needed. Consumers: exempt_window_max_width
+// (transforms/scalarize.cpp) and codegen_vec_exempt_max_width
+// (codegen/codegen_utils.h) - both take max(env, lift).
+inline int tn_native_exempt_width_lift() {
+  return tn_native_for_current_kernel() ? 6 : 0;
 }
 
 }  // namespace quadrants::lang::vecsel

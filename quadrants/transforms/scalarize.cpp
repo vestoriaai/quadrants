@@ -125,7 +125,12 @@ int exempt_window_max_width() {
     int v = std::atoi(env);
     return v >= 3 ? v : 4;
   }();
-  return max_w;
+  // M2 tn-native lift (vec_selective.h): a tn-armed kernel's compile widens
+  // its OWN window to cover the spatial-vector width 6 (cdof default-on needs
+  // it without the global env armed). Per-call: pure function of the two
+  // fingerprinted envs, no new cache-key entry.
+  const int lift = vecsel::tn_native_exempt_width_lift();
+  return lift > max_w ? lift : max_w;
 }
 
 // W0 pad account (why single padded <w> slots, not 2x vec3 refactoring):
