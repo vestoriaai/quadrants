@@ -3,6 +3,7 @@
 #include "quadrants/transforms/auto_diff/make_adjoint.h"
 #include "quadrants/transforms/auto_diff/make_dual.h"
 #include "quadrants/transforms/auto_diff/post_adjoint_cleanup.h"
+#include "quadrants/transforms/auto_diff/residual_plan.h"
 #include "quadrants/transforms/auto_diff/validation.h"
 
 #include <cstdlib>
@@ -11,6 +12,7 @@
 #include "quadrants/ir/analysis.h"
 #include "quadrants/ir/ir.h"
 #include "quadrants/ir/transforms.h"
+#include "quadrants/util/vec_selective.h"
 
 namespace quadrants::lang {
 
@@ -31,7 +33,42 @@ void auto_diff(IRNode *root, const CompileConfig &config, AutodiffMode autodiff_
       }
     }
     regulate_tensor_typed_statements(root);
-    if (use_stack) {
+
+    // M1 tensor-AD channel (QD_TN_NATIVE, 素材-tensor-native-迁移评估 §2.2):
+    // a per-kernel allowlisted reverse compile takes the stackless pipeline -
+    // residual plan first (S1 feasibility + save-set decision), then
+    // make_adjoint WITHOUT the adstack family (no promote_ssa_to_local_var /
+    // replace_local_var_with_stacks / eliminate_recomputable: the S1 plan is
+    // recompute-all, history-free). Downstream, scalarize keeps exempt-class
+    // tensor values whole (vec_selective.h arms the exempt family for this
+    // scope), so the adjoint arithmetic reaches codegen in dense tensor form.
+    // An infeasible plan falls back to the scalar channel verbatim with a loud
+    // gap summary - the honest-gap mechanism of the M1 skeleton.
+    bool tn_channel = vecsel::tn_native_for_current_kernel();
+    if (tn_channel) {
+      const tn::ResidualPlan plan = tn::plan_residual_materialization(root);
+      if (!plan.s1_feasible()) {
+        QD_WARN("[tn-native] kernel falls back to the scalar AD channel: residual plan gaps: [{}]",
+                plan.gap_summary());
+        tn_channel = false;
+      } else {
+        QD_INFO("[tn-native] S1 tensor form: loops={} branches={} tensor-allocas={} saves=0 (recompute-all)",
+                plan.n_loops, plan.n_branches, plan.n_tensor_allocas);
+      }
+    }
+
+    if (tn_channel) {
+      auto IB = identify_independent_blocks(root);
+      reverse_outer_loops(root, IB);
+      type_check(root, config);
+      for (auto ib : IB) {
+        make_adjoint(ib);
+        type_check(root, config);
+        backup_ssa(ib);
+        coalesce_ad_stack_loads(ib);
+        irpass::analysis::verify_if_debug(root, config);
+      }
+    } else if (use_stack) {
       auto IB = identify_independent_blocks(root);
       reverse_outer_loops(root, IB);
 

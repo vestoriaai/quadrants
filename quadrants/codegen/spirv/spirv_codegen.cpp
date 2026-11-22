@@ -82,9 +82,15 @@ bool wide_vec_value_class_enabled() {
     const char *env = std::getenv("QD_SCALARIZE_VEC_EXEMPT");
     return env != nullptr && std::string(env) == "1";
   }();
+  // M1 tensor-native form (QD_TN_NATIVE): listed kernels' reverse compiles
+  // keep exempt-class values whole, so the >4-lane SPIR-V chunked value class
+  // must admit them with the global env unset (per-call bit, outside the
+  // static-once lambda above). Widths stay bounded by scalarize's
+  // QD_VEC_EXEMPT_MAXW window - nothing wider than that reaches codegen.
+  const bool armed = enabled || vecsel::tn_native_for_current_kernel();
   // perf/vec-selective (P2a): per-kernel suppression so a shuffle-class
   // reverse kernel compiles exactly as it would with the env unset.
-  return enabled && !vecsel::suppressed_for_current_kernel();
+  return armed && !vecsel::suppressed_for_current_kernel();
 }
 
 // True for the exempt vec class: 1-D Tensor[3..16] x f32. Widths 3 and 4 map

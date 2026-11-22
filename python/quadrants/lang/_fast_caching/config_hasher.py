@@ -49,6 +49,11 @@ CODEGEN_ENV_VARS = (
     # fusion into Tensor[4] slots). Both change the compiled kernel.
     "QD_ADSTACK_LSE2",
     "QD_ADSTACK_LSE3",
+    # M1 tensor-native form gate (素材-tensor-native-迁移评估 §4.1): per-kernel
+    # reverse-compile form channel (stackless make_adjoint + residual plan +
+    # scalarize exempt arm). Mirrors get_codegen_env_fingerprint in
+    # quadrants/analysis/offline_cache_util.cpp (kept in sync manually).
+    "QD_TN_NATIVE",
 )
 
 # Exact key names that do not feed codegen. Matched by full name rather than by prefix, so that config fields added

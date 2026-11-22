@@ -105,10 +105,15 @@ static std::string get_codegen_env_fingerprint() {
       // sequence.
       "QD_ADSTACK_GUARD",
       // P2b LSE-2/LSE-3 (§一百二十八): IR-layer adstack transforms at the tail
-      // of offload_to_executable (push->load-top SSA relay; per-lane stack
-      // quad fusion into Tensor[4] slots). Both change the compiled kernel.
+      // of offload_to_executable (push->load-top SSA relay; per-lane stack quad
+      // fusion into Tensor[4] slots). Both change the compiled kernel.
       "QD_ADSTACK_LSE2",
       "QD_ADSTACK_LSE3",
+      // M1 tensor-native form gate (素材-tensor-native-迁移评估 §4.1): per-kernel
+      // reverse-compile form channel (stackless make_adjoint + residual plan +
+      // scalarize exempt arm). A different whitelist value is a different
+      // binary for the same config, so the raw env must reach the key.
+      "QD_TN_NATIVE",
   };
   BinaryOutputSerializer serializer;
   serializer.initialize();

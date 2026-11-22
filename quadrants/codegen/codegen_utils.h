@@ -22,9 +22,14 @@ inline bool scalarize_vec_exempt_enabled() {
     const char *env = std::getenv("QD_SCALARIZE_VEC_EXEMPT");
     return env != nullptr && std::string(env) == "1";
   }();
+  // M1 tensor-native form (QD_TN_NATIVE): listed kernels' reverse compiles arm
+  // the exempt value class with the global env unset (per-call bit, outside
+  // the static-once lambda). Must track vec_exempt_enabled() in
+  // transforms/scalarize.cpp exactly.
+  const bool armed = enabled || vecsel::tn_native_for_current_kernel();
   // perf/vec-selective (P2a): per-kernel suppression, must track
   // vec_exempt_enabled() in transforms/scalarize.cpp exactly.
-  return enabled && !vecsel::suppressed_for_current_kernel();
+  return armed && !vecsel::suppressed_for_current_kernel();
 }
 
 // Exempt-window widening (perf/exempt-widen): inclusive [3, MAXW] instead of

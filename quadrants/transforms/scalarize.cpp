@@ -45,11 +45,20 @@ bool vec_exempt_enabled() {
     const char *env = std::getenv("QD_SCALARIZE_VEC_EXEMPT");
     return env != nullptr && std::string(env) == "1";
   }();
+  // M1 tensor-native form (QD_TN_NATIVE): a listed kernel's REVERSE compile
+  // takes the tensor-AD channel and needs the exempt value class armed for
+  // that kernel even with the global env unset (the per-kernel form decision
+  // is stronger than the process-wide window). The tn bit is per-call (the
+  // ScopedKernelGate reads the env per compile scope), so it must stay
+  // OUTSIDE the static-once lambda above.
+  const bool armed = enabled || vecsel::tn_native_for_current_kernel();
   // perf/vec-selective (P2a): under QD_VEC_SELECTIVE the whole exempt family is
   // suppressed per kernel class (shuffle-class reverse kernels and every
   // forward compile fall back to the scalar default). QD_VEC_SELECTIVE=0 keeps
-  // the R3 global-switch semantics verbatim (suppression never fires).
-  return enabled && !vecsel::suppressed_for_current_kernel();
+  // the R3 global-switch semantics verbatim (suppression never fires). A
+  // tn-native kernel is allowlisted at the gate (allow |= tn_native), so the
+  // suppression below never fires for it.
+  return armed && !vecsel::suppressed_for_current_kernel();
 }
 
 // Vector adstack (perf/vector-adstack A1): QD_VECTOR_ADSTACK=1 (requires

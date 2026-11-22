@@ -26,6 +26,17 @@
 // calibrated from the S0 per-kernel A/B census; unknown kernels default to
 // scalar (selective = only proven-benefit kernels get the window).
 //
+// M1 tensor-native form gate (QD_TN_NATIVE, 素材-tensor-native-迁移评估 §4.1):
+// a SECOND per-kernel decision layered on the same RAII scope - a
+// comma/colon-separated kernel-name whitelist whose REVERSE-mode compiles take
+// the tensor-AD channel (auto_diff.cpp: stackless make_adjoint + residual
+// materialization plan) and keep exempt-class tensor values whole through
+// scalarize ("tensor form"). Default unset = empty whitelist = every kernel
+// compiles exactly as before (zero perturbation). The env is read PER CALL on
+// both ends (no static snapshot; LSE-2/§一百二十三 per-call fingerprint
+// discipline) because the offline-cache fingerprints hash the raw env per key
+// computation and a mid-process flip must re-key, not alias.
+//
 // Header-only by design: the predicates are consumed from low-level headers
 // (ir/statements.h, codegen/codegen_utils.h) that must not grow link
 // dependencies; inline thread_local keeps one state per thread across TUs.
@@ -109,11 +120,50 @@ inline bool latency_chain_rule(const std::string &kernel_name) {
   return false;
 }
 
+// ---------------------------------------------------------------------------
+// M1 tensor-native whitelist (QD_TN_NATIVE). Format: comma- or colon-separated
+// engine-library kernel-name tokens, e.g. "QD_TN_NATIVE=subtree_com_init:cdof".
+// Matching reuses the '_'-bounded token containment above, so "cdof" matches
+// "_cdof_<hash>_0_reverse_grad" but not "_flex_face_kinematics_...". Parsed
+// per call (compile-scope setup only, ~once per kernel compile): the value
+// participates in both offline-cache fingerprints, so an unset/empty list is
+// the zero-perturbation default and a flip mid-process re-keys the cache
+// instead of aliasing a scalar-form binary under a tensor-form env.
+inline bool tn_native_name_listed(const std::string &kernel_name) {
+  const char *env = std::getenv("QD_TN_NATIVE");
+  if (env == nullptr) {
+    return false;
+  }
+  const std::string list(env);
+  if (list.empty()) {
+    return false;
+  }
+  std::size_t pos = 0;
+  while (pos <= list.size()) {
+    std::size_t end = list.find_first_of(",:", pos);
+    if (end == std::string::npos) {
+      end = list.size();
+    }
+    if (end > pos) {
+      const std::string token = list.substr(pos, end - pos);
+      if (token == "*" || contains_name_token(kernel_name, token)) {
+        return true;
+      }
+    }
+    pos = end + 1;
+  }
+  return false;
+}
+
 // Per-thread compile context. `name` aliases the RAII object's owned copy.
 struct GateState {
   const std::string *name{nullptr};
   bool reverse_mode{false};
   bool allow{false};
+  // M1 tensor-native form bit: reverse-mode compile of a QD_TN_NATIVE-listed
+  // kernel. Consulted by the tensor-AD channel (auto_diff.cpp), the scalarize
+  // exempt arm and the SPIR-V wide value class.
+  bool tn_native{false};
 };
 
 inline thread_local GateState tl_gate;
@@ -127,10 +177,14 @@ class ScopedKernelGate {
     prev_ = tl_gate;
     tl_gate.name = &name_;
     tl_gate.reverse_mode = reverse_mode;
+    tl_gate.tn_native = reverse_mode && tn_native_name_listed(name_);
     // Reverse-only targeting: the S0/R3 labels are reverse-kernel ratios, and
     // forward compiles of the same names feed the vfd shadow chain whose CPU
     // wall the wide window measurably hurts (§九十) - keep them scalar.
-    tl_gate.allow = reverse_mode && latency_chain_rule(name_);
+    // A tensor-native-armed kernel ALSO opens the vec-exempt window for its
+    // reverse compile: the tensor form needs exempt-class values kept whole,
+    // and the tn bit is strictly stronger than the latency-chain allowlist.
+    tl_gate.allow = reverse_mode && (latency_chain_rule(name_) || tl_gate.tn_native);
   }
 
   ~ScopedKernelGate() {
@@ -176,6 +230,14 @@ inline bool suppressed_for_current_kernel() {
     return true;
   }
   return !tl_gate.allow;
+}
+
+// The M1 form-bit predicate: true only inside a reverse-mode compile scope of
+// a QD_TN_NATIVE-listed kernel. Unscoped consumers (runtime marshalling,
+// program init) always see scalar, same contract as the exempt family's
+// process default.
+inline bool tn_native_for_current_kernel() {
+  return tl_gate.tn_native;
 }
 
 }  // namespace quadrants::lang::vecsel
