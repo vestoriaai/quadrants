@@ -3614,22 +3614,25 @@ void TaskCodeGenLLVM::visit(AdStackAccAdjointStmt *stmt) {
   // Vector adstack (perf/vector-adstack A1): a whole-tensor v accumulates with
   // one vector fadd (is_real on the element type covers the TensorType case).
   QD_ASSERT(is_real(stmt->v->ret_type.get_element_type()));
-  // P2b LSE-3 (§一百二十八): under the LSE3-only arm (QD_ADSTACK_LSE3 without
-  // the exempt pair envs) the slot types as a plain [4 x float] ARRAY - a
-  // single fadd on an array type is illegal IR. Decompose the RMW into
-  // per-lane scalar fadds (ExtractValue/FAdd/InsertValue), which is also the
-  // arithmetic shape the env-off baseline used (one scalar fadd per lane
-  // stack), so every lane's contraction form matches env-off and CPU
-  // numerics stay bitwise. The exempt pair-env path (QD_VECTOR_ADSTACK)
-  // keeps its historical vector fadd.
+  // P2b LSE-3 (§一百二十八; batch-2 relax n in {3,4}, §一百三十一): under the
+  // LSE3-only arm (QD_ADSTACK_LSE3 without the exempt pair envs) the slot
+  // types as a plain [n x float] ARRAY - a single fadd on an array type is
+  // illegal IR. Decompose the RMW into per-lane scalar fadds
+  // (ExtractValue/FAdd/InsertValue), which is also the arithmetic shape the
+  // env-off baseline used (one scalar fadd per lane stack), so every lane's
+  // contraction form matches env-off and CPU numerics stay bitwise. The
+  // exempt pair-env path (QD_VECTOR_ADSTACK) keeps its historical vector
+  // fadd.
   if (is_vector_adstack_slot_dtype(stack->dt) && !scalarize_vec_exempt_enabled() &&
       !llvm::dyn_cast<llvm::FixedVectorType>(adjoint_ty)) {
     QD_ASSERT(llvm::dyn_cast<llvm::ArrayType>(adjoint_ty) != nullptr);
     llvm::Value *v_val = llvm_val[stmt->v];
     auto *arr_ty = llvm::cast<llvm::ArrayType>(adjoint_ty);
     const uint64_t n = arr_ty->getNumElements();
-    // The LSE-3 class is width 4; the array width equals the padded slot
-    // width (4 for width 4), so v_val's array lanes line up with the slot.
+    // The LSE-3 class is n in {3,4}; the [n x float] array view touches only
+    // the first n f32 elems of the pow2-padded slot (pad lanes are
+    // memset-zeroed at push and never read), so v_val's array lanes line up
+    // with the slot's real lanes one-to-one.
     llvm::Value *accum = llvm::UndefValue::get(arr_ty);
     for (unsigned lane = 0; lane < n; lane++) {
       auto *old_lane = builder->CreateExtractValue(old_val, {lane});

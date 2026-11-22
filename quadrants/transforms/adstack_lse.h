@@ -17,8 +17,8 @@
 // kernels afterwards - the _kinematics_tree reverse_grad class).
 //
 // (LSE-3 is NOT a pass: QD_ADSTACK_LSE3 extends scalarize's
-// is_vector_adstack_dtype keep-whole class to width-4 f32 tensor adstacks -
-// see transforms/scalarize.cpp `is_lse3_adstack_dtype`.)
+// is_vector_adstack_dtype keep-whole class to 1-D Tensor[3|4] x f32 tensor
+// adstacks - see transforms/scalarize.cpp `is_lse3_adstack_dtype`.)
 
 #include "quadrants/ir/ir.h"
 

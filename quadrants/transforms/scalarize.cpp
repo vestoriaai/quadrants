@@ -180,21 +180,24 @@ bool is_exempt_int_mask_type(const DataType &dt) {
 // True when `dt` (an AdStackAllocaStmt::dt) belongs to the vector-adstack
 // exempt class (see vector_adstack_enabled above).
 //
-// P2b LSE-3 first cluster (§一百二十八, env QD_ADSTACK_LSE3, default OFF):
-// width-4 f32 tensor adstacks ALSO keep their whole-tensor slot - WITHOUT the
-// V1 arithmetic exemption. This is the "V1 vector passthrough" hybrid the
-// visitors below already implement: split tensor arithmetic reassembles to a
-// MatrixInit at every consumer (immediate_modifier_.replace_usages_with in
-// visit(Unary/Binary/...)), and whole-tensor load-top values feeding per-lane
-// consumers go through park_tensor_val (A42 parking: fresh tensor alloca +
-// whole store + per-lane MatrixPtr/LocalLoad reads) - which lowers to an
-// OpTypeVector value slot with register-level lane distribution on SPIR-V and
-// a mem2reg-promotable [4 x f32] alloca on CPU. Every push/pop/load-top/
-// load-top-adj/acc-adj site of the cluster then costs ONE vec4 heap slot
-// transaction instead of four scalar ones (the $430-433 xquat fleet class of
-// _kinematics_tree reverse, the heaviest per-lane cluster in the A0 census).
-// First cluster is width 4 only; the codegen slot sizing/types come from
-// statements.h is_vector_adstack_slot_dtype, which the same env arms.
+// P2b LSE-3 (§一百二十八, env QD_ADSTACK_LSE3, default OFF; §一百二十九 first
+// cluster = width 4 only, §一百三十一 batch-2 relax = n in {3,4}):
+// 1-D Tensor[3|4] x f32 tensor adstacks ALSO keep their whole-tensor slot -
+// WITHOUT the V1 arithmetic exemption. This is the "V1 vector passthrough"
+// hybrid the visitors below already implement: split tensor arithmetic
+// reassembles to a MatrixInit at every consumer (immediate_modifier_.
+// replace_usages_with in visit(Unary/Binary/...)), and whole-tensor load-top
+// values feeding per-lane consumers go through park_tensor_val (A42 parking:
+// fresh tensor alloca + whole store + per-lane MatrixPtr/LocalLoad reads) -
+// which lowers to an OpTypeVector value slot with register-level lane
+// distribution on SPIR-V and a mem2reg-promotable [n x f32] alloca on CPU.
+// Every push/pop/load-top/load-top-adj/acc-adj site of the cluster then costs
+// ONE vec heap-slot transaction instead of n scalar ones (the $430-433 xquat
+// width-4 fleet + the vec3 triple-cluster fleet of xpos/xanchor/xaxis of
+// _kinematics_tree reverse - batch-2 census: all 37 per-lane value stacks of
+// the A0 census fold into 11 Tensor[3] + 1 Tensor[4] kept-whole stacks). Slot sizing/types
+// come from statements.h is_vector_adstack_slot_dtype (window [3, MAXW],
+// CPU pow2 pad / SPIR-V vec4-granule), which the same env arms.
 bool lse3_adstack_keep_whole_enabled() {
   // Static caches ONLY the env constant (same contract as the sibling gates
   // above; the offline-cache fingerprints hash the raw env per call).
@@ -205,15 +208,19 @@ bool lse3_adstack_keep_whole_enabled() {
   return env_on;
 }
 
-// LSE-3 value class: 1-D Tensor[4] x f32 (the xquat shape). Used both for
-// AdStackAllocaStmt::dt (keep-whole stacks) and for the whole-tensor
-// store/load/park statements those stacks' values flow through (the
-// whole-store keep, whole-load keep and Gather park-slot protection below
-// must accept the same class, or a kept-whole stack's A42 park would be split
-// by ScalarizePointers into per-element allocas and the parked whole-vector
-// store's dest would dangle at codegen - the null-operand/query_value failure
-// class the A42-park fix guards for the exempt class).
-bool lse3_vec4_value_type(const DataType &dt) {
+// LSE-3 value class: 1-D Tensor[3|4] x f32 (the xquat width-4 shape and the
+// xpos/xanchor/xaxis width-3 shapes). Used both for AdStackAllocaStmt::dt
+// (keep-whole stacks) and for the whole-tensor store/load/park statements
+// those stacks' values flow through (the whole-store keep, whole-load keep
+// and Gather park-slot protection below must accept the same class, or a
+// kept-whole stack's A42 park would be split by ScalarizePointers into
+// per-element allocas and the parked whole-vector store's dest would dangle
+// at codegen - the null-operand/query_value failure class the A42-park fix
+// guards for the exempt class). Width window {3,4} matches the slot
+// machinery's default window (statements.h is_vector_adstack_slot_dtype
+// [3, QD_VEC_EXEMPT_MAXW=4]) - n=3 rides the same pow2-padded CPU slot /
+// single vec4-granule SPIR-V slot the width-4 first cluster used.
+bool lse3_vec_value_type(const DataType &dt) {
   if (!lse3_adstack_keep_whole_enabled()) {
     return false;
   }
@@ -222,12 +229,13 @@ bool lse3_vec4_value_type(const DataType &dt) {
     return false;
   }
   auto *tensor = p->cast<TensorType>();
-  return tensor->get_shape().size() == 1 && tensor->get_num_elements() == 4 &&
+  const int n = tensor->get_num_elements();
+  return tensor->get_shape().size() == 1 && (n == 3 || n == 4) &&
          tensor->get_element_type() == PrimitiveType::f32;
 }
 
 bool is_lse3_adstack_dtype(const DataType &dt) {
-  return lse3_vec4_value_type(dt);
+  return lse3_vec_value_type(dt);
 }
 
 // True for the whole-tensor stores that exist ONLY because of LSE-3
@@ -238,8 +246,8 @@ bool is_lse3_adstack_dtype(const DataType &dt) {
 bool lse3_park_store(LocalStoreStmt *st) {
   return lse3_adstack_keep_whole_enabled() &&
          (st->val->is<AdStackLoadTopStmt>() || st->val->is<AdStackLoadTopAdjStmt>()) &&
-         lse3_vec4_value_type(st->val->ret_type.ptr_removed()) &&
-         st->dest->is<AllocaStmt>() && lse3_vec4_value_type(st->dest->ret_type.ptr_removed());
+         lse3_vec_value_type(st->val->ret_type.ptr_removed()) &&
+         st->dest->is<AllocaStmt>() && lse3_vec_value_type(st->dest->ret_type.ptr_removed());
 }
 
 bool is_vector_adstack_dtype(const DataType &dt) {
@@ -358,7 +366,7 @@ class Scalarize : public BasicStmtVisitor {
               is_exempt_vec_type(st->val->ret_type.ptr_removed())) ||
              // P2b LSE-3: parks of kept-whole stack loads only (see
              // lse3_park_store) - a broader lse3 shape arm would also protect
-             // ordinary frontend tensor[4] locals in adstack-free FORWARD
+             // ordinary frontend tensor[3|4] locals in adstack-free FORWARD
              // kernels, keeping them un-split and shifting their lane
              // lowering (~1ULP forward drift, measured on hum1).
              lse3_park_store(st))) {
@@ -566,7 +574,7 @@ class Scalarize : public BasicStmtVisitor {
       // unaffected. env-off inert.
       if (stmt->src->template is<AllocaStmt>() && whole_store_src_allocas_.count(stmt->src) > 0 &&
           ((vector_adstack_enabled() && is_exempt_vec_type(src_dtype)) ||
-           (lse3_adstack_keep_whole_enabled() && lse3_vec4_value_type(src_dtype)))) {
+           (lse3_adstack_keep_whole_enabled() && lse3_vec_value_type(src_dtype)))) {
         return;
       }
       // Needs scalarize
