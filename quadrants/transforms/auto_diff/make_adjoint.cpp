@@ -31,9 +31,20 @@ namespace {
 // collapses the adjoint ring cascade (the post-vector-adstack t14 residual
 // bulk) while keeping QD_ADJOINT_SSA=0 output bit-identical (legacy ring).
 bool env_adjoint_ssa_enabled() {
+  // §一百四十九: DEFAULT OFF. The pending-SSA collapse is unsound whenever an
+  // adjoint slot is accumulated from a block that dynamically re-executes
+  // relative to the slot's home (cross-block hoisted slots fed by a nested
+  // reversed loop - the `_apply_ft` shape): `base = nullptr` skips the
+  // cross-iteration carry and `base = pending` chains a per-execution SSA, so
+  // the final flush keeps only the LAST dynamic execution's contribution
+  // (g_cdof / g_scom collapsed to the first subtree body's term; klevel
+  // bare-tape RED on the pre-fix engine and still RED under the collapse after
+  // the §一百四十九 value-side fixes). The legacy memory ring (load+add+store
+  // per accumulate) is the production default; QD_ADJOINT_SSA=1 opts into the
+  // collapse for perf experiments pending a consumer-aware redesign.
   static const bool enabled = [] {
     const char *env = std::getenv("QD_ADJOINT_SSA");
-    return !(env != nullptr && std::string(env) == "0");
+    return env != nullptr && std::string(env) == "1";
   }();
   // perf/vec-selective (P2a): per-kernel suppression - the SSA collapse arms
   // only for latency-chain reverse kernels under QD_VEC_SELECTIVE.
@@ -164,6 +175,18 @@ class MakeAdjoint : public ADTransform {
   // every entry of that block, so an empty pending means the content is exactly
   // 0 - no base load. For slots homed elsewhere (or pre-touched), the carried
   // content lives in memory and is loaded once per chain.
+  //
+  // §一百四十九: the pending-SSA shortcuts below are UNSOUND whenever the slot is
+  // accumulated from a block that dynamically re-executes relative to the slot's
+  // home (an accumulate site inside a dynamic loop nested under the home block):
+  // `base = nullptr` skips the cross-iteration carry and `base = pending` chains
+  // an SSA value that is re-defined per dynamic execution, so the final flush
+  // keeps only the LAST dynamic execution's contribution (observed as g_cdof /
+  // g_scom collapsing to the first subtree body's term on _apply_ft). The
+  // collapse (QD_ADJOINT_SSA) is therefore DEFAULT OFF as of this fix - the
+  // legacy memory ring below is the production form; QD_ADJOINT_SSA=1 opts back
+  // into the unsound-in-this-family fast path pending a consumer-aware
+  // redesign.
   void accumulate_ssa(Stmt *slot, Stmt *value) {
     // The pending value must be a value statement: defensively load any
     // pointer-typed input that survived the resolution in accumulate().
@@ -349,32 +372,39 @@ class MakeAdjoint : public ADTransform {
       auto alloca = Stmt::make<AllocaStmt>(adjoint_dtype);
       adjoint_stmt[stmt] = alloca.get();
 
-      // We need to insert the alloca in the block of GlobalLoadStmt when the GlobalLoadStmt is not inside the
+      // We need to insert the alloca in an enclosing block when the primal statement is not inside the
       // currently-processed range-for. Code sample (a and b require grad):
       //
-      // Case 1 (GlobalLoadStmt is outside the for-loop, compute 5 times and accumulate once, alloca history value
+      // Case 1 (the primal is outside the for-loop, compute 5 times and accumulate once, alloca history value
       // is needed):
       // for i in range(5):
-      //     p = a[i]
-      //     q = b[i]
+      //     p = a[i] * b[i]
       //     for _ in range(5)
       //         q += p
-
-      // Case 2 (GlobalLoadStmt is inside the for-loop, compute once and accumulate immediately, alloca history
+      //
+      // Case 2 (the primal is inside the for-loop, compute once and accumulate immediately, alloca history
       // value can be discarded):
       // for i in range(5):
       //     q = b[i]
       //     for _ in range(5)
       //         q += a[i]
-      if (stmt->is<GlobalLoadStmt>() && forward_backup->locate(stmt->as<GlobalLoadStmt>()) == -1) {
-        // Case 1: the GlobalLoadStmt lives in a block outside the currently-processed range-for iteration. Its adjoint
+      //
+      // §一百四十九 vector-load adjoint fix: Case 1 previously applied only to GlobalLoadStmt primals. Any
+      // outer-scope SSA primal whose adjoint is accumulated from inside the inner reversed loop (e.g. the
+      // `rot = vec3(cdof[...])` MatrixInit feeding cross() per body iteration in apply_ft) took Case 2: the
+      // adjoint slot landed in the reversed loop body, its alloca-position zero-init re-ran every reverse
+      // iteration, and only the last reverse iteration's (= first forward iteration's) contribution survived
+      // into the gradient. The placement rule is about the primal's POSITION, not its statement kind -
+      // apply it to every real-typed primal outside the currently-walked forward body.
+      if (forward_backup->locate(stmt) == -1) {
+        // Case 1: the primal lives in a block outside the currently-processed range-for iteration. Its adjoint
         // must persist across all iterations of the inner reversed loop, so the alloca cannot live in the current
         // alloca_block (which would be the inner reversed loop body). Walk up from the primal's enclosing block until
         // we hit one whose owning statement unconditionally dominates both the forward and the reverse code (a loop /
         // offloaded / kernel body, not an if / while body): visit(IfStmt) emits the reverse code into a brand new
         // sibling IfStmt, not back into the forward if-body, so an alloca placed inside the forward branch is
         // SSA-invalid from the reverse branch's point of view and gets DCE'd into silently-zero gradients.
-        Block *target = stmt->as<GlobalLoadStmt>()->parent;
+        Block *target = stmt->parent;
         while (target != nullptr) {
           Stmt *parent_stmt = target->parent_stmt();
           if (parent_stmt == nullptr || parent_stmt->is<RangeForStmt>() || parent_stmt->is<StructForStmt>() ||

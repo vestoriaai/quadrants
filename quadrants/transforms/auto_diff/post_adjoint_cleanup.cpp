@@ -1,6 +1,9 @@
 #include "quadrants/transforms/auto_diff/auto_diff_common.h"
 #include "quadrants/transforms/auto_diff/post_adjoint_cleanup.h"
 
+#include <cstdio>
+#include <typeinfo>
+
 namespace quadrants::lang {
 
 namespace {
@@ -21,14 +24,33 @@ class BackupSSA : public BasicStmtVisitor {
   Block *independent_block;
   std::map<Stmt *, Stmt *> backup_alloca;
   std::unordered_set<SNode *> mutated_snodes_;
-  // QD_ELIM_REMAT_EXT=1 admissions (pure-op interior set + LoopIndex leaves with reverse-twin remap). Mirrors the
-  // eliminate-pass gate so both halves of the rematerialization route see the same chain grammar.
+  // §一百四十九 vector-load adjoint fix: ndarray (ExternalPtr) bases written in the IB, keyed by base ArgLoadStmt.
+  // Gates the extern_load GlobalLoadStmt leaf admission.
+  std::unordered_set<Stmt *> mutated_extern_bases_;
+  // QD_ELIM_REMAT_EXT=1 admissions (pure-op interior set + LoopIndex leaves). Mirrors the eliminate-pass gate so both
+  // halves of the rematerialization route see the same chain grammar.
+  // §一百四十九 correctness mode: the two further admissions (extern_load + temp_remat) are FORCED ON - they are the
+  // tensor-native reverse pass's correctness path for vector intermediates (without them, per-iteration vec3/vec6
+  // values fall to BackupSSA's single overwrite-each-iteration spill = the last-iteration-value defect). The eliminate
+  // pass keeps them env-gated; QD_AD_REMAT_FIX=0 restores the pre-fix spill-only fallback for A/B.
   RecomputableChainAnalyzer::ExtConfig ext_config_;
+
+  static RecomputableChainAnalyzer::ExtConfig backup_ssa_ext_config() {
+    RecomputableChainAnalyzer::ExtConfig config(true, true);
+    config.extern_load = true;
+    config.temp_remat = true;
+    const char *env = std::getenv("QD_AD_REMAT_FIX");
+    if (env != nullptr && std::string(env) == "0") {
+      config = RecomputableChainAnalyzer::ExtConfig::from_env();
+    }
+    return config;
+  }
 
   explicit BackupSSA(Block *independent_block)
       : independent_block(independent_block),
         mutated_snodes_(RecomputableChainAnalyzer::collect_mutated_snodes(independent_block)),
-        ext_config_(RecomputableChainAnalyzer::ExtConfig::from_env()) {
+        mutated_extern_bases_(RecomputableChainAnalyzer::collect_mutated_extern_bases(independent_block)),
+        ext_config_(backup_ssa_ext_config()) {
     allow_undefined_visitor = true;
     invoke_default_visitor = true;
     compute_forward_preorder();
@@ -99,7 +121,7 @@ class BackupSSA : public BasicStmtVisitor {
           auto *ll = op->as<LocalLoadStmt>();
           auto *mp = ll->src->as<MatrixPtrStmt>();
           if (RecomputableChainAnalyzer::is_recomputable(top_val, recomputable_cache_, mutated_snodes_, nullptr,
-                                                         ext_config_) &&
+                                                         ext_config_, mutated_extern_bases_) &&
               is_chain_clone_safe(top_val, stmt)) {
             std::unordered_map<Stmt *, Stmt *> clone_cache;
             Stmt *cloned_top = RecomputableChainCloner::clone_at(top_val, stmt, clone_cache);
@@ -143,19 +165,38 @@ class BackupSSA : public BasicStmtVisitor {
           // `is_chain_clone_safe` adds a per-leaf check on top of `is_recomputable`: each `AdStackLoadTopStmt` chain
           // leaf must satisfy the consumer-aware ancestor predicate (same rule as the bare-`AdStackLoadTopStmt`
           // operand path). On rejection, fall back to the per-IB alloca spill.
-          if (RecomputableChainAnalyzer::is_recomputable(op, recomputable_cache_, mutated_snodes_, nullptr,
-                                                         ext_config_) &&
-              is_chain_clone_safe(op, stmt)) {
+          const char *trace_env = std::getenv("QD_BACKUPSSA_TRACE");
+          const bool trace = trace_env != nullptr && std::string(trace_env) == "1";
+          Stmt *fail_reason = nullptr;
+          const bool reco = RecomputableChainAnalyzer::is_recomputable(op, recomputable_cache_, mutated_snodes_,
+                                                                      trace ? &fail_reason : nullptr, ext_config_,
+                                                                      mutated_extern_bases_);
+          const bool safe = is_chain_clone_safe(op, stmt);
+          if (trace) {
+            const char *kind = op->is<LocalLoadStmt>() ? "LocalLoad"
+                               : op->is<GlobalLoadStmt>() ? "GlobalLoad"
+                               : op->is<LoopIndexStmt>() ? "LoopIndex"
+                               : op->is<MatrixInitStmt>() ? "MatrixInit"
+                               : op->is<BinaryOpStmt>() ? "BinOp"
+                               : op->is<UnaryOpStmt>() ? "UnaryOp" : "Other";
+            std::fprintf(stderr, "[bssa] kind=%s reco=%d safe=%d fail_at=%s\n", kind, (int)reco, (int)safe,
+                         fail_reason != nullptr ? typeid(*fail_reason).name() : "-");
+          }
+          if (reco && safe) {
             std::unordered_map<Stmt *, Stmt *> clone_cache;
             Stmt *cloned = RecomputableChainCloner::clone_at(op, stmt, clone_cache);
             if (cloned != nullptr) {
               stmt->set_operand(i, cloned);
             } else {
               // Clone aborted (reverse-twin out of scope under ext_config_): production spill fallback.
+              if (trace)
+                std::fprintf(stderr, "[bssa] clone_at aborted -> spill\n");
               auto alloca = load(op);
               stmt->set_operand(i, stmt->insert_before_me(Stmt::make<LocalLoadStmt>(alloca)));
             }
           } else {
+            if (trace)
+              std::fprintf(stderr, "[bssa] rejected (reco=%d safe=%d) -> spill\n", (int)reco, (int)safe);
             auto alloca = load(op);
             stmt->set_operand(i, stmt->insert_before_me(Stmt::make<LocalLoadStmt>(alloca)));
           }
@@ -288,7 +329,9 @@ class BackupSSA : public BasicStmtVisitor {
       return true;
     }
     // QD_ELIM_REMAT_EXT loop_index leaf: safe iff the forward loop's reverse twin encloses the consumer - exactly the
-    // condition under which `RecomputableChainCloner::clone_at`'s twin remap succeeds.
+    // condition under which `RecomputableChainCloner::clone_at`'s twin remap succeeds. When no twin encloses but the
+    // forward loop itself does (consumer inside the live forward loop's body), the forward stmt dominates the consumer
+    // and reads the executing iteration - also safe (clone_at returns it verbatim).
     if (ext_config_.loop_index && op->is<LoopIndexStmt>()) {
       return RecomputableChainCloner::reverse_twin_loop_index(op, consumer) != nullptr;
     }
@@ -298,6 +341,17 @@ class BackupSSA : public BasicStmtVisitor {
     if (!is_interior && ext_config_.pure_ops) {
       is_interior = op->is<MatrixInitStmt>() || op->is<GetElementStmt>() || op->is<LinearizeStmt>() ||
                     op->is<IntegerOffsetStmt>() || op->is<RangeAssumptionStmt>();
+    }
+    if (auto *ll = op->cast<LocalLoadStmt>()) {
+      // §一百四十九 vector-load adjoint fix (temp_remat): a per-iteration temp read is safe iff its defining store's
+      // value chain is clone-safe (the cloner re-derives the temp at the consumer). Non-forwardable reads (loop-carried
+      // recurrences, conditional stores, cross-block defs) stay on the production spill path.
+      if (!ext_config_.temp_remat)
+        return false;
+      Stmt *store_val = temp_alloca_store_source(ll);
+      if (store_val == nullptr)
+        return false;
+      return is_chain_clone_safe(store_val, consumer);
     }
     if (!is_interior) {
       return false;

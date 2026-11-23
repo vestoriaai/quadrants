@@ -244,7 +244,7 @@ class AdStackAllocaJudger : public BasicStmtVisitor {
       return;
     for (const auto &index : stmt->indices) {
       auto *index_ll = index->cast<LocalLoadStmt>();
-      if (index_ll && index_ll->src == target_alloca_backup_)
+      if (index_ll && operand_reads_target(index_ll->src, target_alloca_backup_))
         is_stack_needed_ = true;
     }
   }
@@ -254,7 +254,7 @@ class AdStackAllocaJudger : public BasicStmtVisitor {
       return;
     for (const auto &index : stmt->indices) {
       auto *index_ll = index->cast<LocalLoadStmt>();
-      if (index_ll && index_ll->src == target_alloca_backup_)
+      if (index_ll && operand_reads_target(index_ll->src, target_alloca_backup_))
         is_stack_needed_ = true;
     }
   }
@@ -267,7 +267,7 @@ class AdStackAllocaJudger : public BasicStmtVisitor {
     if (is_stack_needed_)
       return;
     auto *offset_ll = stmt->offset->cast<LocalLoadStmt>();
-    if (offset_ll && offset_ll->src == target_alloca_backup_)
+    if (offset_ll && operand_reads_target(offset_ll->src, target_alloca_backup_))
       is_stack_needed_ = true;
   }
 
@@ -279,19 +279,23 @@ class AdStackAllocaJudger : public BasicStmtVisitor {
       return;
     if (NonLinearOps::unary_collections.find(stmt->op_type) != NonLinearOps::unary_collections.end()) {
       auto *operand_ll = stmt->operand->cast<LocalLoadStmt>();
-      if (operand_ll && operand_ll->src == target_alloca_backup_)
+      if (operand_ll && operand_reads_target(operand_ll->src, target_alloca_backup_))
         is_stack_needed_ = true;
     }
   }
 
-  // Check whether the target alloca is fed into a non-linear binary op. Same cursor-vs-backup pattern.
+  // Check whether the target alloca is fed into a non-linear binary op. Same cursor-vs-backup pattern. The component
+  // read shape (`LocalLoad(MatrixPtr(origin == alloca))`) counts as a read of the alloca - see `operand_reads_target`
+  // for the §一百四十九 vector-load adjoint defect rationale (tensor temps were invisible to this rule and never got
+  // adstack-promoted, so reverse formulas consumed last-iteration spill values).
   void visit(BinaryOpStmt *stmt) override {
     if (is_stack_needed_)
       return;
     if (NonLinearOps::binary_collections.find(stmt->op_type) != NonLinearOps::binary_collections.end()) {
       auto *lhs_ll = stmt->lhs->cast<LocalLoadStmt>();
       auto *rhs_ll = stmt->rhs->cast<LocalLoadStmt>();
-      if ((lhs_ll && lhs_ll->src == target_alloca_backup_) || (rhs_ll && rhs_ll->src == target_alloca_backup_))
+      if ((lhs_ll && operand_reads_target(lhs_ll->src, target_alloca_backup_)) ||
+          (rhs_ll && operand_reads_target(rhs_ll->src, target_alloca_backup_)))
         is_stack_needed_ = true;
     }
   }
@@ -304,8 +308,9 @@ class AdStackAllocaJudger : public BasicStmtVisitor {
       auto *op1_ll = stmt->op1->cast<LocalLoadStmt>();
       auto *op2_ll = stmt->op2->cast<LocalLoadStmt>();
       auto *op3_ll = stmt->op3->cast<LocalLoadStmt>();
-      if ((op1_ll && op1_ll->src == target_alloca_backup_) || (op2_ll && op2_ll->src == target_alloca_backup_) ||
-          (op3_ll && op3_ll->src == target_alloca_backup_))
+      if ((op1_ll && operand_reads_target(op1_ll->src, target_alloca_backup_)) ||
+          (op2_ll && operand_reads_target(op2_ll->src, target_alloca_backup_)) ||
+          (op3_ll && operand_reads_target(op3_ll->src, target_alloca_backup_)))
         is_stack_needed_ = true;
     }
   }
@@ -369,6 +374,28 @@ class AdStackAllocaJudger : public BasicStmtVisitor {
   }
 
  private:
+  // Does a value-producing operand read `target_alloca_backup_`? Two shapes:
+  //  - scalar/temp alloca read:  LocalLoadStmt(src == alloca)
+  //  - tensor (vec/mat) alloca component read:
+  //        LocalLoadStmt(src == MatrixPtrStmt(origin == alloca, offset))
+  //    ("shift ptr [alloca + i]" lowering). The §一百四十九 vector-load adjoint defect
+  //    (vec3/vec6 per-iteration temps inside multi-iteration loops: reverse formulas
+  //    read BackupSSA's single overwrite-each-iteration spill = last forward
+  //    iteration's component) resolves exactly here - the component-read shape was
+  //    invisible to every consumer rule below, so tensor temps were never
+  //    adstack-promoted while their scalar siblings were. A read through a
+  //    MatrixPtr is a read of the alloca's content: its per-iteration sequence
+  //    must ride the adstack exactly like a direct load.
+  static bool operand_reads_target(const Stmt *ll_src, const Stmt *target) {
+    if (ll_src == target) {
+      return true;
+    }
+    if (auto *mp = ll_src->cast<MatrixPtrStmt>()) {
+      return mp->origin == target;
+    }
+    return false;
+  }
+
   // Recursively walk a value expression to decide whether it transitively reads `target_alloca_backup_` via a
   // `LocalLoadStmt`. Used by `visit(IfStmt)` and `visit(RangeForStmt)` to detect the target alloca feeding a bound or
   // condition even when wrapped by linear ops (e.g. `range(j+1)`, `j < i+1`). Linear binary/unary ops are traversed
@@ -377,7 +404,12 @@ class AdStackAllocaJudger : public BasicStmtVisitor {
   // walker is always finite because SSA IR guarantees acyclic operand graphs.
   bool feeds_target_alloca(Stmt *expr) const {
     if (auto *ll = expr->cast<LocalLoadStmt>()) {
-      return ll->src == target_alloca_backup_;
+      return operand_reads_target(ll->src, target_alloca_backup_);
+    }
+    if (auto *mp = expr->cast<MatrixPtrStmt>()) {
+      // A dynamic-offset MatrixPtr reads `offset` (checked by visit(MatrixPtrStmt)) - the ORIGIN here is a pointer
+      // chain node, not a value read of the alloca's content.
+      return false;
     }
     if (auto *bop = expr->cast<BinaryOpStmt>()) {
       return feeds_target_alloca(bop->lhs) || feeds_target_alloca(bop->rhs);
