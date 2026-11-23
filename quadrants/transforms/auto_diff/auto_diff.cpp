@@ -55,12 +55,30 @@ void auto_diff(IRNode *root, const CompileConfig &config, AutodiffMode autodiff_
     // form messages carry rmw=<routing count> / redsink=<sink count> side
     // accounts for the census; consumed RMW loads stay a gap
     // (inplace-global-rmw(needs-twin)) with the decision recorded in
-    // plan.saves (the twin-emission surface for the M3 second knife).
+    // plan.saves (the twin-emission surface for the M4 knife).
+    // S4 (§一百三十七 裁决三件): ① deep-nesting depth cap lifted (tree-walk
+    // form kS4TreeTensorRecompute - reverse_outer_loops + recursive
+    // make_adjoint cover arbitrary depth mechanically); ② continue demotion
+    // pre-pass (demote_loop_control_flow: skip-flag guard rewrite - the scalar
+    // channel's replay-time continue skips whole adjoint sections, klevel
+    // bare-tape red on kinematics_tree FREE bodies); ③ consumed-RMW poststate
+    // precision (single-write slots whose stores share the loop-var coordinate
+    // while the load reads a non-loop-var coordinate = parent-slot reads -
+    // reverse re-execution reads the same value, twin-free, M0-same-path).
     bool tn_channel = vecsel::tn_native_for_current_kernel();
     if (tn_channel) {
       const std::string kname = vecsel::tl_gate.name != nullptr ? *vecsel::tl_gate.name : "?";
+      const int demoted = tn::demote_loop_control_flow(root);
+      if (demoted < 0) {
+        QD_WARN("[tn-native] kernel {}: continue demotion bailed (unsupported control-flow shape); "
+                "leaving the loop-control-flow gap in place",
+                kname);
+      } else if (demoted > 0) {
+        QD_INFO("[tn-native] kernel {}: demoted {} in-loop continue(s) to skip-flag guards", kname, demoted);
+      }
       const tn::ResidualPlan plan = tn::plan_residual_materialization(root);
       const std::string side = std::string(" rmw=") + std::to_string(plan.n_rmw_routing) +
+                               " poststate=" + std::to_string(plan.n_rmw_poststate) +
                                " redsink=" + std::to_string(plan.n_atomics_reduction_sink);
       if (!plan.tensor_feasible()) {
         QD_WARN("[tn-native] kernel {} falls back to the scalar AD channel: residual plan gaps: [{}]{}",
@@ -69,8 +87,12 @@ void auto_diff(IRNode *root, const CompileConfig &config, AutodiffMode autodiff_
       } else if (plan.s1_feasible()) {
         QD_INFO("[tn-native] S1 tensor form: kernel={} loops={} branches={} tensor-allocas={} saves=0{} (recompute-all)",
                 kname, plan.n_loops, plan.n_branches, plan.n_tensor_allocas, side);
-      } else {
+      } else if (plan.form == tn::FormDecision::kS2RowTensorRecompute) {
         QD_INFO("[tn-native] S2 row tensor form: kernel={} loops={} nested={} depth={} branches={} tensor-allocas={} saves=0{} (recompute-all)",
+                kname, plan.n_loops, plan.n_nested_loops, plan.max_loop_depth, plan.n_branches,
+                plan.n_tensor_allocas, side);
+      } else {
+        QD_INFO("[tn-native] S4 tree tensor form: kernel={} loops={} nested={} depth={} branches={} tensor-allocas={} saves=0{} (layer-scheduled tree walk, recompute-all)",
                 kname, plan.n_loops, plan.n_nested_loops, plan.max_loop_depth, plan.n_branches,
                 plan.n_tensor_allocas, side);
       }

@@ -1,9 +1,11 @@
 #pragma once
 
-// M1 残差物化规划器 v0 → M2 v1 → M3 v2 — 骨架 + S1/S2 规则表 + S2 行结构件
-// + [M3] RMW 必要性分析件(twin 判定) + atomics 归约汇收件
-// (素材-tensor-native-迁移评估.md §2.2 "唯一需新 AD 通道", §一百三十三.4;
-//  §一百三十四 M1 骨架, §一百三十五 M2 行结构窄化+RMW 安全件, §一百三十六 M3)。
+// M1 残差物化规划器 v0 → M2 v1 → M3 v2 → S4 v3 — 骨架 + S1/S2 规则表
+// + S2 行结构件 + [M3] RMW 必要性分析件(twin 判定) + atomics 归约汇收件
+// + [S4] 三件: continue 消解件(树游走) + 深嵌套层调度放行 + consumed-RMW
+// post-state 精确化(一次写槽 vs 真需 twin 覆写槽)(素材-tensor-native-迁移评估.md
+// §2.2, §一百三十三.4; §一百三十四 M1, §一百三十五 M2, §一百三十六 M3, §一百三十七
+// 裁决 + §一百三十七 ②③ 精确化点)。
 //
 // 角色定位: tensor-AD 通道里 make_adjoint 的前置规划步。它对 pre-AD 前向 IR
 // 做形态分类, 决定反向核的信息来源:
@@ -23,25 +25,46 @@
 //     与 S4 层调度件同为第二刀 kinematics 自动版的输入)。树累加族
 //     (subtree_accumulate: x[pid]+=x[bodyid], 伴随=纯 cotangent 路由)与
 //     next_time 状态链(int 溢位置位/时间步进)都落 routing-only 侧。
+//   - [S4] 三件(本刀, §一百三十七 裁决清单的三个生成件):
+//       ① 深嵌套层调度放行: 深度 ≥3 的 world×body×joint 树游走嵌套(S2 规则
+//          (b) 的原拒形态)入 kS4TreeTensorRecompute —— reverse_outer_loops
+//          逆序外层 + make_adjoint 递归逆序内层在机械上已覆盖任意深度, M2 的
+//          深度帽是校准保守性而非健全性界限; 前提是其余规则(a/c/d/e/f)全净。
+//       ② 循环控制流消解(树游走件): 循环内 continue 对反向是残缺信息(标量
+//          通道靠重放期 continue 跳过伴随段 —— 裸 tape 裁决实证其 FREE 早退
+//          分支伴随被整体跳过)。demote_loop_control_flow 把 continue 改写为
+//          skip-flag 守卫(if(!skip){rest}), 前向语义逐位等价(同条件同值序),
+//          反向域 MakeAdjoint 对 u1 局部不发射伴随, BackupSSA 克隆重算 skip
+//          → 伴随分段守卫 = M0 手写核的 if-not-free 同构形态。
+//       ③ consumed-RMW post-state 精确化(§一百三十七 ②③): ×3 consumed 中
+//          "一次写槽 post-state=残差本体(M0 手写核同路)" 与 "真需 twin 的
+//          覆写槽" 的写次数/索引区分 —— 槽的全部写点共用同一索引形态且其
+//          某维为循环变量、而读点该维非循环变量(= 父槽读形态: 本迭代写自身
+//          槽, 读别的元素的槽)时, 反向重执行读 post-state 与前向原值同值
+//          (元素仅被其属主迭代写入), 归 n_rmw_poststate 放行(twin-free,
+//          M0 手写核读 post-state 父槽同路); 索引形态不符的 consumed 保留
+//          needs-twin 缺口(saves[] 逐槽入册, twin 发射面 = M4 件)。
+//          模式放行的健全性由核级裸 tape 真值门(klevel, §一百四十五 方法论)
+//          underwrite —— friction/next_position 先例: 模式放行≠绿灯, 门裁。
 //   - kScalarStackFallback: 其余形态(归约散射/动态界/树/while/consumed RMW)。
 //     回退既有标量通道(adstack 重放), QD_WARN 携带缺口计数 —— 这就是
 //     "诚实缺口清单"机制: 规划器拒绝的原因即 M4+ 要补的模板件。
 //
-// 五件套模板规则表(M0 手写核语义结构 → 生成规则 → v2 状态):
+// 五件套模板规则表(M0 手写核语义结构 → 生成规则 → v3 状态):
 //
-//   | 模板件 (M0 手写核, smooth.py) | 规划器规则(IR 形状) | 生成属主 | v2 |
+//   | 模板件 (M0 手写核, smooth.py) | 规划器规则(IR 形状) | 生成属主 | v3 |
 //   |---|---|---|---|
-//   | 1. collect-zero(输出槽伴随 = load .grad 入局部 bar, 槽写 0) | 所有形态通用: adjoint 槽零初始化+首读收集 | make_adjoint adjoint() 既有 | ✅(S1/S2/RMW-routing 已覆盖) |
-//   | 2. 两笔父贡献(mul_quat u-bar 先, rot q-bar 后 —— 一槽多读者定序) | S4 树: 循环内对同槽跨迭代 RMW(parent 槽读改写) | 残差 twin + 层调度(未建) | ❌ 缺口(consumed-RMW 件, saves[] 已载决策) |
+//   | 1. collect-zero(输出槽伴随 = load .grad 入局部 bar, 槽写 0) | 所有形态通用: adjoint 槽零初始化+首读收集 | make_adjoint adjoint() 既有 | ✅(S1/S2/RMW-routing/poststate 已覆盖) |
+//   | 2. 两笔父贡献(mul_quat u-bar 先, rot q-bar 后 —— 一槽多读者定序) | S4 树: 循环内对同槽跨迭代 RMW(parent 槽读改写) | [S4③] post-state 一次写槽放行(klevel 门 underwrite); 真覆写 = twin 件(M4) | ✅(kinematics_tree 三 consumed 全落 post-state 侧); 覆写槽=缺口 |
 //   | 3. normalize-bar(div 先, length 后双笔) | S1: 元素内 unary 链, make_adjoint 公式直出 | make_adjoint 既有公式 | ✅ |
 //   | 4. axis_angle-bar((−cbar·sin t)/2 ⊕ (sbar·cos t)/2) | 同上 | 同上 | ✅ |
 //   | 5. qpos0 行广播归约(w%shape[0] 跨世界碰撞 → twin 暂存 + 专用归约核) | [M3] 归约汇收窄化: atomic-add 落"从不被 load 的槽"(纯汇收)→ 反向擦除+伴随按元素均匀读种子=确定性; 非汇收散射(dest 亦被 load)仍拒 | make_adjoint visit(AtomicOp) 既有擦除 | ✅(汇收形); 非汇收=缺口 forward-atomics(S3) |
 //
-// 判定规则(v2, 保守; 对象 = 进 auto_diff 时的 pre-AD IR, 即 reverse_segments
+// 判定规则(v3, 保守; 对象 = 进 auto_diff 时的 pre-AD IR, 即 reverse_segments
 // 与 regulate_tensor_typed_statements 之后):
 //   (a) 无 WhileStmt(S4 while 步进);
-//   (b) 循环嵌套深度 ≤ 2(v0 一律拒嵌套; v1 窄化 —— 外层 world/网格分区 ×
-//       内层行循环的两层形态入 S2, 深度 ≥3 仍拒);
+//   (b) [S4 放行] 循环嵌套深度不设帽: 深度 ≤1 → S1, ==2 → S2, ≥3 → S4 树
+//       游走形态(层调度件 —— 机械逆序已覆盖, 前提 (a/c/d/e/f) 全净);
 //   (c) 无跨迭代局部累加器(循环外定义的 alloca 在循环体内读+写 —— 需历史;
 //       循环体内定义的 alloca 是每迭代临时量, 不设限);
 //   (d) [M3 窄化] 无非汇收前向 atomics: atomic-add 落"从不被 global load 的
@@ -49,17 +72,23 @@
 //       atomic 擦除为 accumulate(val, load(g[dest])), 每元素读的是均匀种子
 //       (确定性, M0 qpos0 归约件同语义); dest 亦被 load 的散射累加
 //       (equality/friction 族)与 max 类仍拒;
-//   (e) 无循环内 continue/break 控制流(残缺信息类);
-//   (f) [M3 窄化] in-place 全局 RMW 逐 load 必要性分析: 任一全局槽(external
-//       arg 或 SNode)既被 global load 又被 global store/atomic 时, 对该槽的
-//       每个 load 做"伴随是否消费其原值"的数据流判定 ——
+//   (e) 无循环内 continue/break 控制流(残缺信息类; [S4②] demote 前提 ——
+//       demote_loop_control_flow 先行消解, 消解不了的保持缺口);
+//   (f) [M3 拆分 + S4③ 精确化] in-place 全局 RMW 逐 load 必要性分析:
+//       任一全局槽(external arg 或 SNode)既被 global load 又被 global
+//       store/atomic 时, 对该槽的每个 load 做"伴随是否消费其原值"的数据流
+//       判定 ——
 //         routing-only: 原值只流经 add/sub/neg/cast、store/atomic-add 的
 //           val 位、alloca 转发(dead load 同类) —— 伴随公式不读原值, 反向域
 //           重执行读到 post-state 也无消费点(DCE), 与标量通道逐位等价
 //           (标量通道的 adstack push 同样读 post-state, push 出的值同样死);
-//         consumed: 原值流入 mul/div/cmp/select/if-cond/内部函数/寻址链等
-//           伴随公式读原值的算子 → 需要前向覆写前的原值 = 残差 twin 保存集
-//           (发射面: saves[] 载决策; 发射本体与 S4 层调度同为第二刀件)。
+//         poststate(一次写槽, S4③): 原值流入伴随消费算子, 但槽的全部写点
+//           共用同一索引形态(某维=循环变量)且该 load 的该维索引非循环变量
+//           (父槽读形态) —— 元素仅被其属主迭代写入, 反向重执行读 post-state
+//           = 前向原值, twin-free 放行(M0 手写核同路);
+//         consumed(真需 twin): 其余 —— 覆写槽(同迭代写后读/散射不定序),
+//           需要前向覆写前的原值 = 残差 twin 保存集(发射面: saves[] 载决策;
+//           发射本体 = M4 件)。
 //       整型 load 一律 routing(无伴随); atomic-add 的 dest 只入写键不入读键
 //       (其伴随不读原值, 见 (d))。
 // IfStmt(逐元素分支, 如 cdof 的关节类型分派)不设限 —— 每元素自走分支, 与
@@ -67,8 +96,9 @@
 //
 // 保存集接口(S3/S4): ResidualPlan::saves 承载 "中间量 → twin 槽" 决策 —— 与
 // eliminate_recomputable 的对偶(该 pass 决定什么可以不存, 规划器决定什么必须
-// 存)。v2 对 routing-only RMW 恒空; consumed RMW 槽逐个入册(layout_note 记
-// arg/snode 键与消费算子账), 供第二刀 twin 缓冲发射(A84 池先例)消费。
+// 存)。v3 对 routing-only/poststate RMW 恒空; consumed RMW 槽逐个入册
+// (layout_note 记 arg/snode 键与消费算子账), 供 M4 twin 缓冲发射(A84 池先例)
+// 消费。
 
 #include <algorithm>
 #include <deque>
@@ -87,6 +117,7 @@ enum class FormDecision {
   kScalarStackFallback,   // 标量通道(既有 adstack 重放管线, 零行为差)
   kS1TensorRecompute,     // tensor 通道: stackless make_adjoint + 反向域重计算
   kS2RowTensorRecompute,  // M2 行结构: ≤2 层循环(world×行)+张量算术, stackless
+  kS4TreeTensorRecompute, // S4 树游走: ≥3 层 world×body×joint 深嵌套(层调度放行)
 };
 
 struct ResidualPlan {
@@ -94,11 +125,11 @@ struct ResidualPlan {
 
   // 缺口计数(诚实缺口清单: 任一 >0 即回退原因)。
   int n_while_loops = 0;          // S4 while 步进形态
-  int n_deep_nested_loops = 0;    // 深度 ≥3 的循环实例(S2 窄化外仍拒的嵌套)
+  int n_deep_nested_loops = 0;    // [S4 后保留] 非 S4-eligible 的深嵌套(结构脏)
   int n_loop_carried_locals = 0;  // 跨迭代局部累加器(需历史)
   int n_forward_atomics = 0;      // [M3 窄化后] 非汇收前向散射累加(dest 亦被 load / max 类)
-  int n_loop_control_flows = 0;   // 循环内 continue/break
-  int n_inplace_global_rmw = 0;   // [M3 拆分] consumed: 伴随消费原值的 RMW load(需 twin)
+  int n_loop_control_flows = 0;   // 循环内 continue/break(demote 消解不了时残留)
+  int n_inplace_global_rmw = 0;   // 真需 twin 的覆写槽 load(M3 拆分+S4③ 精确化后)
 
   // 侧账(非缺口, 供 QD_INFO/探针对账)。
   int n_loops = 0;             // 循环总数(元素网格面)
@@ -107,10 +138,11 @@ struct ResidualPlan {
   int n_branches = 0;          // IfStmt 数(逐元素分支, 允许)
   int n_tensor_allocas = 0;    // TensorType 局部槽(tensor 伴随 alloca 面)
   int n_rmw_routing = 0;       // [M3] routing-only RMW load 数(放行, twin-free)
+  int n_rmw_poststate = 0;     // [S4③] 一次写槽 post-state RMW load 数(放行, twin-free)
   int n_atomics_reduction_sink = 0;  // [M3] 汇收 atomic-add 数(放行, 非缺口)
 
-  // 保存集(S3/S4): 中间量 → twin 槽决策。S1/S2/routing-only 恒空(recompute-all);
-  // consumed RMW 槽逐个入册(v2 = 决策面, 发射本体是第二刀件)。
+  // 保存集(M4): 中间量 → twin 槽决策。S1/S2/routing-only/poststate 恒空
+  // (recompute-all); 真需 twin 的覆写槽逐个入册(v3 = 决策面, 发射本体是 M4 件)。
   struct SaveSetEntry {
     Stmt *primal = nullptr;  // 被物化的前向量
     DataType dtype;          // twin 槽 dtype
@@ -122,7 +154,8 @@ struct ResidualPlan {
     return form == FormDecision::kS1TensorRecompute;
   }
   bool tensor_feasible() const {
-    return form == FormDecision::kS1TensorRecompute || form == FormDecision::kS2RowTensorRecompute;
+    return form == FormDecision::kS1TensorRecompute || form == FormDecision::kS2RowTensorRecompute ||
+           form == FormDecision::kS4TreeTensorRecompute;
   }
 
   // 人类可读缺口清单(QD_WARN 用), 空串 = 无缺口(可行)。
@@ -192,6 +225,9 @@ class PlanWalker : public BasicStmtVisitor {
   ResidualPlan *plan;
   std::vector<GlobalSlotKey> stored_slots;
   std::unordered_map<GlobalSlotKey, std::vector<Stmt *>, GlobalSlotKeyHash> loads_by_slot;
+  // [S4③] 槽 → 全部纯 store 写点(AtomicOp 写点不入: 累加语义的 post-state
+  // 非单值, 精确化侧保守排除)。
+  std::unordered_map<GlobalSlotKey, std::vector<Stmt *>, GlobalSlotKeyHash> stores_by_slot;
   std::vector<std::pair<GlobalSlotKey, bool>> atomic_slots;  // (key, is_add)
 
   explicit PlanWalker(ResidualPlan *p) : plan(p) {
@@ -225,6 +261,7 @@ class PlanWalker : public BasicStmtVisitor {
       GlobalSlotKey key;
       if (global_slot_of(st->dest, &key)) {
         stored_slots.push_back(key);
+        stores_by_slot[key].push_back(st);
       }
     } else if (stmt->is<ContinueStmt>() || stmt->is<WhileControlStmt>()) {
       if (loop_depth > 0) {
@@ -484,6 +521,239 @@ inline bool load_routing_only(Stmt *seed, const UseMapBuilder &um) {
 
 }  // namespace detail
 
+// ---------------------------------------------------------------------------
+// [S4③] post-state 一次写槽判定(§一百三十七 ②③ 精确化点):
+// "该 consumed load 读的槽, 是否为一次写槽且 load 读的是非本迭代坐标(父槽形态)?"
+//
+// 模式(与 M0 手写核同路 —— M0 反向核直接读前向后的 xpos_out/xquat_out 父槽
+// post-state): 槽的全部纯 store 写点共用同一索引形态, 其中某维(d_k)为
+// LoopIndexStmt(循环变量); 该 load 的 d_k 维索引非该循环变量。此时每元素仅
+// 被其属主迭代写入(守卫互斥的多写点写同一坐标亦然 —— 终值唯一), 反向重执行
+// 读 post-state 与前向读到的原值同值, twin-free 放行。
+// 静态模式不能证跨迭代父序不变量(parent < body)—— 健全性由核级裸 tape 真值
+// 门(klevel, §一百四十五 方法论)underwrite: 模式放行 ≠ 绿灯, 门裁(friction/
+// next_position 红灯先例)。索引形态不符(同迭代写后读/散射不定序)→ 真需 twin。
+inline bool load_poststate_safe(Stmt *load, const std::vector<Stmt *> &stores) {
+  auto idx_of = [](Stmt *ptr) -> const std::vector<Stmt *> * {
+    // 访存语句(load/store)归一到其指针操作数再取索引。
+    if (auto *ld = ptr->cast<GlobalLoadStmt>()) {
+      ptr = ld->src;
+    } else if (auto *st = ptr->cast<GlobalStoreStmt>()) {
+      ptr = st->dest;
+    } else if (auto *at = ptr->cast<AtomicOpStmt>()) {
+      ptr = at->dest;
+    }
+    if (auto *ext = ptr->cast<ExternalPtrStmt>()) {
+      return &ext->indices;
+    }
+    if (auto *gp = ptr->cast<GlobalPtrStmt>()) {
+      return &gp->indices;
+    }
+    return nullptr;
+  };
+  const auto *li = idx_of(load);
+  if (li == nullptr || li->empty() || stores.empty()) {
+    return false;
+  }
+  const int ndim = (int)li->size();
+  for (Stmt *st : stores) {
+    const auto *si = idx_of(st);
+    if (si == nullptr || (int)si->size() != ndim) {
+      return false;  // 形态不一致: 保守归 twin 侧
+    }
+  }
+  for (int d = 0; d < ndim; d++) {
+    Stmt *store_idx0 = nullptr;
+    bool same = true;
+    for (Stmt *st : stores) {
+      const auto *si = idx_of(st);
+      if (store_idx0 == nullptr) {
+        store_idx0 = si->at(d);
+      } else if (si->at(d) != store_idx0) {
+        same = false;
+        break;
+      }
+    }
+    if (!same || store_idx0 == nullptr || !store_idx0->is<LoopIndexStmt>()) {
+      continue;  // 写点该维不共用/非循环变量: 无效维
+    }
+    if (li->at(d) != store_idx0) {
+      // 该维: 写点全为循环变量, 读点非循环变量 → 父槽读形态。
+      return true;
+    }
+  }
+  return false;
+}
+
+// ---------------------------------------------------------------------------
+// [S4②] continue 消解件(树游走): 把循环体内 if 链上的 continue 改写为
+// skip-flag 守卫。前向语义逐位等价(同条件求值、同语句序, 仅 rest 段的执行
+// 守卫从"控制流跳出"变为"flag 判"); 反向域 MakeAdjoint 对 u1 局部无伴随,
+// BackupSSA 克隆重算 skip → rest 段伴随获得与 M0 手写核 if-not-free 同构的
+// 分段守卫(标量 adstack 通道的裸 tape 实证: 重放期 continue 会把早退分支的
+// 伴随段整体跳过 —— 本件即治该残缺)。
+//
+// 处理形态(保守; 处理不了的原样留下 → 规则 (e) 缺口 → 回退标量通道):
+//   - 每个循环至多一个 continue 位;
+//   - continue 到循环体之间的容器链只允许 IfStmt(嵌套循环内的 continue 不碰);
+//   - 循环体直接子级的尾 continue(无 rest)直接删除;
+//   - 循环体直接子级的非尾 continue(块内后继语句)不处理(UCE 已删同块后继,
+//     到这里的属异常形态, 保守留下)。
+// 改写: loop 体 = [skip=false 初始化] [原语句...] [if (!skip) { rest }],
+// 其中 rest = 顶层祖先 if 之后的全部语句; continue 位替换为 skip=true 写。
+// 返回消解位数(-1 = 遇到不支持形态, 调用方保持缺口现状)。
+inline int demote_loop_control_flow(IRNode *root) {
+  class Demoter : public BasicStmtVisitor {
+   public:
+    using BasicStmtVisitor::visit;
+    int demoted = 0;
+    bool bailed = false;
+
+    // 收集 continue 位(只算父链到 loop_body 无其他循环的)。
+    void collect_sites(Block *loop_body, std::vector<Stmt *> *out) {
+      class Collector : public BasicStmtVisitor {
+       public:
+        using BasicStmtVisitor::visit;
+        Block *loop_body;
+        std::vector<Stmt *> *out;
+        int loop_depth = 0;
+        Collector() {
+          invoke_default_visitor = true;  // 叶子语句(ContinueStmt)路由到泛型 visit
+        }
+        void visit(Stmt *stmt) override {
+          if (stmt->is<ContinueStmt>()) {
+            if (loop_depth == 0) {
+              out->push_back(stmt);
+            }
+          }
+        }
+        void visit(RangeForStmt *stmt) override {
+          loop_depth++;
+          stmt->body->accept(this);
+          loop_depth--;
+        }
+        void visit(StructForStmt *stmt) override {
+          loop_depth++;
+          stmt->body->accept(this);
+          loop_depth--;
+        }
+        void visit(WhileStmt *stmt) override {
+          loop_depth++;
+          stmt->body->accept(this);
+          loop_depth--;
+        }
+      } col;
+      col.loop_body = loop_body;
+      col.out = out;
+      loop_body->accept(&col);
+    }
+
+    void demote_loop(RangeForStmt *loop) {
+      Block *body = loop->body.get();
+      std::vector<Stmt *> sites;
+      collect_sites(body, &sites);
+      if (sites.empty()) {
+        return;
+      }
+      if (sites.size() > 1) {
+        bailed = true;  // 多 continue: 形态外, 保持缺口
+        return;
+      }
+      Stmt *site = sites[0];
+      // 容器链: continue → ... → loop body, 只允许 IfStmt。
+      IfStmt *top_if = nullptr;
+      {
+        Block *b = site->parent;
+        while (b != nullptr && b != body) {
+          Stmt *ps = b->parent_stmt();
+          if (auto *ifst = ps->cast<IfStmt>()) {
+            if (top_if == nullptr && ifst->parent == body) {
+              top_if = ifst;  // 顶层祖先 = 直接挂循环体的那个
+            }
+            b = ifst->parent;
+          } else {
+            bailed = true;  // 嵌套循环/其他容器: 形态外
+            return;
+          }
+        }
+      }
+      if (top_if == nullptr) {
+        // continue 直接在循环体块内(无 if 包裹): 尾位删除, 非尾保守留。
+        if (site->parent == body && body->back() == site) {
+          body->erase(site);
+          demoted += 1;
+        } else {
+          bailed = true;
+        }
+        return;
+      }
+      // rest = 循环体内 top_if 之后的全部语句。
+      int top_idx = -1;
+      for (int i = 0; i < (int)body->statements.size(); i++) {
+        if (body->statements[i].get() == top_if) {
+          top_idx = i;
+          break;
+        }
+      }
+      QD_ASSERT(top_idx >= 0);
+      const bool has_rest = top_idx + 1 < (int)body->statements.size();
+      if (!has_rest) {
+        // 无 rest: continue 本身就是死跳(其后无语句) → 直接删。
+        body->erase(site);
+        demoted += 1;
+        return;
+      }
+      // continue 位 → skip = true(ConstStmt 须先行入树, 操作数指针才有着落)。
+      auto ftrue = Stmt::make<ConstStmt>(TypedConstant(PrimitiveType::u1, 1));
+      auto skip_alloca = Stmt::make<AllocaStmt>(PrimitiveType::u1);
+      auto *skip_ptr = skip_alloca->as<AllocaStmt>();
+      Stmt *ftrue_ptr = site->insert_before_me(std::move(ftrue));
+      auto set = Stmt::make<LocalStoreStmt>(skip_ptr, ftrue_ptr);
+      site->replace_with(std::move(set), /*replace_usages=*/false);
+      // skip 局部(u1, 循环体内定义 = 每迭代临时量, 规则 (c) 不设限)。
+      auto ffalse = Stmt::make<ConstStmt>(TypedConstant(PrimitiveType::u1, 0));
+      auto init = Stmt::make<LocalStoreStmt>(skip_ptr, ffalse.get());
+      // 守卫 if (skip == false) { rest }(cmp_eq 形态 —— BackupSSA 克隆链对标准
+      // 二元比较的重建是既有通路; logic_not(load) 形态实测在反向域克隆丢取反)。
+      auto guard_ld = Stmt::make<LocalLoadStmt>(skip_ptr);
+      guard_ld->ret_type = PrimitiveType::u1;
+      auto guard_false = Stmt::make<ConstStmt>(TypedConstant(PrimitiveType::u1, 0));
+      auto guard_cmp = Stmt::make<BinaryOpStmt>(BinaryOpType::cmp_eq, guard_ld.get(), guard_false.get());
+      guard_cmp->ret_type = PrimitiveType::u1;
+      auto guard_if = Stmt::make_typed<IfStmt>(guard_cmp.get());
+      guard_if->set_true_statements(std::make_unique<Block>());
+      Block *rest_block = guard_if->true_statements.get();
+      for (int i = top_idx + 1; i < (int)body->statements.size();) {
+        // extract = move + vector erase(不走 erase_range —— 其对语句解引用
+        // 取 erased 标记, moved-from 空槽会空解引用)。
+        rest_block->insert(body->extract(i), -1);
+      }
+      // 插入: [skip alloca, false, init] 块首; [guard_ld, guard_false, guard_cmp,
+      // guard_if] top_if 之后(头部已 +3 平移)。
+      int insert_at = 0;
+      body->insert(std::move(skip_alloca), insert_at++);
+      body->insert(std::move(ffalse), insert_at++);
+      body->insert(std::move(init), insert_at);
+      body->insert(std::move(guard_ld), top_idx + 4);
+      body->insert(std::move(guard_false), top_idx + 5);
+      body->insert(std::move(guard_cmp), top_idx + 6);
+      body->insert(std::move(guard_if), top_idx + 7);
+      demoted += 1;
+    }
+
+    void visit(RangeForStmt *stmt) override {
+      stmt->body->accept(this);  // 先内层(内循环的 continue 属内循环)
+      demote_loop(stmt);
+    }
+    void visit(IfStmt *stmt) override {
+      BasicStmtVisitor::visit(stmt);
+    }
+  };
+  Demoter d;
+  root->accept(&d);
+  return d.bailed ? -1 : d.demoted;
+}
+
 // 对 pre-AD 根 IR(进 auto_diff 时的形态)做残差物化规划。纯函数、无 IR 变更。
 inline ResidualPlan plan_residual_materialization(IRNode *root) {
   ResidualPlan plan;
@@ -509,6 +779,8 @@ inline ResidualPlan plan_residual_materialization(IRNode *root) {
   }
 
   // (f) in-place 全局 RMW 逐 load 必要性分析: 读键 ∩ 写键(arg 级保守)。
+  // [S4③] 三分类: routing-only(M3) / poststate 一次写槽(S4③, M0 同路) /
+  // 真需 twin 覆写槽(saves[] 入册, M4 发射面)。
   std::unordered_set<detail::GlobalSlotKey, detail::GlobalSlotKeyHash> rmw_slots;
   for (const auto &key : walker.stored_slots) {
     if (walker.loads_by_slot.find(key) != walker.loads_by_slot.end()) {
@@ -519,6 +791,8 @@ inline ResidualPlan plan_residual_materialization(IRNode *root) {
     for (Stmt *ld : walker.loads_by_slot[key]) {
       if (detail::load_routing_only(ld, umb)) {
         plan.n_rmw_routing += 1;
+      } else if (load_poststate_safe(ld, walker.stores_by_slot[key])) {
+        plan.n_rmw_poststate += 1;
       } else {
         plan.n_inplace_global_rmw += 1;
         plan.saves.push_back(ResidualPlan::SaveSetEntry{
@@ -529,12 +803,14 @@ inline ResidualPlan plan_residual_materialization(IRNode *root) {
     }
   }
 
-  const bool clean = plan.n_while_loops == 0 && plan.n_deep_nested_loops == 0 &&
-                     plan.n_loop_carried_locals == 0 && plan.n_forward_atomics == 0 &&
-                     plan.n_loop_control_flows == 0 && plan.n_inplace_global_rmw == 0;
+  const bool clean = plan.n_while_loops == 0 && plan.n_loop_carried_locals == 0 &&
+                     plan.n_forward_atomics == 0 && plan.n_loop_control_flows == 0 &&
+                     plan.n_inplace_global_rmw == 0;
   if (clean) {
+    // [S4①] 深度帽解除: 深嵌套 = 层调度树游走形态(机械逆序覆盖, 其余规则全净)。
     plan.form = (plan.max_loop_depth <= 1) ? FormDecision::kS1TensorRecompute
-                                           : FormDecision::kS2RowTensorRecompute;
+                                           : (plan.max_loop_depth == 2 ? FormDecision::kS2RowTensorRecompute
+                                                                       : FormDecision::kS4TreeTensorRecompute);
   }
   return plan;
 }
@@ -553,7 +829,6 @@ inline std::string ResidualPlan::gap_summary() const {
     }
   };
   append("while-loops(S4)", n_while_loops);
-  append("deep-nested-loops(S2+)", n_deep_nested_loops);
   append("loop-carried-locals(history)", n_loop_carried_locals);
   append("forward-atomics(S3)", n_forward_atomics);
   append("loop-control-flow", n_loop_control_flows);
