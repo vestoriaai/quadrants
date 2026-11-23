@@ -293,6 +293,9 @@ class ASTTransformer(Builder):
             if not is_local:
                 raise QuadrantsSyntaxError("Static assign cannot be used on elements in arrays")
             ctx.create_variable(target.id, value)
+            # §一百五十 static-if adjoint fix: remember statically-bound names so a
+            # later bare `if name:` folds at trace time (see build_If).
+            ctx.static_assigned_names.add(target.id)
             var = value
         elif is_local and not ctx.is_var_declared(target.id):
             var = impl.expr_init(value)
@@ -1602,6 +1605,33 @@ class ASTTransformer(Builder):
     def build_If(ctx: ASTTransformerFuncContext, node: ast.If) -> ast.If | None:
         build_stmt(ctx, node.test)
         is_static_if = get_decorator(ctx, node.test) == "static"
+        if (
+            not is_static_if
+            and isinstance(node.test, ast.Name)
+            and node.test.id in ctx.static_assigned_names
+            and isinstance(node.test.ptr, bool)
+        ):
+            # §一百五十 static-if adjoint defect: `cond = qd.static(...)` followed by
+            # `if cond:` (Name test) is the documented qd.static metaprogramming form
+            # (see impl.static's docstring example), but only the direct
+            # `if qd.static(...)` call form was resolved at trace time. A bare Name
+            # test of a statically-bound bool instead emitted a RUNTIME IfStmt with a
+            # constant condition. When such an if sits inside a multi-iteration loop
+            # body and guards the loop-carried accumulation, the reverse-mode adjoint
+            # of the statements defined outside the if (offset/cross/rot chains)
+            # comes out misaligned: the first reverse iteration is correct, later
+            # ones re-flush earlier iterations' contributions (probe evidence:
+            # _probe/statif/s1_knockout KNOCK=nofix, ns=2 decode
+            # got[b] = truth[b] + truth[b+1]; the identical kernel with the branch
+            # hand-resolved is GREEN). Fold the branch at trace time exactly like
+            # the direct-call form: the taken branch is built inline
+            # (scope_guard=False), the dead branch never enters the IR - matching
+            # the compile-time contract of qd.static for both forward and adjoint
+            # codegen. Scope is deliberately narrow: only names bound via
+            # `x = qd.static(...)`; literal `if True:` and captured module-level
+            # bools keep the historical runtime-if lowering (break-in-outermost-
+            # scope semantics depend on it, test_loops.py).
+            is_static_if = True
 
         if is_static_if:
             # S3: a qd.static branch executes exactly once, at compile time --

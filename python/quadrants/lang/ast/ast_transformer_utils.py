@@ -285,6 +285,13 @@ class ASTTransformerFuncContext:
         # (runtime if branch, loop body, inlined func locals). Consulted by
         # get_var_by_name to turn the generic NameError into an actionable one.
         self.retired_block_scope_names: set[str] = set()
+        # §一百五十 static-if adjoint fix: names bound by `x = qd.static(...)`.
+        # `if x:` with such a Name test is folded at trace time like the direct
+        # `if qd.static(...)` form (see build_If). Literal `if True:` / captured
+        # module bools are deliberately NOT tracked here - folding those would
+        # change documented semantics elsewhere (break-in-outermost-scope relies
+        # on `if True:` staying a runtime if; test_loops.py).
+        self.static_assigned_names: set[str] = set()
         self.template_slot_locations = template_slot_locations
         self.is_kernel: bool = is_kernel
         self.arg_features: list[tuple[Any, ...]] = arg_features
