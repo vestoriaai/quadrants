@@ -66,16 +66,33 @@ void auto_diff(IRNode *root, const CompileConfig &config, AutodiffMode autodiff_
     // while the load reads a non-loop-var coordinate = parent-slot reads -
     // reverse re-execution reads the same value, twin-free, M0-same-path).
     bool tn_channel = vecsel::tn_native_for_current_kernel();
+    {
+      // [freejoint-adjoint] continue 消解双通道化(§一百五十一 末节⑤③ 定因修复):
+      // 标量通道(adstack 重放)的裸 tape 实证 —— 重放期 continue 会把该迭代的
+      // 伴随段整体跳过(kinematics_tree FREE 早退分支 g.qpos 列 0-6 恒零,
+      // klevel 42/56)。S4② 消解件此前只在 tn 通道运行, 标量臂从未受益。
+      // 现提升到通道判定之前: 两通道共享同一 skip-flag 守卫改写(前向语义
+      // 逐位等价, 同条件同值序), 反向域由此获得与 M0 手写核 if-not-free
+      // 同构的分段守卫。QD_DEMOTE_CONTINUE=0 回退(诊断/回退臂)。
+      // demote bail(-1) 时: tn 臂保持 loop-control-flow 缺口(既有行为);
+      // 标量臂同样保持(与修复前逐位一致 —— continue 原样留)。
+      const char *demote_env = std::getenv("QD_DEMOTE_CONTINUE");
+      const bool demote_enabled = !(demote_env != nullptr && std::string(demote_env) == "0");
+      const std::string kname = vecsel::tl_gate.name != nullptr ? *vecsel::tl_gate.name : "?";
+      const int demoted = demote_enabled ? tn::demote_loop_control_flow(root) : 0;
+      if (demoted < 0) {
+        if (tn_channel) {
+          QD_WARN("[tn-native] kernel {}: continue demotion bailed (unsupported control-flow shape); "
+                  "leaving the loop-control-flow gap in place",
+                  kname);
+        }
+      } else if (demoted > 0) {
+        QD_INFO("[freejoint-adjoint] kernel {}: demoted {} in-loop continue(s) to skip-flag guards{}",
+                kname, demoted, tn_channel ? " (tn-native)" : " (scalar channel)");
+      }
+    }
     if (tn_channel) {
       const std::string kname = vecsel::tl_gate.name != nullptr ? *vecsel::tl_gate.name : "?";
-      const int demoted = tn::demote_loop_control_flow(root);
-      if (demoted < 0) {
-        QD_WARN("[tn-native] kernel {}: continue demotion bailed (unsupported control-flow shape); "
-                "leaving the loop-control-flow gap in place",
-                kname);
-      } else if (demoted > 0) {
-        QD_INFO("[tn-native] kernel {}: demoted {} in-loop continue(s) to skip-flag guards", kname, demoted);
-      }
       const tn::ResidualPlan plan = tn::plan_residual_materialization(root);
       const std::string side = std::string(" rmw=") + std::to_string(plan.n_rmw_routing) +
                                " poststate=" + std::to_string(plan.n_rmw_poststate) +
