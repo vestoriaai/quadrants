@@ -163,20 +163,67 @@ void auto_diff(IRNode *root, const CompileConfig &config, AutodiffMode autodiff_
             promote_ssa_to_local_var(ib);
             replace_local_var_with_stacks(ib, config.ad_stack_size);
             type_check(root, config);
+            // kin-tn-recover ③ (§一百五十六): the spill pass's materialization rewrites leave the old
+            // `MatrixPtrStmt(AdStackLoadTopStmt(stack, return_ptr=true), off)` statements DEAD in the IR (their only
+            // user - the LocalLoad/LocalStore - was replaced by the full-tensor materialization / select+push
+            // forms). The eliminate census then saw those dead MatrixPtrs as live return_ptr consumers and rejected
+            // 17 kinematics stacks wholesale (dq_return_ptr_consumer). A DIE sweep before the knives drops the
+            // corpses: 5 of the 17 become eliminable, 12 re-classify to the multipush domain (per-slot-store
+            // select+push chains). QD_KINREC_PREDIE=0 restores the pre-fix IR verbatim (bisection arm).
             {
-              // 保守配置(与标量通道一致的 env 门, §一百五十二 ⑤): the aggressive config
-              // (extern_load+temp_remat forced) proved UNSOUND on the s2_nest-forced tn arm
-              // (build A/B: limited=GREEN, aggressive=RED g_ft 1.449) - the aggressive drop
-              // rewires load_tops onto chains whose BackupSSA clone later aborts (twin
-              // begin/end pointer identity broken by the bounds rewrite) and the spill
-              // fallback reads a stale single slot. The limited knife keeps the population
-              // the scalar channel ships with; the ktime cost is recorded honestly.
+              const char *predie_env = std::getenv("QD_KINREC_PREDIE");
+              if (!(predie_env != nullptr && std::string(predie_env) == "0")) {
+                irpass::die(ib);
+                type_check(root, config);
+              }
+            }
+            {
+              // kin-tn-recover ①+③ (§一百五十六): the tn channel now runs the eliminate knife with the
+              // BackupSSA-forced grammar (extern_load + temp_remat + pure_ops + loop_index). The §一百五十二 ⑤
+              // conservative fallback existed because the aggressive drop rewired load_tops onto chains whose
+              // BackupSSA clone aborted (twin begin/end pointer identity broken by the bounds rewrite) and the
+              // spill fallback read a stale single slot - the twin-lineage tag
+              // (RangeForStmt::reverse_twin_source, set at MakeAdjoint clone time) keeps those clones alive, and
+              // the aggressive arm re-adjudicated GREEN (kinematics klevel ULP, s2_nest truth gate, a1_stack
+              // stacked-joint probe; 13->18 of 55 stacks eliminated). QD_ELIM_REMAT_EXT=0 keeps the skip arm;
+              // QD_KINREC_ELIM_AGG=0 restores the conservative grammar (bisection).
               const char *elim_env = std::getenv("QD_ELIM_REMAT_EXT");
-              if (!(elim_env != nullptr && std::string(elim_env) == "0"))
-                eliminate_recomputable_ad_stack_pushes(ib);
+              if (!(elim_env != nullptr && std::string(elim_env) == "0")) {
+                const char *agg_env = std::getenv("QD_KINREC_ELIM_AGG");
+                const bool agg = !(agg_env != nullptr && std::string(agg_env) == "0");
+                if (agg) {
+                  RecomputableChainAnalyzer::ExtConfig ext(true, true);
+                  ext.extern_load = true;
+                  ext.temp_remat = true;
+                  eliminate_recomputable_ad_stack_pushes(ib, &ext);
+                  // kin-tn-recover ③: the multi-body-push population (post-DIE: the per-slot-store select+push
+                  // chains + the branch-pair flags) never had the multipush knife run in this channel - the
+                  // historical QD_ELIM_MULTIPUSH wiring only arms the SCALAR channel, so §一百五十三's "multipush
+                  // 未收窄" was structural for the tn arm. Same pair-to-fixed-point protocol as the scalar channel,
+                  // aggressive grammar threaded through (12 more stacks of 37 erased on kinematics; klevel ULP,
+                  // s2_nest, a1_stack GREEN). The dead-push-erase sub-transform stays off - RED on this arm too
+                  // (g_qpos NaN) under QD_ELIM_MULTIPUSH_DEADPUSH. QD_KINREC_MULTIPUSH=0 restores the
+                  // single-knife arm.
+                  const char *mp_env = std::getenv("QD_KINREC_MULTIPUSH");
+                  if (!(mp_env != nullptr && std::string(mp_env) == "0")) {
+                    for (int mp_iter = 0; mp_iter < 16; mp_iter++) {
+                      bool a = eliminate_multipush_ad_stack_pushes(ib, &ext);
+                      eliminate_recomputable_ad_stack_pushes(ib, &ext);
+                      if (!a)
+                        break;
+                    }
+                  }
+                } else {
+                  eliminate_recomputable_ad_stack_pushes(ib);
+                }
+              }
             }
             type_check(root, config);
             tn_stacks_effective = true;
+            // kin-tn-recover: sticky per-kernel marker - the twin-tag consults and the whole-slot vec arm scope
+            // their behavioral surface to exactly this population (every other kernel stays bit-identical to the
+            // pre-recovery form; M2 auto-arm bitwise criterion).
+            vecsel::mark_tn_stack_prep();
           }
         }
         make_adjoint(ib, tn_stacks_effective ? config.ad_stack_size : 0);

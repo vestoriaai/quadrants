@@ -495,15 +495,16 @@ class MakeAdjoint : public ADTransform {
         // then re-zeroes the slot at every reverse-epoch entry, it persists across the inner reversed loop's
         // iterations (which nest inside the twin body), and every consumer of such a primal's adjoint is emitted
         // inside the twin (the reverse emissions of F's body and of F's nested loops). Twin detection mirrors
-        // RecomputableChainCloner::reverse_twin_loop_index: the twin shares F's begin/end operand pointers verbatim.
+        // RecomputableChainCloner::reverse_twin_loop_index (shared `is_reverse_twin_of`: reverse_twin_source tag
+        // first, begin/end pointer identity as the pre-tag fallback).
         // No enclosing twin match (offload-level primals - the apply_ft §一百四十九 shape, whose reverse code lives
         // inside the SAME offload iteration as its forward code) keeps the historical forward-body placement.
         if (auto *forward_for = target_owner ? target_owner->cast<RangeForStmt>() : nullptr) {
           if (!forward_for->reversed) {
             for (Block *b = current_block; b != nullptr; b = b->parent_block()) {
               auto *container = b->parent_stmt() ? b->parent_stmt()->cast<RangeForStmt>() : nullptr;
-              if (container != nullptr && container->reversed && container->begin == forward_for->begin &&
-                  container->end == forward_for->end) {
+              if (container != nullptr &&
+                  RecomputableChainCloner::is_reverse_twin_of(container, forward_for)) {
                 target = b;
                 break;
               }
@@ -1074,6 +1075,11 @@ class MakeAdjoint : public ADTransform {
     auto new_for = for_stmt->clone();
     auto new_for_ptr = new_for->as<RangeForStmt>();
     new_for_ptr->reversed = !new_for_ptr->reversed;
+    // kin-tn-recover path ①: record the twin lineage at creation. `BackupSSA::generic_visit` may later spill the
+    // twin's begin/end into fresh dominating loads (stack-backed bounds), breaking the begin/end pointer-identity
+    // twin test used by `RecomputableChainCloner::reverse_twin_loop_index` and the adjoint-slot-home search below;
+    // the tag survives that rewrite.
+    new_for_ptr->reverse_twin_source = for_stmt;
     insert_grad_stmt(std::move(new_for));
     const int len = new_for_ptr->body->size();
 

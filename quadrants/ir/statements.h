@@ -7,6 +7,9 @@
 #include "quadrants/rhi/arch.h"
 #include "quadrants/rhi/device.h"
 #include "quadrants/ir/mesh.h"
+// kin-tn-recover: vector_adstack_slot_enabled consults the per-kernel tn-native
+// gate below. Header-only, no link deps (same contract as its codegen consumers).
+#include "quadrants/util/vec_selective.h"
 
 #include <optional>
 #include <cstdlib>
@@ -992,6 +995,14 @@ class RangeForStmt : public Stmt {
   // runtime can reconstruct nested graph_do_while loops. See graph_do_while docs.
   int graph_do_while_level_id{-1};
   std::string loop_name;
+  // Reverse-twin lineage (kin-tn-recover path ①): set by `MakeAdjoint::visit(RangeForStmt)` on the reversed clone
+  // at creation time, pointing at the FORWARD loop it was cloned from. Survives later rewrites of either loop's
+  // `begin`/`end` operands (notably `BackupSSA::generic_visit` spilling a reverse twin's stack-backed bounds into
+  // fresh dominating loads), where the historical begin/end pointer-identity twin test breaks and remat chain clones
+  // abort into the stale single-slot spill fallback. Not an operand, not serialized (consumed within the same
+  // autodiff pipeline by `RecomputableChainCloner::reverse_twin_loop_index` and the adjoint-slot-home twin search).
+  // Null on forward loops and on loops flipped in place by `reverse_outer_loops` (identity matching still applies).
+  RangeForStmt *reverse_twin_source{nullptr};
 
   RangeForStmt(Stmt *begin,
                Stmt *end,
@@ -1723,6 +1734,15 @@ class InternalFuncStmt : public Stmt {
  * codegen loudly.
  */
 inline bool vector_adstack_slot_enabled() {
+  // kin-tn-recover (§一百五十六): a tn-native (QD_TN_NATIVE-listed) reverse
+  // compile arms the slot machinery per kernel, mirroring scalarize's
+  // `vector_adstack_enabled` tn arm. The nested-loop-state stack prep creates
+  // tensor-dt adstacks on those kernels; without this arm scalarize keeps
+  // them whole while this predicate stays false and SPIR-V codegen errors on
+  // the Tensor dtype. ScopedKernelGate IS live at codegen time
+  // (codegen/spirv/kernel_compiler.cpp constructs it around the compile), so
+  // the per-call consult below sees the same kernel scope scalarize saw.
+  const bool tn_armed = vecsel::tn_native_for_current_kernel();
   static const bool enabled = [] {
     const char *env_ad = std::getenv("QD_VECTOR_ADSTACK");
     const char *env_v1 = std::getenv("QD_SCALARIZE_VEC_EXEMPT");
@@ -1742,7 +1762,7 @@ inline bool vector_adstack_slot_enabled() {
     const bool lse3 = env_lse3 != nullptr && std::string(env_lse3) == "1";
     return vec_pair || lse3;
   }();
-  return enabled;
+  return enabled || tn_armed;
 }
 
 inline bool is_vector_adstack_slot_dtype(const DataType &dt) {

@@ -459,6 +459,20 @@ class RecomputableChainAnalyzer {
 // production.
 class RecomputableChainCloner {
  public:
+  // Twin-lineage test shared by every reverse-twin lookup: a reversed RangeForStmt R is the twin of forward loop F
+  // when R carries F in `reverse_twin_source` (set at MakeAdjoint clone time - robust to later bounds rewrites) or,
+  // for twins predating the tag (offload-level in-place flips), when R shares F's begin/end operand pointers
+  // verbatim. See RangeForStmt::reverse_twin_source for the rewrite hazard the tag closes.
+  static bool is_reverse_twin_of(const RangeForStmt *candidate, const RangeForStmt *forward_for) {
+    if (candidate == nullptr || forward_for == nullptr || !candidate->reversed)
+      return false;
+    // The tag consult is scoped to the tn stack-prep population (vecsel::mark_tn_stack_prep): outside it every
+    // kernel keeps the historical begin/end identity semantics bit-for-bit (M2 auto-arm criterion), inside it the
+    // tag rescues twin identification across BackupSSA's bounds rewrite (§一百五十六 ①).
+    if (vecsel::tn_stack_prep_for_current_kernel() && candidate->reverse_twin_source == forward_for)
+      return true;
+    return candidate->begin == forward_for->begin && candidate->end == forward_for->end;
+  }
   // Remap a forward `LoopIndexStmt(F)` to the reverse twin of F in scope at `insert_point`: the enclosing reversed
   // RangeForStmt R whose begin/end operands are pointer-identical to F's (make_adjoint clones the forward loop
   // wholesale, so the clone shares those operand stmts; the offload-level reversed loop is its own twin since it
@@ -478,7 +492,7 @@ class RecomputableChainCloner {
       auto *rf = container ? container->cast<RangeForStmt>() : nullptr;
       if (rf == nullptr || !rf->reversed)
         continue;
-      if (rf->begin == forward_for->begin && rf->end == forward_for->end)
+      if (is_reverse_twin_of(rf, forward_for))
         return container;
     }
     // No reversed twin in scope: if the forward loop itself encloses the insert point, its index stmt dominates the

@@ -32,8 +32,11 @@ void eliminate_recomputable_ad_stack_pushes(Block *ib,
 // identifiable covering push and the stack is erased; stacks that fail the guard suite fall back to dead-push erase
 // (unobserved body pushes removed, cutting stack traffic; reduction to a single body push re-enters the production
 // knife on its next run). Runs after `eliminate_recomputable_ad_stack_pushes`; re-run that pass afterwards so
-// reduced stacks are consumed. Returns true when the IR changed.
-bool eliminate_multipush_ad_stack_pushes(Block *ib);
+// reduced stacks are consumed. Returns true when the IR changed. `ext_override` (kin-tn-recover ③): the tn
+// channel passes the BackupSSA-forced grammar so the knife's recompute verdicts cover extern-load / temp-remat
+// chains.
+bool eliminate_multipush_ad_stack_pushes(Block *ib,
+                                         const RecomputableChainAnalyzer::ExtConfig *ext_override = nullptr);
 
 // 循环携带复发体检测(tn 通道栈提升门): true iff some alloca's in-loop store value
 // chain reads the same alloca directly or through a cycle of sibling allocas.

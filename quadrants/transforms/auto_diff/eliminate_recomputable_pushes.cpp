@@ -1006,10 +1006,10 @@ namespace {
 class EliminateMultiPushStacks {
  public:
   // Returns true if any IR change was made.
-  static bool run(Block *ib) {
+  static bool run(Block *ib, const RecomputableChainAnalyzer::ExtConfig *ext_override = nullptr) {
     bool any = false;
     for (int i = 0; i < 1024; i++) {
-      if (!run_one_pass(ib))
+      if (!run_one_pass(ib, ext_override))
         break;
       any = true;
     }
@@ -1127,8 +1127,11 @@ class EliminateMultiPushStacks {
     return false;
   }
 
-  static bool run_one_pass(Block *ib) {
-    const RecomputableChainAnalyzer::ExtConfig ext = RecomputableChainAnalyzer::ExtConfig::from_env();
+  static bool run_one_pass(Block *ib, const RecomputableChainAnalyzer::ExtConfig *ext_override = nullptr) {
+    // kin-tn-recover ③: the tn channel passes the BackupSSA-forced grammar explicitly (its stackless-to-stacked
+    // prep population includes extern-load / temp-remat chains the env-gated config rejects).
+    const RecomputableChainAnalyzer::ExtConfig ext =
+        ext_override != nullptr ? *ext_override : RecomputableChainAnalyzer::ExtConfig::from_env();
     auto mutated_snodes = RecomputableChainAnalyzer::collect_mutated_snodes(ib);
     std::vector<AdStackAllocaStmt *> stacks;
     auto collected = irpass::analysis::gather_statements(ib, [&](Stmt *s) { return s->is<AdStackAllocaStmt>(); });
@@ -1521,8 +1524,9 @@ class EliminateMultiPushStacks {
 }  // namespace
 
 // QD_ELIM_MULTIPUSH=1 (default off): see EliminateMultiPushStacks above. Returns true when the IR changed.
-bool eliminate_multipush_ad_stack_pushes(Block *ib) {
-  return EliminateMultiPushStacks::run(ib);
+bool eliminate_multipush_ad_stack_pushes(Block *ib,
+                                         const RecomputableChainAnalyzer::ExtConfig *ext_override) {
+  return EliminateMultiPushStacks::run(ib, ext_override);
 }
 
 // ============================================================================

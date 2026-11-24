@@ -238,6 +238,12 @@ struct GateState {
   // kernel. Consulted by the tensor-AD channel (auto_diff.cpp), the scalarize
   // exempt arm and the SPIR-V wide value class.
   bool tn_native{false};
+  // kin-tn-recover (§一百五十六): sticky per-kernel bit - the tn channel's nested-loop-state stack prep FIRED
+  // for this kernel (recurrence alloca present). Scopes the recovery's behavioral surface (twin-tag consults in
+  // the remat cloner / adjoint-slot home, whole-tensor vec slots) to exactly the prep population, so every other
+  // kernel - including the tn-native default list - stays bit-identical to the pre-recovery form (M2 gate
+  // criterion). Set from auto_diff.cpp once the prep applies; the ScopedKernelGate scope keeps it per-kernel.
+  bool tn_stack_prep{false};
 };
 
 inline thread_local GateState tl_gate;
@@ -312,6 +318,14 @@ inline bool suppressed_for_current_kernel() {
 // process default.
 inline bool tn_native_for_current_kernel() {
   return tl_gate.tn_native;
+}
+
+// kin-tn-recover: mark / query the per-kernel stack-prep bit (see GateState::tn_stack_prep).
+inline void mark_tn_stack_prep() {
+  tl_gate.tn_stack_prep = true;
+}
+inline bool tn_stack_prep_for_current_kernel() {
+  return tl_gate.tn_stack_prep;
 }
 
 // M2 exempt-window lift for tn-armed kernels (see the block comment at the

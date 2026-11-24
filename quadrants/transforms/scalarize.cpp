@@ -265,6 +265,22 @@ bool lse3_park_store(LocalStoreStmt *st) {
 }
 
 bool is_vector_adstack_dtype(const DataType &dt) {
+  // kin-tn-recover (§一百五十六): a tn-native (QD_TN_NATIVE-listed) reverse compile keeps its tensor-dt adstacks
+  // whole WITHOUT the global env pair - the nested-loop-state stack prep is what creates them, and the per-lane
+  // scalar fleet they otherwise lower to costs ~8.7ms of the kinematics reverse's 10.2ms ktime (whole-slot form
+  // measured 6.1ms with klevel ULP-green). Scoped to the CODEGEN slot window n in {3,4}: statements.h's
+  // is_vector_adstack_slot_dtype carries NO tn width lift (width 6 is not a vector slot there), and the CPU LLVM
+  // adjoint-RMW array path below covers n in {3,4} only - the exempt class's width-6 lift (cdof spatial vectors)
+  // therefore keeps the historical per-lane fleet. Scoping: the scalar channel is never tn-listed, stackless tn
+  // kernels carry no adstacks, any other tensor-dt adstack reaching SPIR-V codegen errors loudly by design.
+  if (!vector_adstack_enabled() && vecsel::tn_stack_prep_for_current_kernel() && vec_exempt_enabled()) {
+    auto *tensor = dt.ptr_removed()->cast<TensorType>();
+    if (tensor != nullptr && tensor->get_shape().size() == 1 &&
+        (tensor->get_num_elements() == 3 || tensor->get_num_elements() == 4) &&
+        tensor->get_element_type() == PrimitiveType::f32)
+      return true;
+    return is_lse3_adstack_dtype(dt);
+  }
   return (vector_adstack_enabled() && is_exempt_vec_type(dt)) || is_lse3_adstack_dtype(dt);
 }
 
