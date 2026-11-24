@@ -684,6 +684,50 @@ class ReplaceLocalVarWithStacks : public BasicStmtVisitor {
   }
 };
 
+
+// Walks a store's value chain and records every alloca whose content the chain
+// reads (direct `LocalLoadStmt(alloca)` or the tensor component shape
+// `LocalLoadStmt(MatrixPtrStmt(origin == alloca))`). Cross-alloca cycles are
+// resolved by graph reachability in the consumer, not by IR recursion.
+class StoreReadCollector : public BasicStmtVisitor {
+ public:
+  using BasicStmtVisitor::visit;
+
+  std::unordered_set<Stmt *> reads;
+
+  explicit StoreReadCollector(Stmt *store_val) {
+    walk(store_val);
+  }
+
+ private:
+  void walk(Stmt *s) {
+    if (s == nullptr || walked_.count(s))
+      return;
+    walked_.insert(s);
+    if (auto *ll = s->cast<LocalLoadStmt>()) {
+      Stmt *alloca = nullptr;
+      if (ll->src != nullptr) {
+        if (ll->src->is<AllocaStmt>())
+          alloca = ll->src;
+        else if (auto *mp = ll->src->cast<MatrixPtrStmt>())
+          alloca = mp->origin;
+      }
+      if (alloca != nullptr && !alloca->is<AdStackAllocaStmt>()) {
+        reads.insert(alloca);
+        // Component/dynamic offsets may themselves load other allocas (dynamic
+        // indexing) - keep walking the MatrixPtr's offset chain.
+        if (auto *mp = ll->src->cast<MatrixPtrStmt>())
+          walk(mp->offset);
+      }
+      return;
+    }
+    for (auto *op : s->get_operands())
+      walk(op);
+  }
+
+  std::unordered_set<Stmt *> walked_;
+};
+
 }  // namespace
 
 void promote_ssa_to_local_var(Block *block) {
@@ -693,6 +737,85 @@ void promote_ssa_to_local_var(Block *block) {
 void replace_local_var_with_stacks(Block *block, int ad_stack_size) {
   ReplaceLocalVarWithStacks pass(ad_stack_size);
   block->accept(&pass);
+}
+
+
+// ============================================================================
+// 嵌套外层循环跨体保态修复(§一百五十二 ⑤) — 循环携带复发体检测(tn 通道栈提升门)。
+//
+// The tensor-native channel needs per-iteration history ONLY for loop-carried
+// RECURRENCES: allocas whose in-loop store value chain reads the same alloca,
+// possibly through a cycle of sibling allocas (the kinematics_tree xquat/xpos
+// per-joint mutations and the jntadr cursor; the `p, q = q, p + q` swap shape).
+// Values without such a cycle are re-derivable at the reverse cursor by
+// BackupSSA's remat once the recurrence roots ride adstacks. A kernel without
+// any recurrence alloca keeps the history-free stackless pipeline verbatim
+// (zero perturbation for the M2 default set); a kernel with one takes the
+// scalar channel's stack prep + the aggressive eliminate.
+// ============================================================================
+bool kernel_has_recurrence_alloca(Block *block) {
+  std::unordered_map<Stmt *, std::unordered_set<Stmt *>> reads_graph;
+  {
+    int depth = 0;
+    std::function<void(Block *)> walk = [&](Block *b) {
+      for (auto &owned : b->statements) {
+        Stmt *s = owned.get();
+        if (auto *st = s->cast<LocalStoreStmt>()) {
+          Stmt *dest = st->dest;
+          if (auto *mp = dest->cast<MatrixPtrStmt>())
+            dest = mp->origin;
+          if (dest != nullptr && depth > 0) {
+            StoreReadCollector collector(st->val);
+            for (auto *r : collector.reads)
+              reads_graph[dest].insert(r);
+          }
+        } else if (auto *ao = s->cast<AtomicOpStmt>()) {
+          Stmt *dest = ao->dest;
+          if (auto *mp = dest->cast<MatrixPtrStmt>())
+            dest = mp->origin;
+          if (dest != nullptr && depth > 0)
+            reads_graph[dest].insert(dest);  // RMW = self-read
+        } else if (auto *rf = s->cast<RangeForStmt>()) {
+          depth += 1;
+          walk(rf->body.get());
+          depth -= 1;
+        } else if (s->is<IfStmt>()) {
+          auto *if_s = s->cast<IfStmt>();
+          if (if_s->true_statements)
+            walk(if_s->true_statements.get());
+          if (if_s->false_statements)
+            walk(if_s->false_statements.get());
+        }
+      }
+    };
+    walk(block);
+  }
+  if (reads_graph.empty())
+    return false;
+  // Cycle check: A on a read cycle (self-loop or transitive through siblings).
+  std::unordered_set<Stmt *> visited;
+  std::function<bool(Stmt *, Stmt *)> reaches = [&](Stmt *from, Stmt *target) -> bool {
+    auto it = reads_graph.find(from);
+    if (it == reads_graph.end())
+      return false;
+    for (auto *next : it->second) {
+      if (next == target)
+        return true;
+      if (visited.count(next))
+        continue;
+      visited.insert(next);
+      if (reaches(next, target))
+        return true;
+    }
+    return false;
+  };
+  for (const auto &kv : reads_graph) {
+    visited.clear();
+    visited.insert(kv.first);
+    if (reaches(kv.first, kv.first))
+      return true;
+  }
+  return false;
 }
 
 }  // namespace quadrants::lang

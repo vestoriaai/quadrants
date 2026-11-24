@@ -388,7 +388,7 @@ struct MultipushProfiler {
 // and reuses warmed-up sin/cos/exp pipeline state.
 class EliminateRecomputableAdStackPushes {
  public:
-  static void run(Block *ib) {
+  static void run(Block *ib, const RecomputableChainAnalyzer::ExtConfig *ext_override = nullptr) {
     ElimCensus census;
     {
       const char *census_env = std::getenv("QD_ELIM_CENSUS");
@@ -399,7 +399,7 @@ class EliminateRecomputableAdStackPushes {
     // correct implementation each pass strictly reduces the AdStackAllocaStmt count, so the actual iteration bound is
     // the number of stacks at entry. 1024 is well above any realistic kernel.
     for (int i = 0; i < 1024; i++) {
-      if (!run_one_pass(ib, &census))
+      if (!run_one_pass(ib, &census, ext_override))
         break;
     }
     if (census.enabled) {
@@ -449,10 +449,14 @@ class EliminateRecomputableAdStackPushes {
   }
 
   // Returns true if any stack was eliminated this pass.
-  static bool run_one_pass(Block *ib, ElimCensus *census = nullptr) {
+  static bool run_one_pass(Block *ib, ElimCensus *census = nullptr,
+                           const RecomputableChainAnalyzer::ExtConfig *ext_override = nullptr) {
     // QD_ELIM_REMAT_EXT=1: extended rematerialization grammar (pure-op interior set + LoopIndex leaves). Must match
-    // BackupSSA's gate so the reverse-side clone machinery accepts every chain this pass forwards to it.
-    const RecomputableChainAnalyzer::ExtConfig ext = RecomputableChainAnalyzer::ExtConfig::from_env();
+    // BackupSSA's gate so the reverse-side clone machinery accepts every chain this pass forwards to it. The tn
+    // channel passes the BackupSSA-forced config (extern_load + temp_remat) explicitly - its stackless pipeline
+    // never arms the env, and its correctness depends on the aggressive grammar (§一百五十二 ⑤).
+    const RecomputableChainAnalyzer::ExtConfig ext =
+        ext_override != nullptr ? *ext_override : RecomputableChainAnalyzer::ExtConfig::from_env();
     // Collect every AdStackAllocaStmt anywhere within the IB. The IB is the root of a contiguous AD scope, so a single
     // walk is sufficient.
     std::vector<AdStackAllocaStmt *> stacks;
@@ -955,8 +959,8 @@ class EliminateRecomputableAdStackPushes {
 
 }  // namespace
 
-void eliminate_recomputable_ad_stack_pushes(Block *ib) {
-  EliminateRecomputableAdStackPushes::run(ib);
+void eliminate_recomputable_ad_stack_pushes(Block *ib, const RecomputableChainAnalyzer::ExtConfig *ext_override) {
+  EliminateRecomputableAdStackPushes::run(ib, ext_override);
 }
 
 // ============================================================================

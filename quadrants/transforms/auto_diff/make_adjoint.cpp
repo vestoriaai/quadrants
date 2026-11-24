@@ -405,18 +405,44 @@ class MakeAdjoint : public ADTransform {
         // sibling IfStmt, not back into the forward if-body, so an alloca placed inside the forward branch is
         // SSA-invalid from the reverse branch's point of view and gets DCE'd into silently-zero gradients.
         Block *target = stmt->parent;
+        Stmt *target_owner = nullptr;
         while (target != nullptr) {
-          Stmt *parent_stmt = target->parent_stmt();
-          if (parent_stmt == nullptr || parent_stmt->is<RangeForStmt>() || parent_stmt->is<StructForStmt>() ||
-              parent_stmt->is<OffloadedStmt>() || parent_stmt->is<MeshForStmt>()) {
+          target_owner = target->parent_stmt();
+          if (target_owner == nullptr || target_owner->is<RangeForStmt>() || target_owner->is<StructForStmt>() ||
+              target_owner->is<OffloadedStmt>() || target_owner->is<MeshForStmt>()) {
             break;
           }
-          target = parent_stmt->parent;
+          target = target_owner->parent;
         }
         // Reaching a null target means the primal's enclosing-block chain is broken (an unparented block). Falling back
         // to alloca_block here would place the adjoint inside a branch that gets DCE'd on the reverse side (silently
         // zeroed gradients); hard-assert instead so malformed IR surfaces loudly.
         QD_ASSERT(target != nullptr);
+        // 嵌套外层循环跨体保态修复(§一百五十二 ⑤; s2_nest g_cd/g_sc 定因): when the primal's innermost enclosing
+        // loop F is a NON-offload range-for, its forward body completes ALL iterations before its reversed twin runs
+        // (the twin is a sibling inside the enclosing offload iteration) - a slot homed in the forward body is
+        // zero-initialized per FORWARD iteration, then accumulated by EVERY reverse-twin iteration with no reset in
+        // between, so each reverse epoch scatters the cumulative sum of all later epochs (got(n) = sum_{k>=n} want(k);
+        // the `_apply_ft`-commented QD_ADJOINT_SSA=1 collapse is the SSA-mode twin of the same mis-epoch). The correct
+        // home is the reversed twin's own body: the codegen invariant (zero-init at the alloca statement's position)
+        // then re-zeroes the slot at every reverse-epoch entry, it persists across the inner reversed loop's
+        // iterations (which nest inside the twin body), and every consumer of such a primal's adjoint is emitted
+        // inside the twin (the reverse emissions of F's body and of F's nested loops). Twin detection mirrors
+        // RecomputableChainCloner::reverse_twin_loop_index: the twin shares F's begin/end operand pointers verbatim.
+        // No enclosing twin match (offload-level primals - the apply_ft §一百四十九 shape, whose reverse code lives
+        // inside the SAME offload iteration as its forward code) keeps the historical forward-body placement.
+        if (auto *forward_for = target_owner ? target_owner->cast<RangeForStmt>() : nullptr) {
+          if (!forward_for->reversed) {
+            for (Block *b = current_block; b != nullptr; b = b->parent_block()) {
+              auto *container = b->parent_stmt() ? b->parent_stmt()->cast<RangeForStmt>() : nullptr;
+              if (container != nullptr && container->reversed && container->begin == forward_for->begin &&
+                  container->end == forward_for->end) {
+                target = b;
+                break;
+              }
+            }
+          }
+        }
         target->insert(std::move(alloca), 0);
         if (adjoint_ssa_enabled_)
           adj_slot_home_[adjoint_stmt[stmt]] = target;

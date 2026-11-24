@@ -8,6 +8,7 @@
 
 #include <cstdlib>
 #include <string>
+#include <unordered_set>
 
 #include "quadrants/ir/analysis.h"
 #include "quadrants/ir/ir.h"
@@ -116,11 +117,69 @@ void auto_diff(IRNode *root, const CompileConfig &config, AutodiffMode autodiff_
     }
 
     if (tn_channel) {
+      // 嵌套外层循环跨体保态修复(§一百五十二 ⑤): the stackless recompute-all plan cannot
+      // provide per-iteration history for values that a REVERSED NESTED loop consumes - the
+      // forward replay leaves single-slot allocas (last-iteration values) and every BackupSSA
+      // spill target is overwritten per forward iteration too. The S4-recompute grammar has no
+      // answer for loop-carried RECURRENCES (the kinematics_tree jntadr cursor / xquat·xpos
+      // per-joint mutations: pendula stacked-joint bodies, humanoid tn 52/56 - the reverse
+      // scatter reads the stale cursor so the first stacked joint's qpos grad lands on the
+      // second joint's slot). QD_TN_STACKS=0 restores the history-free tn pipeline (A/B arm);
+      // the per-kernel gate and its ktime cost are documented at the fire site below.
+      const char *tn_stacks_env = std::getenv("QD_TN_STACKS");
+      const bool tn_stacks = !(tn_stacks_env != nullptr && std::string(tn_stacks_env) == "0");
+      bool tn_stacks_effective = false;
       auto IB = identify_independent_blocks(root);
       reverse_outer_loops(root, IB);
       type_check(root, config);
+      std::unordered_set<Block *> a83_processed;
       for (auto ib : IB) {
-        make_adjoint(ib);
+        bool a83_covered = a83_processed.find(ib) != a83_processed.end();
+        for (Block *b = ib->parent_block(); !a83_covered && b != nullptr; b = b->parent_block()) {
+          a83_covered = a83_processed.find(b) != a83_processed.end();
+        }
+        if (a83_covered) {
+          QD_WARN("[a83] IB {:p} already covered by a processed IB; skipping", (void *)ib);
+          continue;
+        }
+        a83_processed.insert(ib);
+        if (tn_stacks) {
+          // GATE: kernels WITHOUT a recurrence alloca (store-in-loop value chain reading the
+          // same alloca directly or through a sibling cycle) keep the history-free stackless
+          // pipeline verbatim - zero perturbation for the M2 default set. Kernels WITH one
+          // take the scalar channel's stack prep; the ELIMINATE pass then strips the history
+          // back off every push whose value the reverse can re-derive at its cursor, with
+          // the BackupSSA-forced grammar (extern_load + temp_remat + pure_ops + loop_index -
+          // the scalar channel's env-gated config keeps most pushes). The surviving stacks
+          // are the recurrence history set; the tensor-form scalarize exemptions still
+          // apply. Measured cost of the full prep on the kinematics reverse kernel (hum64):
+          // 0.164ms -> ~9.5-10ms with the whole population stacked - the ktime gate
+          // (≤0.25ms) is NOT met by the stack path (§一百五十二 ⑤ negative result, honest
+          // record); the m0 handwritten arm stays the fast correct default.
+          if (kernel_has_recurrence_alloca(ib)) {
+            const std::string kname2 = vecsel::tl_gate.name != nullptr ? *vecsel::tl_gate.name : "?";
+            QD_INFO("[tn-native] kernel {}: recurrence alloca present - stack prep applied (nested-loop state fix)",
+                    kname2);
+            promote_ssa_to_local_var(ib);
+            replace_local_var_with_stacks(ib, config.ad_stack_size);
+            type_check(root, config);
+            {
+              // 保守配置(与标量通道一致的 env 门, §一百五十二 ⑤): the aggressive config
+              // (extern_load+temp_remat forced) proved UNSOUND on the s2_nest-forced tn arm
+              // (build A/B: limited=GREEN, aggressive=RED g_ft 1.449) - the aggressive drop
+              // rewires load_tops onto chains whose BackupSSA clone later aborts (twin
+              // begin/end pointer identity broken by the bounds rewrite) and the spill
+              // fallback reads a stale single slot. The limited knife keeps the population
+              // the scalar channel ships with; the ktime cost is recorded honestly.
+              const char *elim_env = std::getenv("QD_ELIM_REMAT_EXT");
+              if (!(elim_env != nullptr && std::string(elim_env) == "0"))
+                eliminate_recomputable_ad_stack_pushes(ib);
+            }
+            type_check(root, config);
+            tn_stacks_effective = true;
+          }
+        }
+        make_adjoint(ib, tn_stacks_effective ? config.ad_stack_size : 0);
         type_check(root, config);
         backup_ssa(ib);
         coalesce_ad_stack_loads(ib);
