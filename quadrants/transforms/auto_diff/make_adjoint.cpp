@@ -762,7 +762,20 @@ class MakeAdjoint : public ADTransform {
       }
     }
 
-    auto new_if = Stmt::make_typed<IfStmt>(reverse_cond);
+    auto new_if_owner = Stmt::make_typed<IfStmt>(reverse_cond);
+    auto *new_if = new_if_owner.get();
+    // [rt-if-in-loop adjoint fix] Attach the reverse-if to the reverse block BEFORE visiting the branches.
+    // Building the branches on a DETACHED IfStmt leaves every block created during branch visiting with a null
+    // parent chain (Block::parent_block() = parent_stmt()->parent = null), so any ancestor-walk made from inside a
+    // branch visit terminates immediately. That silently defeated the adjoint-slot-home search (the §一百五十二 ⑤
+    // twin-rehoming walk): a runtime-if branch consuming loop-body locals defined OUTSIDE the if made their
+    // use-adjoint slots take the forward-body placement branch (forward_backup == the branch block → locate == -1),
+    // homing the slots in the PRIMAL REPLAY loop - zero-initialized per replay iteration and never reset during the
+    // adjoint pass - so the reverse pass read a cumulative Σ_{j≥k} gradient instead of its own iteration's
+    // contribution (mini_rtif/s3_rtif RED signature; got[k] = sum of truth[k..n]). visit(RangeForStmt) already uses
+    // this insert-first shape (clone inserted, then body built), and an IfStmt wrapping a for-loop needs the same
+    // parentage for the nested visit(RangeForStmt)'s insert_grad_stmt to land inside the branch.
+    insert_grad_stmt(std::move(new_if_owner));
     if (if_stmt->true_statements) {
       new_if->set_true_statements(std::make_unique<Block>());
       auto old_current_block = current_block;
@@ -793,7 +806,6 @@ class MakeAdjoint : public ADTransform {
       }
       current_block = old_current_block;
     }
-    insert_grad_stmt(std::move(new_if));
     if (snap_stack_ptr) {
       // One pop per reverse if-execution, paired with the forward push above.
       insert<AdStackPopStmt>(snap_stack_ptr);
