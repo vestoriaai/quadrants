@@ -466,10 +466,19 @@ class RecomputableChainCloner {
   static bool is_reverse_twin_of(const RangeForStmt *candidate, const RangeForStmt *forward_for) {
     if (candidate == nullptr || forward_for == nullptr || !candidate->reversed)
       return false;
-    // The tag consult is scoped to the tn stack-prep population (vecsel::mark_tn_stack_prep): outside it every
-    // kernel keeps the historical begin/end identity semantics bit-for-bit (M2 auto-arm criterion), inside it the
-    // tag rescues twin identification across BackupSSA's bounds rewrite (§一百五十六 ①).
-    if (vecsel::tn_stack_prep_for_current_kernel() && candidate->reverse_twin_source == forward_for)
+    // Tag lineage consult, now UNCONDITIONAL (§一百六十一 s2_nest 残红定因): BackupSSA re-materializes the
+    // reversed twin's begin/end into fresh dominating stack-load-tops whenever the forward bounds are stack-backed
+    // (bounds derived from global loads inside a nested epoch - the apply_ft/dof-subtree shape at loop depth 3).
+    // The fresh stmts break the begin/end POINTER-identity test below, `reverse_twin_loop_index` then returns
+    // nullptr and the consumer falls back to the production spill path - the per-body scatter index becomes a
+    // forward-replay slot read (last forward iteration's value) and every g_ft/g_xi contribution lands on one
+    // stale row. §一百五十六 gated this consult to the tn stack-prep population (M2 scalar bit-for-bit
+    // criterion); that gate left the scalar channel carrying exactly this false negative. The tag is set
+    // unconditionally at MakeAdjoint clone time, so consulting it on every kernel is an OR-extension: any twin
+    // pair the pointer test resolves is resolved identically, only pointer-fail/tag-hit pairs change (currently
+    // broken gradients -> correct). Pointer identity stays as the fallback for twins predating the tag
+    // (offload-level in-place flips).
+    if (candidate->reverse_twin_source == forward_for)
       return true;
     return candidate->begin == forward_for->begin && candidate->end == forward_for->end;
   }
