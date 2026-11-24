@@ -31,17 +31,24 @@ namespace {
 // collapses the adjoint ring cascade (the post-vector-adstack t14 residual
 // bulk) while keeping QD_ADJOINT_SSA=0 output bit-identical (legacy ring).
 bool env_adjoint_ssa_enabled() {
-  // §一百四十九: DEFAULT OFF. The pending-SSA collapse is unsound whenever an
+  // §一百四十九: DEFAULT OFF. The pending-SSA collapse was unsound whenever an
   // adjoint slot is accumulated from a block that dynamically re-executes
   // relative to the slot's home (cross-block hoisted slots fed by a nested
-  // reversed loop - the `_apply_ft` shape): `base = nullptr` skips the
-  // cross-iteration carry and `base = pending` chains a per-execution SSA, so
-  // the final flush keeps only the LAST dynamic execution's contribution
+  // reversed loop - the `_apply_ft` shape): `base = nullptr` skipped the
+  // cross-iteration carry and `base = pending` chained a per-execution SSA, so
+  // the final flush kept only the LAST dynamic execution's contribution
   // (g_cdof / g_scom collapsed to the first subtree body's term; klevel
   // bare-tape RED on the pre-fix engine and still RED under the collapse after
-  // the §一百四十九 value-side fixes). The legacy memory ring (load+add+store
-  // per accumulate) is the production default; QD_ADJOINT_SSA=1 opts into the
-  // collapse for perf experiments pending a consumer-aware redesign.
+  // the §一百四十九 value-side fixes).
+  //
+  // §一百五十四 cure: accumulate sites that re-execute under the slot's home now
+  // join through MEMORY (base load at chain start + end-of-body materialization
+  // at the re-execution boundary - see accumulate_ssa piece A and
+  // materialize_adj_slot piece C). The apply_ft mis-epoch family (klevel
+  // dual-channel, real kernel + minimal forms) is cured; remaining known hole:
+  // chaining a pre-loop pending from inside the loop (documented at
+  // accumulate_ssa, no production kernel reaches it). Default flip is gated on
+  // the §一百五十四 batch (klevel dual-channel + suites + M2 + ktime).
   static const bool enabled = [] {
     const char *env = std::getenv("QD_ADJOINT_SSA");
     return env != nullptr && std::string(env) == "1";
@@ -105,14 +112,62 @@ class MakeAdjoint : public ADTransform {
     return false;
   }
 
+  // §一百五十四 (apply_ft SSA collapse cure, piece A): can `block` re-execute
+  // more than once per single dynamic execution of `home`? True iff the
+  // block-ownership chain from `block` up to (but excluding) `home` crosses a
+  // loop statement. An adjoint accumulate emitted in such a block runs once per
+  // loop iteration while `home`'s alloca-position zero-init runs once per
+  // `home` execution, so a nullptr-base pending chain built there represents
+  // ONE loop iteration - the g_cdof/g_scom mis-epoch of the `_apply_ft` shape
+  // (adjoint slots of loop-external primals - jac/rotational_cdof/subtree_com -
+  // accumulated from the reversed inner subtree loop kept only the LAST
+  // iteration's contribution). `home` is expected to be an ancestor of `block`
+  // (callers reach here via block_dominates / slot homes); a broken or
+  // non-ancestor pair conservatively reports no re-execution.
+  static bool block_reexecutes_under(Block *home, Block *block) {
+    if (home == nullptr)
+      return false;
+    for (Block *p = block; p != nullptr && p != home;) {
+      Stmt *owner = p->parent_stmt();
+      if (owner == nullptr)
+        return false;
+      if (owner->is<RangeForStmt>() || owner->is<StructForStmt>() || owner->is<MeshForStmt>() ||
+          owner->is<WhileStmt>())
+        return true;
+      p = owner->parent;
+    }
+    return false;
+  }
+
   // Store the pending SSA value into the slot at the CURRENT insert point
   // (used when the slot's address escapes: MatrixPtr readers must observe the
   // value at this point in this block).
+  //
+  // §一百五十四 (apply_ft SSA collapse cure, piece C): when the pending was
+  // defined in a DIFFERENT block - the re-executing reversed-loop-body case:
+  // the escape mark typically fires from a post-loop MatrixInit reverse - a
+  // current-point store executes only once after the loop and keeps just the
+  // last dynamic iteration's chain (the g_cdof mis-epoch: the post-loop store
+  // reads the loop-body SSA chain under LLVM's last-iteration semantics). Store
+  // at the pending's own position instead, so every loop iteration persists its
+  // contribution before the backedge. Only taken when the pending really lives
+  // in def_block AND the slot's home dominates it: foreign pendings chained in
+  // by the value-resolution pre-step live elsewhere, and a store next to those
+  // would reference this slot's alloca from a block its home does not dominate
+  // (observed as the scalarize census assertion on the freej a3_clean
+  // kinematics shape); those fall back to the current point.
   void materialize_adj_slot(Stmt *slot) {
     auto &st = adj_slot_state_[slot];
     if (st.pending == nullptr)
       return;
-    current_block->insert(Stmt::make<LocalStoreStmt>(slot, st.pending), -1);
+    Block *pblock = st.pending->parent;
+    Block *slot_home = adj_slot_home_[slot];
+    if (pblock != nullptr && pblock == st.def_block && current_block != pblock &&
+        (slot_home == nullptr || block_dominates(slot_home, pblock))) {
+      pblock->insert_after(st.pending, Stmt::make<LocalStoreStmt>(slot, st.pending));
+    } else {
+      current_block->insert(Stmt::make<LocalStoreStmt>(slot, st.pending), -1);
+    }
     st.pending = nullptr;
     st.def_block = nullptr;
     st.touched_memory = true;
@@ -176,17 +231,29 @@ class MakeAdjoint : public ADTransform {
   // 0 - no base load. For slots homed elsewhere (or pre-touched), the carried
   // content lives in memory and is loaded once per chain.
   //
-  // §一百四十九: the pending-SSA shortcuts below are UNSOUND whenever the slot is
-  // accumulated from a block that dynamically re-executes relative to the slot's
-  // home (an accumulate site inside a dynamic loop nested under the home block):
-  // `base = nullptr` skips the cross-iteration carry and `base = pending` chains
-  // an SSA value that is re-defined per dynamic execution, so the final flush
-  // keeps only the LAST dynamic execution's contribution (observed as g_cdof /
-  // g_scom collapsing to the first subtree body's term on _apply_ft). The
-  // collapse (QD_ADJOINT_SSA) is therefore DEFAULT OFF as of this fix - the
-  // legacy memory ring below is the production form; QD_ADJOINT_SSA=1 opts back
-  // into the unsound-in-this-family fast path pending a consumer-aware
-  // redesign.
+  // §一百四十九 documented the mis-epoch family: accumulating a slot from a
+  // block that re-executes relative to the slot's home kept only the LAST
+  // dynamic iteration's contribution (g_cdof / g_scom collapsing to the first
+  // subtree body's term on _apply_ft).
+  //
+  // §一百五十四 cure (piece A, consumer-aware materialization): when the
+  // accumulate site re-executes under the slot's home (block_reexecutes_under),
+  // the chain's base is a memory LOAD instead of nullptr - iteration 1 reads
+  // the alloca's positional zero-init, later iterations read the previous
+  // iteration's persisted chain (materialize_adj_slot_at_def stores at the
+  // re-executing block's end, before the backedge; piece C in
+  // materialize_adj_slot positions escape-path stores the same way). The ring
+  // collapses from per-contribution to per-execution exactly at the re-execution
+  // boundary and stays pure SSA inside one execution.
+  //
+  // Known remaining hole (honest record, NOT covered by this cure): a pending
+  // defined BEFORE a loop (def_block outside it) that a site INSIDE the loop
+  // chains onto still takes `base = st.pending` - each runtime iteration
+  // recomputes outer_pending + v_i and the final flush keeps only the last
+  // iteration. Flushing that case correctly (store after the pending, before
+  // the loop) regressed the freej a3_clean kinematics arm (foreign-pending
+  // chains via the value-resolution pre-step), so it is left as the pre-fix
+  // behavior; no production kernel in the §一百五十四 batch reaches it.
   void accumulate_ssa(Stmt *slot, Stmt *value) {
     // The pending value must be a value statement: defensively load any
     // pointer-typed input that survived the resolution in accumulate().
@@ -210,7 +277,7 @@ class MakeAdjoint : public ADTransform {
       }
     } else if (adj_slot_home_[slot] == current_block) {
       base = nullptr;
-    } else if (!st.touched_memory) {
+    } else if (!st.touched_memory && !block_reexecutes_under(adj_slot_home_[slot], current_block)) {
       base = nullptr;  // still the alloca-position zero-init
     } else {
       auto *ld = insert<LocalLoadStmt>(slot);
