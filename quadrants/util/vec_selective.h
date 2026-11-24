@@ -171,6 +171,12 @@ inline const std::vector<std::string> &tn_native_default_names() {
       "flex_edges",                   // S2 行结构 (flex 族)
       "flex_nodes",                   // S2 行结构 (flex 族)
       "transmission_while_pw_spec",   // S2 行结构 (while 已预特化为两层 a3 形态)
+      // ---- narrow-cost (correctness-cost narrowing knife) admission ----
+      // apply_ft: §一百五十 klevel 双通道 GREEN (ULP ≤1.2e-07, _probe/appft/a0_klevel_ft) +
+      // tn ktime 0.462->0.0033ms (139x); 复验于 kin-tn-recover 引擎 (klevel 双通道 GREEN,
+      // 2026-11-24)。§一百五十 台账"入 tn 默认"从未落到本内置清单 (M4 候选悬置) - 本条
+      // 即清单修复本身, 标量通道的 §一百五十② 宽臂代价 (per-launch ~2.5x) 由 tn 臂绕开。
+      "apply_ft",
       // ---- M3 缺口件收编 (规划器 v2, §一百三十六; 双侧逐位+ktime+套件过门) ----
       "subtree_accumulate_vec3",           // [M3-1] RMW routing-only (伴随不消费原值, twin-free)
       "subtree_accumulate_vec10_skiproot", // [M3-1] 同上 (vec10, 窗外部分标量化同 cinert 例)

@@ -156,6 +156,16 @@ void auto_diff(IRNode *root, const CompileConfig &config, AutodiffMode autodiff_
           // 0.164ms -> ~9.5-10ms with the whole population stacked - the ktime gate
           // (≤0.25ms) is NOT met by the stack path (§一百五十二 ⑤ negative result, honest
           // record); the m0 handwritten arm stays the fast correct default.
+          //
+          // narrow-cost NEGATIVE RESULT (honest record, 2026-11-24): an S4-form-gated variant
+          // of this gate (prep only on kS4TreeTensorRecompute, S2-row kernels excluded) was
+          // tried and REVERTED - the transmission reverse is RED at klevel without the prep
+          // (qpos[12] 26.37 vs FD 79.09; force-prep GREEN rel 9.6e-7; narrow probe
+          // a1_klevel_tx) - the §一百五十三 nested-loop cross-body defect fires on the S2 row
+          // form too, so the prep's cost on transmission (~0.10ms/launch quiet) is the price
+          // of a real fix, not a narrowable over-arm. Also note: QD_TN_STACKS is NOT in the
+          // codegen env fingerprint (offline_cache_util.cpp codegen_envs) - unfingerprinted
+          // A/B arms alias cached binaries; klevel probes must use fresh cache dirs.
           if (kernel_has_recurrence_alloca(ib)) {
             const std::string kname2 = vecsel::tl_gate.name != nullptr ? *vecsel::tl_gate.name : "?";
             QD_INFO("[tn-native] kernel {}: recurrence alloca present - stack prep applied (nested-loop state fix)",
@@ -253,7 +263,8 @@ void auto_diff(IRNode *root, const CompileConfig &config, AutodiffMode autodiff_
         }
         a83_processed.insert(ib);
         promote_ssa_to_local_var(ib);
-        replace_local_var_with_stacks(ib, config.ad_stack_size);
+        bool tensor_promoted = false;
+        replace_local_var_with_stacks(ib, config.ad_stack_size, &tensor_promoted);
         type_check(root, config);
 
         // Drop AdStackAllocas whose pushed value is recomputable from already-stack-backed allocas + args + const +
@@ -270,6 +281,46 @@ void auto_diff(IRNode *root, const CompileConfig &config, AutodiffMode autodiff_
           const char *elim_env = std::getenv("QD_ELIM_RECOMPUTABLE");
           if (!(elim_env != nullptr && std::string(elim_env) == "0"))
             eliminate_recomputable_ad_stack_pushes(ib);
+        }
+        // narrow-cost (correctness-cost narrowing knife, §一百五十② 宽臂代价回收):
+        // kernels where a TENSOR-typed alloca got adstack-promoted (the operand_reads_target
+        // MatrixPtr component-read population - tensor temps that were never promoted on the
+        // pre-fix engine: _M / _apply_ft / equality_weld / next_position / equality_connect...)
+        // take the DIE sweep + the production knife with the BackupSSA-forced grammar
+        // (extern_load + temp_remat + pure_ops + loop_index - the kin-tn-recover ① grammar,
+        // twin-lineage tag shared via RecomputableChainCloner::is_reverse_twin_of). The DIE
+        // sweep drops the dead MatrixPtr(return_ptr) corpses the materialization rewrites
+        // leave behind (the dq_return_ptr_consumer rejection class - M's two tensor stacks);
+        // re-derivable stacks then take the remat-clone route (per-epoch recompute - the
+        // §一百五十① correctness route). Kernels without a tensor-temp promotion keep the
+        // conservative grammar verbatim (zero perturbation - the M2 default set's scalar
+        // channel). QD_SCALAR_TENSORELIM=0 restores the conservative-only arm (rollback).
+        //
+        // NEGATIVE RESULT (honest record, 2026-11-24): the §一百五十六 ③ multipush pair
+        // (eliminate_multipush_ad_stack_pushes + re-run, fixed point) is NOT in this recipe -
+        // it HANGS the muscle reverse (a2-gate muscle child >25min inside one
+        // launch_llvm_kernel; die+main arm completes and is bitwise-identical to the
+        // rollback arm on all 9 keys). The multipush pair stays tn-channel-only.
+        // QD_SCALAR_TENSORELIM_MP=1 opts back in (diagnostic only, do not ship).
+        if (tensor_promoted) {
+          const char *te_env = std::getenv("QD_SCALAR_TENSORELIM");
+          if (!(te_env != nullptr && std::string(te_env) == "0")) {
+            irpass::die(ib);
+            type_check(root, config);
+            RecomputableChainAnalyzer::ExtConfig ext(true, true);
+            ext.extern_load = true;
+            ext.temp_remat = true;
+            eliminate_recomputable_ad_stack_pushes(ib, &ext);
+            const char *mp_env = std::getenv("QD_SCALAR_TENSORELIM_MP");
+            if (mp_env != nullptr && std::string(mp_env) == "1") {
+              for (int mp_iter = 0; mp_iter < 16; mp_iter++) {
+                bool a = eliminate_multipush_ad_stack_pushes(ib, &ext);
+                eliminate_recomputable_ad_stack_pushes(ib, &ext);
+                if (!a)
+                  break;
+              }
+            }
+          }
         }
         type_check(root, config);
 

@@ -16,7 +16,10 @@ void promote_ssa_to_local_var(Block *block);
 
 // Replace each AllocaStmt the reverse pass needs to read across iterations with an AdStackAllocaStmt + AdStackPushStmt
 // / AdStackLoadTopStmt. The AllocaJudger (file-private) decides which allocas need the promotion.
-void replace_local_var_with_stacks(Block *block, int ad_stack_size);
+// `tensor_promoted` (narrow-cost knife, optional out): set when a TENSOR-typed alloca got promoted - the
+// §一百五十② operand_reads_target population. The scalar auto_diff branch consults it to arm the aggressive
+// eliminate for exactly that population (kernels without a tensor-temp promotion keep the pre-fix pipeline).
+void replace_local_var_with_stacks(Block *block, int ad_stack_size, bool *tensor_promoted = nullptr);
 
 
 // Drop AdStackAllocaStmts whose pushed value is recomputable from already-stack-backed allocas + kernel args +

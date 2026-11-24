@@ -463,7 +463,15 @@ class MakeAdjoint : public ADTransform {
       // iteration, and only the last reverse iteration's (= first forward iteration's) contribution survived
       // into the gradient. The placement rule is about the primal's POSITION, not its statement kind -
       // apply it to every real-typed primal outside the currently-walked forward body.
-      if (forward_backup->locate(stmt) == -1) {
+      //
+      // narrow-cost (correctness-cost narrowing knife, diagnostic/rollback arm): QD_NARROW_CASE1=1 restores the
+      // pre-fix GlobalLoadStmt-only Case-1 domain (every other outer-scope primal takes Case 2). Attribution arm
+      // for the M/transmission reverse-kernel ktime inflation - NOT a default.
+      static const bool narrow_case1_legacy = [] {
+        const char *env = std::getenv("QD_NARROW_CASE1");
+        return env != nullptr && std::string(env) == "1";
+      }();
+      if (forward_backup->locate(stmt) == -1 && !(narrow_case1_legacy && !stmt->is<GlobalLoadStmt>())) {
         // Case 1: the primal lives in a block outside the currently-processed range-for iteration. Its adjoint
         // must persist across all iterations of the inner reversed loop, so the alloca cannot live in the current
         // alloca_block (which would be the inner reversed loop body). Walk up from the primal's enclosing block until
@@ -499,14 +507,23 @@ class MakeAdjoint : public ADTransform {
         // first, begin/end pointer identity as the pre-tag fallback).
         // No enclosing twin match (offload-level primals - the apply_ft §一百四十九 shape, whose reverse code lives
         // inside the SAME offload iteration as its forward code) keeps the historical forward-body placement.
-        if (auto *forward_for = target_owner ? target_owner->cast<RangeForStmt>() : nullptr) {
-          if (!forward_for->reversed) {
-            for (Block *b = current_block; b != nullptr; b = b->parent_block()) {
-              auto *container = b->parent_stmt() ? b->parent_stmt()->cast<RangeForStmt>() : nullptr;
-              if (container != nullptr &&
-                  RecomputableChainCloner::is_reverse_twin_of(container, forward_for)) {
-                target = b;
-                break;
+        //
+        // narrow-cost (diagnostic/rollback arm): QD_NARROW_TWINHOME=1 skips the twin-body re-homing below and keeps
+        // the historical forward-body placement unconditionally. Attribution arm - NOT a default.
+        static const bool narrow_twinhome_legacy = [] {
+          const char *env = std::getenv("QD_NARROW_TWINHOME");
+          return env != nullptr && std::string(env) == "1";
+        }();
+        if (!narrow_twinhome_legacy) {
+          if (auto *forward_for = target_owner ? target_owner->cast<RangeForStmt>() : nullptr) {
+            if (!forward_for->reversed) {
+              for (Block *b = current_block; b != nullptr; b = b->parent_block()) {
+                auto *container = b->parent_stmt() ? b->parent_stmt()->cast<RangeForStmt>() : nullptr;
+                if (container != nullptr &&
+                    RecomputableChainCloner::is_reverse_twin_of(container, forward_for)) {
+                  target = b;
+                  break;
+                }
               }
             }
           }

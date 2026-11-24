@@ -187,9 +187,19 @@ class AdStackAllocaJudger : public BasicStmtVisitor {
     // load's `src` is the MatrixPtr, not the alloca. Without matching this shape the load+store recurrence rule in
     // `visit(LocalStoreStmt)` never fires for a loop-carried tensor local: it stays a single overwrite-each-iteration
     // slot, and the reverse pass reads only the last forward iteration's value for every reverse iteration.
-    if (auto *mp = stmt->src->cast<MatrixPtrStmt>()) {
-      if (mp->origin == target_alloca_backup_)
-        local_loaded_ = true;
+    //
+    // narrow-cost (diagnostic/rollback arm): QD_NARROW_JUDGER=1 disables the MatrixPtr component-read match
+    // (pre-fix grey-blind judger). Attribution arm for the M/transmission reverse-kernel ktime inflation -
+    // NOT a default.
+    static const bool narrow_judger_legacy = [] {
+      const char *env = std::getenv("QD_NARROW_JUDGER");
+      return env != nullptr && std::string(env) == "1";
+    }();
+    if (!narrow_judger_legacy) {
+      if (auto *mp = stmt->src->cast<MatrixPtrStmt>()) {
+        if (mp->origin == target_alloca_backup_)
+          local_loaded_ = true;
+      }
     }
   }
 
@@ -390,6 +400,15 @@ class AdStackAllocaJudger : public BasicStmtVisitor {
     if (ll_src == target) {
       return true;
     }
+    // narrow-cost (diagnostic/rollback arm): QD_NARROW_JUDGER=1 disables the MatrixPtr component-read match
+    // everywhere (pre-fix grey-blind judger). Attribution arm - NOT a default.
+    static const bool narrow_judger_legacy = [] {
+      const char *env = std::getenv("QD_NARROW_JUDGER");
+      return env != nullptr && std::string(env) == "1";
+    }();
+    if (narrow_judger_legacy) {
+      return false;
+    }
     if (auto *mp = ll_src->cast<MatrixPtrStmt>()) {
       return mp->origin == target;
     }
@@ -445,6 +464,14 @@ class ReplaceLocalVarWithStacks : public BasicStmtVisitor {
   using BasicStmtVisitor::visit;
   int ad_stack_size;
   DelayedIRModifier delayed_modifier_;
+  // narrow-cost (correctness-cost narrowing knife): set when a TENSOR-typed alloca
+  // got adstack-promoted. The §一百五十② operand_reads_target fix (MatrixPtr component-read
+  // match) created exactly this population - tensor temps that were never promoted on the
+  // pre-fix engine. Consulted by the scalar branch of auto_diff to arm the aggressive
+  // eliminate (BackupSSA-forced grammar) for exactly this population, recovering the
+  // re-derivable stacks' reverse cost while every kernel without a tensor-temp promotion
+  // keeps the pre-fix pipeline verbatim.
+  bool tensor_promoted = false;
 
   explicit ReplaceLocalVarWithStacks(int ad_stack_size) : ad_stack_size(ad_stack_size) {
   }
@@ -453,6 +480,8 @@ class ReplaceLocalVarWithStacks : public BasicStmtVisitor {
     bool is_stack_needed = AdStackAllocaJudger::run(alloc);
     if (is_stack_needed) {
       auto dtype = alloc->ret_type.ptr_removed();
+      if (dtype->is<TensorType>())
+        tensor_promoted = true;
       auto stack_alloca = Stmt::make<AdStackAllocaStmt>(dtype, ad_stack_size);
       auto stack_alloca_ptr = stack_alloca.get();
 
@@ -734,9 +763,11 @@ void promote_ssa_to_local_var(Block *block) {
   PromoteSSA2LocalVar::run(block);
 }
 
-void replace_local_var_with_stacks(Block *block, int ad_stack_size) {
+void replace_local_var_with_stacks(Block *block, int ad_stack_size, bool *tensor_promoted) {
   ReplaceLocalVarWithStacks pass(ad_stack_size);
   block->accept(&pass);
+  if (tensor_promoted != nullptr)
+    *tensor_promoted = pass.tensor_promoted;
 }
 
 
