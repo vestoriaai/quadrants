@@ -166,8 +166,27 @@ void auto_diff(IRNode *root, const CompileConfig &config, AutodiffMode autodiff_
           // of a real fix, not a narrowable over-arm. Also note: QD_TN_STACKS is NOT in the
           // codegen env fingerprint (offline_cache_util.cpp codegen_envs) - unfingerprinted
           // A/B arms alias cached binaries; klevel probes must use fresh cache dirs.
-          if (kernel_has_recurrence_alloca(ib)) {
-            const std::string kname2 = vecsel::tl_gate.name != nullptr ? *vecsel::tl_gate.name : "?";
+          // rec-narrow (correctness-cost narrowing knife, 2026-11-25): per-kernel prep
+          // admission, §一百五十七 清单准入先例. _apply_ft's only recurrence alloca is the
+          // dot-unroll accumulator - an iteration-local linear chain (add-only self cycle;
+          // the muls consume the per-iteration jac temp, never the accumulator), so the
+          // §一百五十三 stack prep is a wide arm here: with the prep fully disabled its tn
+          // channel is klevel GREEN (hum NW=2, all keys ULP ≤1.2e-07, _probe/appft/
+          // a0_klevel_ft) and the hum64 ADJ-window reverse drops ~0.18ms/rep (probe
+          // _probe/rec). The true cursors keep the prep: transmission (rowcnt feeds
+          // moment_colind scatter INDICES) and kinematics_tree (quat_mul chains) are klevel
+          // RED without it (§一百五十七 ③ / §一百五十三) - list admission, not a rule change.
+          // Note the sticky-bit surfaces (vecsel::mark_tn_stack_prep) un-arm for a skipped
+          // kernel: safe since fcb4adca9 made the twin-tag consult unconditional (§一百六十).
+          // QD_TN_REC_PREP_SKIP=0 restores the unconditional prep (rollback arm).
+          static const bool rec_prep_skip = [] {
+            const char *env = std::getenv("QD_TN_REC_PREP_SKIP");
+            return !(env != nullptr && std::string(env) == "0");
+          }();
+          const std::string kname2 = vecsel::tl_gate.name != nullptr ? *vecsel::tl_gate.name : "?";
+          const bool prep_admitted =
+              !(rec_prep_skip && vecsel::contains_name_token(kname2, "apply_ft"));
+          if (kernel_has_recurrence_alloca(ib) && prep_admitted) {
             QD_INFO("[tn-native] kernel {}: recurrence alloca present - stack prep applied (nested-loop state fix)",
                     kname2);
             promote_ssa_to_local_var(ib);
@@ -234,6 +253,13 @@ void auto_diff(IRNode *root, const CompileConfig &config, AutodiffMode autodiff_
             // their behavioral surface to exactly this population (every other kernel stays bit-identical to the
             // pre-recovery form; M2 auto-arm bitwise criterion).
             vecsel::mark_tn_stack_prep();
+          } else if (std::getenv("QD_TN_REC_TRACE") != nullptr) {
+            // rec-narrow: prep skipped for this kernel - either no recurrence alloca (the
+            // stackless recompute-all contract already covers it) or the _apply_ft list
+            // admission above. QD_TN_REC_TRACE=1 logs the skip arm.
+            const std::string kname2 = vecsel::tl_gate.name != nullptr ? *vecsel::tl_gate.name : "?";
+            QD_INFO("[tn-native] kernel {}: no stack prep (rec-narrow admission) - history-free tn pipeline",
+                    kname2);
           }
         }
         make_adjoint(ib, tn_stacks_effective ? config.ad_stack_size : 0);
