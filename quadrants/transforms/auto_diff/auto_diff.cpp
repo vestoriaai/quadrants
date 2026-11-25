@@ -179,6 +179,24 @@ void auto_diff(IRNode *root, const CompileConfig &config, AutodiffMode autodiff_
           // Note the sticky-bit surfaces (vecsel::mark_tn_stack_prep) un-arm for a skipped
           // kernel: safe since fcb4adca9 made the twin-tag consult unconditional (§一百六十).
           // QD_TN_REC_PREP_SKIP=0 restores the unconditional prep (rollback arm).
+          //
+          // M4 定向 twin 判负(如实, 三臂实测, 2026-11-25; §一百六十一 末节⑤"transmission
+          // 更便宜正确形=twin 定向件"留刀收口——回收未成, 预备维持现产线形):
+          //   ①单量保存集(rowcnt-only ad-stack, 免 promote): klevel RED —— qpos[12]
+          //     26.37 与 noprep 缺陷签名逐位相同。反向的跨环重读面不止 rowcnt: alen
+          //     伴随对 gear 组件读(前端 Tensor6 staging, 逐 actid 外部数据)等 10 处
+          //     LocalLoad 被 BackupSSA 单槽溢出(QD_BACKUPSSA_TRACE: reco=0
+          //     fail_at=LocalLoadStmt ×10 vs prep 臂 0; A0 解剖见 mujoqo _probe/twin/)。
+          //   ②免 promote 的 judger 直判(26 栈=rowcnt+Tensor6+24×u1, 无配方):
+          //     klevel GREEN(9.6e-7) 但 transmission 0.477/rep vs prep 0.293 —— 逆向
+          //     回归。伴随侧逐消费者克隆链膨胀(CPU 标量化 242 vs 153 loads); promote
+          //     的 spill 三元组在本核实际起反向 load-cache 作用。
+          //   ③②+全套消除配方(DIE/eliminate(ext)/multipush 对, 与全套臂共享): 仍 26 栈
+          //     幸存(旗标 cmp 链未被剥除, 与全套臂 27 栈幸存构成同), 0.426/rep, 距
+          //     预注册门(residual ≤0.05/rep, 即绝对 ≤~0.094)差 4.5×。三臂均按
+          //     "休眠机制不合入"纪律回退; 预备代价中 ~24×u1 cond 回放栈是既有机制下
+          //     不可收窄的余项, 廉价正确形需新机制(cond 经旗标 store 链的 remat/前递)
+          //     ——留下一刀, 不得以 judger/配方重排再试。
           static const bool rec_prep_skip = [] {
             const char *env = std::getenv("QD_TN_REC_PREP_SKIP");
             return !(env != nullptr && std::string(env) == "0");
