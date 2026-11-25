@@ -123,6 +123,43 @@ inline bool latency_chain_rule(const std::string &kernel_name) {
 }
 
 // ---------------------------------------------------------------------------
+// [row-map] int atomic claim-counter reset (make_adjoint, §一百六十二⑤① row-map
+// knife, M4 family unlock). The equality×4 + friction_dof kernels claim efc
+// rows via `efcid = atomic_add(nefc_out[w], n)` (serialized A-class row-order
+// locks) and address every efc output slot with the returned base. The reverse
+// kernel re-executes the claim in its forward replay (the twin consumes the
+// value through an alloca -> int ad-stack), so without a reset the counter
+// double-claims (+n/claim) and every cotangent scatter reads a +n·(pre-claims)
+// shifted grad slot - the §一百六十二 ULP-confirmed +6/世界 offset (klevel
+// dual-channel RED on both arms).
+// Cure: zero the counter array once before the forward replay loop - claim
+// order = program order under serialize=True, so the replay re-claims the
+// exact forward rows. List admission (§一百六十一 per-kernel 清单准入先例):
+// only these kernels' reverse compiles arm the reset; the collision/limit
+// claim family (same disease, §一百四十五 class) joins by list extension after
+// its own klevel gates. QD_ROWMAP=0 disables globally (rollback arm, and a
+// cache-fingerprinted env: offline_cache_util.cpp codegen_envs).
+inline const std::vector<std::string> &rowmap_reset_names() {
+  static const std::vector<std::string> names = {
+      "equality_connect",
+      "equality_weld",
+      "equality_joint",
+      "equality_tendon",
+      "friction_dof",
+  };
+  return names;
+}
+
+inline bool rowmap_reset_rule(const std::string &kernel_name) {
+  for (const auto &a : rowmap_reset_names()) {
+    if (contains_name_token(kernel_name, a)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// ---------------------------------------------------------------------------
 // M1 tensor-native whitelist (QD_TN_NATIVE). Format: comma- or colon-separated
 // engine-library kernel-name tokens, e.g. "QD_TN_NATIVE=subtree_com_init:cdof".
 // Matching reuses the '_'-bounded token containment above, so "cdof" matches

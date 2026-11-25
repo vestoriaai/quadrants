@@ -301,6 +301,56 @@ class MakeAdjoint : public ADTransform {
   // historical QD_NOT_IMPLEMENTED hard-fail. Default (unset / non-"0") = fix enabled.
   bool ad_internalfunc_enabled_;
 
+  // ===== [row-map] int atomic claim-counter reset (§一百六十二⑤①) =====
+  // Pre-scan state over the FORWARD IR (built in the constructor, before any
+  // twin emission mutates the region):
+  //  - rowmap_consumed_: values referenced as operands anywhere in the IB -
+  //    an atomic whose return lands here is a claim (the return feeds efc-row
+  //    addressing via an alloca -> int ad-stack -> twin), vs. a reduction sink
+  //    (unused return - re-execution is address-neutral, left alone).
+  //  - rowmap_loaded_bases_: ArgLoadStmt bases that some GlobalLoadStmt reads.
+  //    A claim counter must be write-only-atomic in this kernel; a base that
+  //    is also loaded disqualifies the reset (conservative abort).
+  //  - rowmap_armed_pairs_: one zero-fill per (counter array, fill site) - dedup.
+  bool rowmap_enabled_ = false;
+  std::unordered_set<Stmt *> rowmap_consumed_;
+  std::unordered_set<Stmt *> rowmap_loaded_bases_;
+  std::set<std::pair<Stmt *, Stmt *>> rowmap_armed_pairs_;
+
+  static void rowmap_walk_block(Block *b,
+                                std::unordered_set<Stmt *> *consumed,
+                                std::unordered_set<Stmt *> *loaded_bases) {
+    if (b == nullptr)
+      return;
+    for (auto &s : b->statements) {
+      Stmt *st = s.get();
+      for (auto *op : st->get_operands()) {
+        if (op != nullptr)
+          consumed->insert(op);
+      }
+      if (auto *gl = st->cast<GlobalLoadStmt>()) {
+        if (auto *ep = gl->src->cast<ExternalPtrStmt>()) {
+          loaded_bases->insert(ep->base_ptr);
+        } else if (auto *mp = gl->src->cast<MatrixPtrStmt>()) {
+          if (mp->origin->is<ExternalPtrStmt>())
+            loaded_bases->insert(mp->origin->as<ExternalPtrStmt>()->base_ptr);
+        }
+      }
+      if (auto *iff = st->cast<IfStmt>()) {
+        rowmap_walk_block(iff->true_statements.get(), consumed, loaded_bases);
+        rowmap_walk_block(iff->false_statements.get(), consumed, loaded_bases);
+      } else if (auto *rf = st->cast<RangeForStmt>()) {
+        rowmap_walk_block(rf->body.get(), consumed, loaded_bases);
+      } else if (auto *sf = st->cast<StructForStmt>()) {
+        rowmap_walk_block(sf->body.get(), consumed, loaded_bases);
+      } else if (auto *ws = st->cast<WhileStmt>()) {
+        rowmap_walk_block(ws->body.get(), consumed, loaded_bases);
+      } else if (auto *os = st->cast<OffloadedStmt>()) {
+        rowmap_walk_block(os->body.get(), consumed, loaded_bases);
+      }
+    }
+  }
+
   explicit MakeAdjoint(Block *block, int ad_stack_size = 0) {
     current_block = nullptr;
     alloca_block = block;
@@ -309,6 +359,18 @@ class MakeAdjoint : public ADTransform {
     ad_stack_size_ = ad_stack_size;
     const char *env = std::getenv("QD_AD_INTERNALFUNC");
     ad_internalfunc_enabled_ = !(env != nullptr && std::string(env) == "0");
+    // [row-map] env gate (default ON, QD_ROWMAP=0 rollback arm) + per-kernel
+    // list admission (vec_selective.h rowmap_reset_names) + forward pre-scan.
+    const char *rm_env = std::getenv("QD_ROWMAP");
+    rowmap_enabled_ = !(rm_env != nullptr && std::string(rm_env) == "0");
+    if (rowmap_enabled_) {
+      const std::string kname = vecsel::tl_gate.name != nullptr ? *vecsel::tl_gate.name : "";
+      if (!kname.empty() && vecsel::rowmap_reset_rule(kname)) {
+        rowmap_walk_block(block, &rowmap_consumed_, &rowmap_loaded_bases_);
+      } else {
+        rowmap_enabled_ = false;
+      }
+    }
   }
 
   static void run(Block *block, int ad_stack_size = 0) {
@@ -1371,6 +1433,146 @@ class MakeAdjoint : public ADTransform {
     stmt->parent->erase(stmt);
   }
 
+  // [row-map] int atomic claim-counter reset (§一百六十二⑤①, M4 family unlock).
+  //
+  // Mechanism (IR-confirmed on kernel__equality_weld, both channels): the
+  // reverse kernel keeps the primal body as a forward replay and the twin
+  // consumes claim values through per-iteration allocas pushed onto int
+  // ad-stacks. The claim atomic therefore RE-EXECUTES in the replay and
+  // double-claims (+n per claim - the ULP-confirmed +6/世界 offset), so every
+  // cotangent scatter addresses a shifted grad slot. Cure: zero the whole
+  // counter array once before the replay claims - the family kernels claim in
+  // program order (serialized A-class row-order locks / structurally-serial
+  // inner loops), so the replay re-claims the exact forward RANKS.
+  //
+  // Zero-base contract (the engine cannot know forward entry bases): the
+  // reverse claims from a ZEROED counter, so cotangent slots are addressed
+  // RANK-RELATIVE. Exact when the counter's forward entry base is zero
+  // (first claimant per slot: every single-constraint-family klevel tape;
+  // connect is the first equality kernel in make_constraint). Non-zero
+  // entry bases (probe presets, later claimants sharing nefc_out in a
+  // multi-kernel window) must be translated driver-side - the KKT-VJP knife
+  // knows per-kernel row bases from its forward replay and can place efc
+  // cots rank-relative or snapshot bases via the M4 twin save-set. Today's
+  // production is unaffected: efc cots are structurally zero (solve
+  // grad_replaced VJP writes no efc grads), so any rank-relative scatter of
+  // zeros is bit-neutral.
+  //
+  // Guards (conservative, in order):
+  //   1. atomic add on a plain ExternalPtrStmt (no MatrixPtr offset),
+  //   2. non-real (int) element - real atomics carry adjoints (handled above),
+  //   3. return value consumed somewhere in the forward IR (claim shape; an
+  //      unused-return reduction sink keeps its current semantics),
+  //   4. the counter base is never GlobalLoad-ed in this kernel,
+  //   5. root-loop shape A (serial: fill before the strictly_serialized root
+  //      task loop) or B (parallel: fill before the parallel root loop - its
+  //      tasks claim disjoint worldid-indexed slots; see the walk comment).
+  // Dedup: one fill per (counter array, fill site).
+  void arm_rowmap_reset(AtomicOpStmt *stmt, ExternalPtrStmt *dest) {
+    const bool trace = std::getenv("QD_ROWMAP_TRACE") != nullptr;
+    const std::string kname = vecsel::tl_gate.name != nullptr ? *vecsel::tl_gate.name : "?";
+    auto arg_label = [&](Stmt *base) -> std::string {
+      if (base == nullptr || !base->is<ArgLoadStmt>())
+        return "<non-arg>";
+      return fmt::format("{}", fmt::join(base->as<ArgLoadStmt>()->arg_id, ", "));
+    };
+    auto reject = [&](const char *why) {
+      if (trace)
+        QD_WARN("[row-map] kernel {}: claim arg {} NOT armed: {}", kname, arg_label(dest->base_ptr), why);
+      return;
+    };
+    if (stmt->op_type != AtomicOpType::add)
+      return reject("not atomic add");
+    if (is_real(stmt->dest->ret_type.get_element_type()))
+      return reject("real-typed dest");
+    if (dest->base_ptr == nullptr || !dest->base_ptr->is<ArgLoadStmt>())
+      return reject("dest base is not an ArgLoad");
+    auto *base_arg = dest->base_ptr->as<ArgLoadStmt>();
+    // (dedup happens after the insertion point is known - see arm_key below)
+    if (rowmap_consumed_.count(stmt) == 0)
+      return reject("return value unused (reduction sink)");
+    if (rowmap_loaded_bases_.count(base_arg) > 0)
+      return reject("counter also GlobalLoad-ed in this kernel");
+
+    // Locate the loop chain around the claim, up to the kernel root. At
+    // make_adjoint time the offloader has NOT run yet (offload_to_executable
+    // follows auto_diff), so the boundary is the root block, and the ROOT
+    // loop's serialization flag tells the two family shapes apart (the only
+    // ones admitted by rowmap_reset_names):
+    //   A. serial root loop (equality×4: strictly_serialized `for __t` task
+    //      loop; after offloading it stays a serial loop inside one offload
+    //      task): the fill goes before that loop in the root block - it runs
+    //      exactly once per reverse launch, before any claim.
+    //   B. parallel root loop (friction_dof B0b: world-parallel `for worldid`
+    //      with a structurally-serial inner dof loop - nested loops are never
+    //      parallelized, serialize 判定表 item 2): the fill must also go
+    //      BEFORE the root loop (once, before the offloader turns it into a
+    //      parallel offload) - a fill inside the body would re-zero ALL
+    //      worlds' counters per parallel task and race across them. Per-slot
+    //      soundness: each parallel task claims only its own world's counter
+    //      slot (worldid-indexed), so tasks serialize on disjoint slots.
+    Stmt *outer_loop = nullptr;
+    {
+      Block *b = stmt->parent;
+      Stmt *owner = b != nullptr ? b->parent_stmt() : nullptr;
+      while (owner != nullptr) {
+        if (owner->is<OffloadedStmt>())
+          break;  // pre-offload IR has none above the root loop; defensive
+        if (owner->is<RangeForStmt>() || owner->is<StructForStmt>())
+          outer_loop = owner;
+        b = owner->parent;
+        owner = b != nullptr ? b->parent_stmt() : nullptr;
+      }
+    }
+    if (outer_loop == nullptr)
+      return reject("claim is not inside a loop");
+    Block *host = outer_loop->parent;
+    Stmt *insert_before = outer_loop;
+    if (host == nullptr)
+      return reject("root loop has no host block");
+    int pos = host->locate(insert_before);
+    if (pos < 0)
+      return reject("insertion point not located in host");
+    std::pair<Stmt *, Stmt *> arm_key(base_arg, insert_before);
+    if (rowmap_armed_pairs_.count(arm_key) > 0)
+      return;
+
+    // Fresh dominating copies of the arg base + shape + zero (the claim site's
+    // own argaddr lives inside the replay loop and must not leak out).
+    auto base_copy = Stmt::make_typed<ArgLoadStmt>(base_arg->arg_id, base_arg->ret_type, base_arg->is_ptr,
+                                                   base_arg->create_load);
+    auto shape = Stmt::make_typed<ExternalTensorShapeAlongAxisStmt>(/*axis=*/0, base_arg->arg_id);
+    shape->ret_type = PrimitiveType::i32;
+    auto c_zero = Stmt::make_typed<ConstStmt>(TypedConstant(PrimitiveType::i32, 0));
+    auto c_begin = Stmt::make_typed<ConstStmt>(TypedConstant(PrimitiveType::i32, 0));
+
+    auto fill_body = std::make_unique<Block>();
+    auto loop = Stmt::make_typed<RangeForStmt>(c_begin.get(), shape.get(), std::move(fill_body),
+                                               /*is_bit_vectorized=*/false, /*num_cpu_threads=*/1,
+                                               /*block_dim=*/0, /*strictly_serialized=*/false);
+    auto *loop_ptr = loop.get();
+    {
+      auto idx = Stmt::make_typed<LoopIndexStmt>(loop_ptr, 0);
+      idx->ret_type = PrimitiveType::i32;
+      auto *idx_ptr = idx.get();
+      auto slot = Stmt::make_typed<ExternalPtrStmt>(base_copy.get(), std::vector<Stmt *>{idx_ptr});
+      slot->ret_type = stmt->dest->ret_type;
+      auto store = Stmt::make_typed<GlobalStoreStmt>(slot.get(), c_zero.get());
+      auto &fb = loop_ptr->body;
+      fb->insert(std::move(idx), -1);
+      fb->insert(std::move(slot), -1);
+      fb->insert(std::move(store), -1);
+    }
+    host->insert(std::move(base_copy), pos++);
+    host->insert(std::move(shape), pos++);
+    host->insert(std::move(c_zero), pos++);
+    host->insert(std::move(c_begin), pos++);
+    host->insert(std::move(loop), pos++);
+    rowmap_armed_pairs_.insert(arm_key);
+    QD_INFO("[row-map] kernel {}: claim-counter reset armed (arg {}, pre-replay zero-fill)",
+            kname, fmt::join(base_arg->arg_id, ", "));
+  }
+
   void visit(AtomicOpStmt *stmt) override {
     if (stmt->dest->is<ExternalPtrStmt>() ||
         (stmt->dest->is<MatrixPtrStmt>() && stmt->dest->as<MatrixPtrStmt>()->origin->is<ExternalPtrStmt>())) {
@@ -1402,6 +1604,13 @@ class MakeAdjoint : public ADTransform {
         adjoint_ptr->ret_type = dest->ret_type;
         accumulate(stmt->val, insert<GlobalLoadStmt>(adjoint_ptr));
         stmt->parent->erase(stmt);
+      }
+      if (!is_ptr_offset) {
+        // [row-map] claim-counter reset (§一百六十二⑤①): int atomic-add with a
+        // consumed return on a plain ndarray counter = row claiming. See
+        // arm_rowmap_reset for the mechanism; MatrixPtr-offset atomics (element
+        // atomics) are not a claim shape and stay untouched.
+        arm_rowmap_reset(stmt, dest);
       }
       return;
     }

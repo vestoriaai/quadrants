@@ -114,6 +114,10 @@ static std::string get_codegen_env_fingerprint() {
       // scalarize exempt arm). A different whitelist value is a different
       // binary for the same config, so the raw env must reach the key.
       "QD_TN_NATIVE",
+      // [row-map] (§一百六十二⑤①) int atomic claim-counter reset in make_adjoint;
+      // =0 rollback arm compiles a different reverse kernel, so the raw env
+      // must reach the key (§一百五十七 unfingerprinted-arm cache-alias lesson).
+      "QD_ROWMAP",
   };
   BinaryOutputSerializer serializer;
   serializer.initialize();

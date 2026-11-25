@@ -54,6 +54,10 @@ CODEGEN_ENV_VARS = (
     # scalarize exempt arm). Mirrors get_codegen_env_fingerprint in
     # quadrants/analysis/offline_cache_util.cpp (kept in sync manually).
     "QD_TN_NATIVE",
+    # [row-map] (§一百六十二⑤①) int atomic claim-counter reset in make_adjoint;
+    # =0 rollback arm compiles a different reverse kernel. Mirror of the C++
+    # side (kept in sync manually).
+    "QD_ROWMAP",
 )
 
 # Exact key names that do not feed codegen. Matched by full name rather than by prefix, so that config fields added
