@@ -1003,15 +1003,55 @@ void eliminate_recomputable_ad_stack_pushes(Block *ib, const RecomputableChainAn
 // ============================================================================
 namespace {
 
+// kinrec2 diagnostic (QD_ELIM_CENSUS=1, default off): per-stack rejection-reason census for the multipush pass,
+// mirroring the production knife's survivor verdicts. Purely observational.
+//
+// First measured verdict (kin tn humanoid, e2dd8b15e+kinrec2, 2026-11-26): after the multipush knife's own cascaded
+// eliminations expose previously-masked blockers, the fixed-point survivor population is FULLY structural - no
+// remat-eligible stack remains:
+//   self_load x13 ([Tensor(3)]f32 x5 + [Tensor(4)]f32 x1 + f32 x6 + i32 x1) - true loop-carried recurrences;
+//     per-push remat is structurally inapplicable (substituting the self-load edge folds the SSA DAG into a cycle);
+//   ctrl_flow_consumer x9 (u1) - bare if-cond readers; remat would un-arm the MakeAdjoint snap-stack guard;
+//   dyn_cover x3 (i32 x2 + u1 x1) - path-dependent top readers, not expressible as SSA.
+// The pre-kinrec2 ledger's "12 surviving tensor select+push chains pending per-push remat" is thereby closed: the
+// landed tn-channel wiring already eliminated 12/12 of those (T3 x6 + T4 x5 + i32 x1, ~3.6ms/rep kin tn ktime
+// 6.69->3.10), and the remaining tensor survivors are the recurrences above.
+struct MultipushCensus {
+  bool enabled = false;
+  std::map<std::string, int> verdicts;             // verdict -> stacks
+  std::map<std::string, int> verdict_dtypes;       // "verdict | dtype" -> stacks
+  std::map<std::string, int> eliminated_dtypes;    // dtype -> stacks
+  static std::string dtype_of(AdStackAllocaStmt *stack) {
+    return stack->ret_type.ptr_removed().to_string();
+  }
+  void record(const std::string &verdict, AdStackAllocaStmt *stack) {
+    verdicts[verdict] += 1;
+    verdict_dtypes[verdict + " | " + dtype_of(stack)] += 1;
+  }
+};
+
 class EliminateMultiPushStacks {
  public:
   // Returns true if any IR change was made.
   static bool run(Block *ib, const RecomputableChainAnalyzer::ExtConfig *ext_override = nullptr) {
+    MultipushCensus census;
+    {
+      const char *census_env = std::getenv("QD_ELIM_CENSUS");
+      census.enabled = census_env != nullptr && std::string(census_env) == "1";
+    }
     bool any = false;
     for (int i = 0; i < 1024; i++) {
-      if (!run_one_pass(ib, ext_override))
+      if (!run_one_pass(ib, ext_override, census.enabled ? &census : nullptr))
         break;
       any = true;
+    }
+    if (census.enabled) {
+      for (const auto &kv : census.verdicts)
+        QD_INFO("[ad-mp-census]   verdict {} x{}", kv.first, kv.second);
+      for (const auto &kv : census.verdict_dtypes)
+        QD_INFO("[ad-mp-census]   vdtype {} x{}", kv.first, kv.second);
+      for (const auto &kv : census.eliminated_dtypes)
+        QD_INFO("[ad-mp-census]   eliminated_dtype {} x{}", kv.first, kv.second);
     }
     return any;
   }
@@ -1127,7 +1167,8 @@ class EliminateMultiPushStacks {
     return false;
   }
 
-  static bool run_one_pass(Block *ib, const RecomputableChainAnalyzer::ExtConfig *ext_override = nullptr) {
+  static bool run_one_pass(Block *ib, const RecomputableChainAnalyzer::ExtConfig *ext_override = nullptr,
+                           MultipushCensus *census = nullptr) {
     // kin-tn-recover ③: the tn channel passes the BackupSSA-forced grammar explicitly (its stackless-to-stacked
     // prep population includes extern-load / temp-remat chains the env-gated config rejects).
     const RecomputableChainAnalyzer::ExtConfig ext =
@@ -1140,11 +1181,16 @@ class EliminateMultiPushStacks {
 
     bool modified = false;
     std::unordered_map<Stmt *, bool> recompute_cache;
+    // kinrec2: verdicts are meaningful only at the final fixed-point pass - clear each pass so the printed set is
+    // the survivor population (eliminated_dtypes accumulate across passes).
+    if (census != nullptr)
+      census->verdicts.clear(), census->verdict_dtypes.clear();
 
     for (auto *stack : stacks) {
       std::vector<AdStackPushStmt *> pushes;
       std::vector<AdStackLoadTopStmt *> load_tops;
       bool disqualified = false;
+      const char *dq_reason = nullptr;
       auto users = irpass::analysis::gather_statements(ib, [&](Stmt *s) {
         if (auto *p = s->cast<AdStackPushStmt>())
           return p->stack == stack;
@@ -1164,17 +1210,22 @@ class EliminateMultiPushStacks {
         } else if (auto *lt = user->cast<AdStackLoadTopStmt>()) {
           if (lt->return_ptr) {
             disqualified = true;
+            dq_reason = "dq_return_ptr_consumer";
             break;
           }
           load_tops.push_back(lt);
         } else if (user->is<AdStackPopStmt>() || user->is<AdStackAccAdjointStmt>() ||
                    user->is<AdStackLoadTopAdjStmt>()) {
           disqualified = true;
+          dq_reason = "dq_pre_adjoint_user";
           break;
         }
       }
-      if (disqualified || pushes.empty())
+      if (disqualified || pushes.empty()) {
+        if (disqualified && census != nullptr)
+          census->record(dq_reason, stack);
         continue;
+      }
 
       AdStackPushStmt *init_push = find_init_push_local(stack);
       std::vector<AdStackPushStmt *> body_pushes;
@@ -1226,6 +1277,8 @@ class EliminateMultiPushStacks {
           break;
       }
       if (is_self_loaded) {
+        if (census != nullptr)
+          census->record("self_load", stack);
         modified |= try_dead_push_erase(ib, body_pushes, load_tops, preorder_of);
         continue;
       }
@@ -1276,6 +1329,8 @@ class EliminateMultiPushStacks {
       };
       walk_block(ib);
       if (has_control_flow_consumer || remat_disabled()) {
+        if (census != nullptr)
+          census->record(has_control_flow_consumer ? "ctrl_flow_consumer" : "remat_disabled", stack);
         modified |= try_dead_push_erase(ib, body_pushes, load_tops, preorder_of);
         continue;
       }
@@ -1297,6 +1352,8 @@ class EliminateMultiPushStacks {
         }
       }
       if (!all_recomputable) {
+        if (census != nullptr)
+          census->record("chain_not_recomputable", stack);
         modified |= try_dead_push_erase(ib, body_pushes, load_tops, preorder_of);
         continue;
       }
@@ -1333,6 +1390,8 @@ class EliminateMultiPushStacks {
         }
       }
       if (!cover_ok) {
+        if (census != nullptr)
+          census->record("dyn_cover", stack);
         modified |= try_dead_push_erase(ib, body_pushes, load_tops, preorder_of);
         continue;
       }
@@ -1379,6 +1438,8 @@ class EliminateMultiPushStacks {
             break;
         }
         if (loop_index_scope_unsafe) {
+          if (census != nullptr)
+            census->record("loop_index_scope", stack);
           modified |= try_dead_push_erase(ib, body_pushes, load_tops, preorder_of);
           continue;
         }
@@ -1441,6 +1502,8 @@ class EliminateMultiPushStacks {
           break;
       }
       if (!reverse_safe) {
+        if (census != nullptr)
+          census->record("reverse_position", stack);
         modified |= try_dead_push_erase(ib, body_pushes, load_tops, preorder_of);
         continue;
       }
@@ -1455,6 +1518,8 @@ class EliminateMultiPushStacks {
       for (auto *p : body_pushes)
         p->parent->erase(p);
       stack->parent->erase(stack);
+      if (census != nullptr)
+        census->eliminated_dtypes[MultipushCensus::dtype_of(stack)] += 1;
       recompute_cache.clear();
       modified = true;
     }
