@@ -197,6 +197,10 @@ void auto_diff(IRNode *root, const CompileConfig &config, AutodiffMode autodiff_
           //     "休眠机制不合入"纪律回退; 预备代价中 ~24×u1 cond 回放栈是既有机制下
           //     不可收窄的余项, 廉价正确形需新机制(cond 经旗标 store 链的 remat/前递)
           //     ——留下一刀, 不得以 judger/配方重排再试。
+          //   同族休眠设计存档(判负×2, 设计未落地, 全文=§一百六十一 A1②):
+          //     reset-store 形态准入(跨域复位/内层累加形态阻断)、线性消费规则
+          //     (transformed-IR 汇聚位阻断)—— 均健全但零回收; 设计资产随
+          //     mujoqo _probe/rec/ 存档。本块的复现臂=QD_TN_REC_PREP_SKIP=0。
           static const bool rec_prep_skip = [] {
             const char *env = std::getenv("QD_TN_REC_PREP_SKIP");
             return !(env != nullptr && std::string(env) == "0");
