@@ -219,6 +219,14 @@ inline const std::vector<std::string> &tn_native_default_names() {
       "subtree_accumulate_vec10_skiproot", // [M3-1] 同上 (vec10, 窗外部分标量化同 cinert 例)
       "next_time",                         // [M3-1] RMW routing-only (int 溢位置位/时间步进)
       "loss_terminal",                     // [M3-2] 归约汇收 atomics (L[None]+= 类, 反向擦除+均匀种子)
+      // ---- next_position 准入 (§一百六十六 REV 残余终盘 A1-③): M3 红灯复核转绿 ----
+      // M3 红灯(§一百三十七: T≥2 多发射 collect-zero ULP 级联, rel_p95~1e-6)在现引擎
+      // (06df7aee = rt-if 构建时序/s2n 孪生标签/multipush tn 接线/row-map 之后)不再复现:
+      // klevel 单发射双通道 1 ULP 级一致(a0_klevel_np, f64 转录真值; 双臂共同的
+      // in-place post-state 读语义 = §一百三十七 既有记录, 非通道缺陷)+e2e CPU 三模型
+      // T∈{1,2,3,4,5} 全键逐位(仅 g.dof_damping 噪声带宽, gate_np_tn)。ktime 0.119→
+      // 0.022ms/rep(5.4×)。回退臂: QD_TN_NATIVE=<清单不含 next_position>。
+      "next_position",
   };
   // 刻意不入默认 (缺口/红灯记录, 详见台账 §一百三十五/§一百三十六):
   // next_position (M3 逐位门红灯——T≥2 轨迹确定性 ULP 级联, rel_p95~1e-6,
