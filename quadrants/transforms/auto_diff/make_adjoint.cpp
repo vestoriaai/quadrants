@@ -526,9 +526,10 @@ class MakeAdjoint : public ADTransform {
       // into the gradient. The placement rule is about the primal's POSITION, not its statement kind -
       // apply it to every real-typed primal outside the currently-walked forward body.
       //
-      // narrow-cost (correctness-cost narrowing knife, diagnostic/rollback arm): QD_NARROW_CASE1=1 restores the
+      // narrow-cost (correctness-cost narrowing knife, diagnostic/rollback arm, §一百五十七 复现/归因臂):
+      // QD_NARROW_CASE1=1 restores the
       // pre-fix GlobalLoadStmt-only Case-1 domain (every other outer-scope primal takes Case 2). Attribution arm
-      // for the M/transmission reverse-kernel ktime inflation - NOT a default.
+      // for the M/transmission reverse-kernel ktime inflation - NOT a default (=1=修复前行为).
       static const bool narrow_case1_legacy = [] {
         const char *env = std::getenv("QD_NARROW_CASE1");
         return env != nullptr && std::string(env) == "1";
@@ -570,8 +571,8 @@ class MakeAdjoint : public ADTransform {
         // No enclosing twin match (offload-level primals - the apply_ft §一百四十九 shape, whose reverse code lives
         // inside the SAME offload iteration as its forward code) keeps the historical forward-body placement.
         //
-        // narrow-cost (diagnostic/rollback arm): QD_NARROW_TWINHOME=1 skips the twin-body re-homing below and keeps
-        // the historical forward-body placement unconditionally. Attribution arm - NOT a default.
+        // narrow-cost (diagnostic/rollback arm, §一百五十七 复现/归因臂): QD_NARROW_TWINHOME=1 skips the twin-body re-homing below and keeps
+        // the historical forward-body placement unconditionally. Attribution arm - NOT a default (=1=修复前行为).
         static const bool narrow_twinhome_legacy = [] {
           const char *env = std::getenv("QD_NARROW_TWINHOME");
           return env != nullptr && std::string(env) == "1";

@@ -188,9 +188,9 @@ class AdStackAllocaJudger : public BasicStmtVisitor {
     // `visit(LocalStoreStmt)` never fires for a loop-carried tensor local: it stays a single overwrite-each-iteration
     // slot, and the reverse pass reads only the last forward iteration's value for every reverse iteration.
     //
-    // narrow-cost (diagnostic/rollback arm): QD_NARROW_JUDGER=1 disables the MatrixPtr component-read match
+    // narrow-cost (diagnostic/rollback arm, §一百五十七 窄化刀复现/归因臂): QD_NARROW_JUDGER=1 disables the MatrixPtr component-read match
     // (pre-fix grey-blind judger). Attribution arm for the M/transmission reverse-kernel ktime inflation -
-    // NOT a default.
+    // NOT a default. (=1=修复前行为; 台账 §一百五十七 A0-机制二分/工程状态节有实测账面)
     static const bool narrow_judger_legacy = [] {
       const char *env = std::getenv("QD_NARROW_JUDGER");
       return env != nullptr && std::string(env) == "1";
@@ -400,7 +400,7 @@ class AdStackAllocaJudger : public BasicStmtVisitor {
     if (ll_src == target) {
       return true;
     }
-    // narrow-cost (diagnostic/rollback arm): QD_NARROW_JUDGER=1 disables the MatrixPtr component-read match
+    // narrow-cost (diagnostic/rollback arm, §一百五十七 窄化刀复现/归因臂): QD_NARROW_JUDGER=1 disables the MatrixPtr component-read match
     // everywhere (pre-fix grey-blind judger). Attribution arm - NOT a default.
     static const bool narrow_judger_legacy = [] {
       const char *env = std::getenv("QD_NARROW_JUDGER");

@@ -229,13 +229,14 @@ inline const std::vector<std::string> &tn_native_default_names() {
       "next_position",
   };
   // 刻意不入默认 (缺口/红灯记录, 详见台账 §一百三十五/§一百三十六):
-  // next_position (M3 逐位门红灯——T≥2 轨迹确定性 ULP 级联, rel_p95~1e-6,
-  // 双臂与 FD 等距、T=1 逐位; 机理=多发射 collect-zero 链上的舍入差级联,
-  // 第二刀 twin-launch 候选); kern 闭包核 (consumed RMW → twin 件判定已入
-  // saves[]); equality×4/friction_tendon/apply_ft (planner 已放行汇收形,
-  // 逐位+ktime 门未跑=M4 候选); friction_dof (深嵌套); _M/tendon_armature/
-  // flex_face_kinematics (while); flex_vertices (深度 ≥3); kinematics_tree
-  // (S4 层调度件, 第二刀主刀面)。
+  // [状态刷新 §一百六十六 收官梳理刀] 历史红灯项 next_position (M3 逐位门红灯,
+  // T≥2 ULP 级联 rel_p95~1e-6) 已由 §一百六十六 A1-③ 复门转绿准入; apply_ft
+  // 已由 narrow-cost 刀清单准入 (见上方条目) —— 两名不再列于本"不入默认"段。
+  // 仍不入默认: kern 闭包核 (consumed RMW → twin 件判定已入 saves[]);
+  // equality×4/friction_tendon (planner 已放行汇收形, 逐位+ktime 门未跑=M4
+  // 候选); friction_dof (深嵌套); _M/tendon_armature/flex_face_kinematics
+  // (while); flex_vertices (深度 ≥3); kinematics_tree (S4 层调度件,
+  // 第二刀主刀面; kin tn 判负定案=§一百六十五)。
   return names;
 }
 
