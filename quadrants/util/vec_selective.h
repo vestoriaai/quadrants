@@ -227,14 +227,36 @@ inline const std::vector<std::string> &tn_native_default_names() {
       // T∈{1,2,3,4,5} 全键逐位(仅 g.dof_damping 噪声带宽, gate_np_tn)。ktime 0.119→
       // 0.022ms/rep(5.4×)。回退臂: QD_TN_NATIVE=<清单不含 next_position>。
       "next_position",
+      // ---- equality×3 准入 (§一百七十 挂账总清理刀, L1212 weld-tn 红灯兑现):
+      // 红灯根因(int atomic 行认领反向重放 +6 行偏移)已由 row-map 刀(§一百六十三,
+      // QD_ROWMAP 默认开)治愈; 清单准入门 2026-11-27 全过(engine 2be390101 线):
+      // (a) klevel 双通道 GREEN×{weld,connect,joint}×{off,tn} 活验
+      //     (_probe/weldtn/a0_klevel_weld + _probe/rowmap/a1_family_klevel,
+      //     f64-FD 真值 ULP 带); (b) ktime not-worse(ADJ med 34.593 vs 35.242
+      //     ms/rep, 发射恒等 2282/rep, _probe/weldtn/a1_ktime_eq); (c) e2e FD
+      //     逐位: a4_weld_fd off/tn CONSISTENT + a3_family_fd weld 4.599e-4 /
+      //     connect 3.743e-5(=§一百六十四 锚逐字), joint_2s 6.460e-4 = off 臂
+      //     同值(预存 FD 地板, §一百六十三 记录逐字); (d) 三套件 eq-trio 臂
+      //     (QD_TN_NATIVE=equality_weld:equality_connect:equality_joint)结果见
+      //     台账 §一百七十。准入语义与显式 env 臂恒等(unset→本清单同谓词;
+      //     unset/explicit 指纹异键保守 re-key)。回退臂: QD_TN_NATIVE=off 或
+      //     <不含本三名>清单。equality_tendon 不入: tn 臂 klevel RED 残白
+      //     (行内 nv 第二分量丢失 max_rel 0.499, §一百六十三 独立缺陷, 台账
+      //     总册 #32 仍活)。
+      "equality_weld",
+      "equality_connect",
+      "equality_joint",
   };
   // 刻意不入默认 (缺口/红灯记录, 详见台账 §一百三十五/§一百三十六):
   // [状态刷新 §一百六十六 收官梳理刀] 历史红灯项 next_position (M3 逐位门红灯,
   // T≥2 ULP 级联 rel_p95~1e-6) 已由 §一百六十六 A1-③ 复门转绿准入; apply_ft
   // 已由 narrow-cost 刀清单准入 (见上方条目) —— 两名不再列于本"不入默认"段。
+  // [状态刷新 §一百七十 挂账总清理刀] equality_weld/connect/joint 三核准入
+  // (row-map 后 klevel 双通道转绿+本刀门全过, 见上方条目); equality_tendon
+  // 仍不入默认(tn 残白 RED, 台账总册 #32)。
   // 仍不入默认: kern 闭包核 (consumed RMW → twin 件判定已入 saves[]);
-  // equality×4/friction_tendon (planner 已放行汇收形, 逐位+ktime 门未跑=M4
-  // 候选); friction_dof (深嵌套); _M/tendon_armature/flex_face_kinematics
+  // equality_tendon/friction_tendon (planner 已放行汇收形, tendon tn 残白
+  // 未修=总册 #32); friction_dof (深嵌套); _M/tendon_armature/flex_face_kinematics
   // (while); flex_vertices (深度 ≥3); kinematics_tree (S4 层调度件,
   // 第二刀主刀面; kin tn 判负定案=§一百六十五)。
   return names;
