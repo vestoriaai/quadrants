@@ -246,6 +246,17 @@ inline const std::vector<std::string> &tn_native_default_names() {
       "equality_weld",
       "equality_connect",
       "equality_joint",
+      // ---- kinematics_tree 准入 (s4guard 刀, §一百六十五 判负基线翻案):
+      // 判负基线(栈提升形 ~3.0ms/rep CPU ADJ 窗税)的机理根因 = 动态嵌套关节环的
+      // 真实型循环携带历史(stackless recompute-all 无法服务; IR 证据链+knockout
+      // 见 _probe/s4guard/)。内核侧治愈 = 关节段静态展开(mujoqo smooth.py 同刀,
+      // QD_KIN_UNROLL=0 回退): 反向落 S2 行形式 stackless, 栈提升自动退出,
+      // klevel 全绿(humanoid CPU stk/tn vs m0 max_rel 1.1e-07 + metal 1.5-2.6e-07
+      // ULP 带; pendula 全 spec 形 stk vs tn 9.8e-08 + device-FD 哨兵带)。
+      // ktime(hum64 T=3): metal kin_rev 0.474→0.192ms/rep, CPU 0.461→0.213
+      // (双 arch 快于 M0 手写)。回退臂: QD_TN_NATIVE=<不含本名>清单 或
+      // QD_KIN_UNROLL=0(动态环 + §一百五十三 栈提升, 数值同绿)。
+      "kinematics_tree",
   };
   // 刻意不入默认 (缺口/红灯记录, 详见台账 §一百三十五/§一百三十六):
   // [状态刷新 §一百六十六 收官梳理刀] 历史红灯项 next_position (M3 逐位门红灯,
@@ -257,8 +268,9 @@ inline const std::vector<std::string> &tn_native_default_names() {
   // 仍不入默认: kern 闭包核 (consumed RMW → twin 件判定已入 saves[]);
   // equality_tendon/friction_tendon (planner 已放行汇收形, tendon tn 残白
   // 未修=总册 #32); friction_dof (深嵌套); _M/tendon_armature/flex_face_kinematics
-  // (while); flex_vertices (深度 ≥3); kinematics_tree (S4 层调度件,
-  // 第二刀主刀面; kin tn 判负定案=§一百六十五)。
+  // (while); flex_vertices (深度 ≥3)。
+  // [状态刷新 s4guard 刀] kinematics_tree 已准入(见上方条目; §一百六十五 判负
+  // 基线=栈提升形 3.15ms CPU 税, 由内核静态展开翻案)。
   return names;
 }
 
