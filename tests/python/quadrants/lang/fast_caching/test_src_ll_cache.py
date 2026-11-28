@@ -14,11 +14,11 @@ import quadrants as qd
 
 _KERNEL_COVERAGE = os.environ.get("QD_KERNEL_COVERAGE") == "1"
 import quadrants.lang
-from quadrants._test_tools import qd_init_same_arch
 from quadrants.lang._fast_caching import args_hasher
-from quadrants.lang._kernel_types import SrcLlCacheObservations
+from quadrants.lang._kernel_types import KernelBatchedArgType, SrcLlCacheObservations
 
-from tests import test_utils
+from tests.helpers import test_utils
+from tests.helpers.runtime import qd_init_same_arch
 
 TEST_RAN = "test ran"
 RET_SUCCESS = 42
@@ -236,7 +236,7 @@ def src_ll_cache_template_params_child(args: list[str]) -> None:
 
     @qd.pure
     @qd.kernel
-    def k1(a: qd.template(), output: qd.types.NDArray[qd.i32, 1]) -> None:
+    def k1(a: qd.Template, output: qd.types.NDArray[qd.i32, 1]) -> None:
         output[0] = a
 
     output = qd.ndarray(qd.i32, (10,))
@@ -441,6 +441,179 @@ def test_src_ll_cache_self_arg_checked(tmp_path: pathlib.Path) -> None:
 
 
 @test_utils.test()
+def test_prune_used_parameters_fastcache_forward_same_name_same_call_two_slots(tmp_path: pathlib.Path) -> None:
+    """Passing one dataclass twice to a function needs one ndarray slot on both a cold compile and a disk hit."""
+
+    @dataclasses.dataclass
+    class MyDataclass:
+        x: qd.types.NDArray[qd.i32, 1]
+
+    @qd.func
+    def inner(a: MyDataclass, b: MyDataclass) -> None:
+        a.x[0] = 42
+
+    @qd.func
+    def caller(md: MyDataclass) -> None:
+        inner(md, md)
+
+    @qd.kernel(fastcache=True)
+    def k1(p: MyDataclass) -> None:
+        caller(p)
+
+    for expect_hit in (False, True):
+        qd_init_same_arch(offline_cache_file_path=str(tmp_path), offline_cache=True)
+        p_x = qd.ndarray(qd.i32, (4,))
+        k1(MyDataclass(x=p_x))
+        assert p_x[0] == 42
+        kernel_args_count_by_type = k1._primal.launch_stats.kernel_args_count_by_type
+        assert kernel_args_count_by_type[KernelBatchedArgType.QD_ARRAY] == 1
+        assert k1._primal.src_ll_cache_observations.cache_loaded == expect_hit
+
+
+@test_utils.test(arch=qd.cpu)
+def test_nested_scalar_disk_cache(tmp_path: pathlib.Path) -> None:
+    """Disk reuse distinguishes alias layouts but accepts new scalar values in the same layout."""
+
+    @dataclasses.dataclass
+    class State:
+        value: int
+
+    @qd.data_oriented
+    class DataOriented:
+        def __init__(self, shared: bool, value: int) -> None:
+            self.first = State(value)
+            self.second = self.first if shared else State(value + 1)
+
+    @qd.kernel(fastcache=True)
+    def read(data_oriented_obj: qd.Template) -> qd.i32:
+        return data_oriented_obj.second.value
+
+    for shared, value, expect_hit in ((False, 2, False), (True, 2, False), (True, 8, True)):
+        qd_init_same_arch(offline_cache_file_path=str(tmp_path), offline_cache=True)
+        assert read(DataOriented(shared, value)) == (value if shared else value + 1)
+        assert read._primal.src_ll_cache_observations.cache_loaded == expect_hit
+
+
+@pytest.mark.parametrize("in_data_oriented", [False, True])
+@test_utils.test(arch=qd.cpu)
+def test_nested_scalar_cross_argument_alias(tmp_path: pathlib.Path, in_data_oriented: bool) -> None:
+    """Shared dataclasses survive disk reuse and live scalar updates through either argument route."""
+
+    @dataclasses.dataclass
+    class State:
+        value: int
+
+    @qd.data_oriented
+    class DataOriented:
+        def __init__(self, state: State) -> None:
+            self.state = state
+
+    if in_data_oriented:
+
+        @qd.kernel(fastcache=True)
+        def read(first: qd.Template, second: qd.Template) -> qd.i32:
+            return first.state.value + second.state.value
+
+    else:
+
+        @qd.kernel(fastcache=True)
+        def read(first: State, second: State) -> qd.i32:
+            return first.value + second.value
+
+    for shared, value, expect_hit in ((True, 3, False), (True, 9, True), (False, 2, False)):
+        qd_init_same_arch(offline_cache_file_path=str(tmp_path), offline_cache=True)
+        first = State(value)
+        second = first if shared else State(value + 1)
+        args = (DataOriented(first), DataOriented(second)) if in_data_oriented else (first, second)
+        assert read(*args) == (2 * value if shared else 2 * value + 1)
+        assert read._primal.src_ll_cache_observations.cache_loaded == expect_hit
+        first.value += 1
+        assert read(*args) == first.value + second.value
+
+
+@pytest.mark.parametrize("in_data_oriented", [False, True])
+@test_utils.test(arch=qd.cpu)
+def test_src_ll_cache_distinguishes_dataclass_template_values(tmp_path: pathlib.Path, in_data_oriented: bool) -> None:
+    """Changing a dataclass Template value must select a different disk-cache entry."""
+
+    @dataclasses.dataclass(frozen=True)
+    class Config:
+        count: qd.Template
+
+    @qd.data_oriented
+    class DataOriented:
+        def __init__(self, state: Config) -> None:
+            self.state = state
+
+    if in_data_oriented:
+
+        @qd.kernel(fastcache=True)
+        def read(arg: qd.Template) -> int:
+            return arg.state.count
+
+    else:
+
+        @qd.kernel(fastcache=True)
+        def read(arg: Config) -> int:
+            return arg.count
+
+    for count, expect_hit in ((3, False), (7, False), (7, True)):
+        qd_init_same_arch(offline_cache_file_path=str(tmp_path), offline_cache=True)
+        state = Config(count)
+        assert read(DataOriented(state) if in_data_oriented else state) == count
+        assert read._primal.src_ll_cache_observations.cache_loaded == expect_hit
+
+
+@pytest.mark.parametrize("in_data_oriented", [False, True])
+@test_utils.test(arch=qd.cpu)
+def test_src_ll_cache_distinguishes_dataclass_integer_types(tmp_path: pathlib.Path, in_data_oriented: bool) -> None:
+    """An i64 field must not load a kernel compiled for an i32 field."""
+
+    @qd.data_oriented
+    class DataOriented:
+        def __init__(self, state: object) -> None:
+            self.state = state
+
+    for dtype, value, expect_hit in ((qd.i32, 3, False), (qd.i64, 2**32 + 3, False), (qd.i64, 2**32 + 3, True)):
+        qd_init_same_arch(offline_cache_file_path=str(tmp_path), offline_cache=True)
+        State = dataclasses.make_dataclass("State", [("value", dtype)])
+        if in_data_oriented:
+
+            @qd.kernel(fastcache=True)
+            def read(arg: qd.Template) -> qd.i64:
+                return arg.state.value
+
+        else:
+
+            @qd.kernel(fastcache=True)
+            def read(arg: State) -> qd.i64:
+                return arg.value
+
+        state = State(value)
+        assert read(DataOriented(state) if in_data_oriented else state) == value
+        assert read._primal.src_ll_cache_observations.cache_loaded == expect_hit
+
+
+@test_utils.test(arch=qd.cpu)
+def test_src_ll_cache_distinguishes_dataclass_alias_layouts(tmp_path: pathlib.Path) -> None:
+    """A shared pair and a separate pair each need their own disk entry."""
+
+    @dataclasses.dataclass
+    class State:
+        value: int
+
+    @qd.kernel(fastcache=True)
+    def add(first: State, second: State) -> int:
+        return first.value + second.value
+
+    first, second = State(2), State(9)
+    for other, expected_sum, expect_hit in ((second, 11, False), (first, 4, False), (second, 11, True)):
+        qd_init_same_arch(offline_cache_file_path=str(tmp_path), offline_cache=True)
+        assert add(first, other) == expected_sum
+        assert add._primal.src_ll_cache_observations.cache_loaded == expect_hit
+
+
+@test_utils.test()
 def test_src_ll_cache_needs_grad_distinguishes_args_hash(tmp_path: pathlib.Path) -> None:
     """Pin: the narrow args_hash must fold in ``needs_grad`` for every ndarray leaf, or two scenes differing only by
     ``requires_grad`` collide on the L2 key.
@@ -516,7 +689,7 @@ def test_src_ll_cache_hit_predeclare_struct_ndarrays_pruned(tmp_path: pathlib.Pa
 
     @qd.pure
     @qd.kernel
-    def write_b(s: qd.template()) -> None:
+    def write_b(s: qd.Template) -> None:
         for i in range(N):
             s.b[i] = (i + 1) * 17
 
@@ -566,7 +739,7 @@ def test_src_ll_cache_pruning_union_across_static_branches(tmp_path: pathlib.Pat
 
     @qd.pure
     @qd.kernel
-    def write_branch(s: qd.template()) -> None:
+    def write_branch(s: qd.Template) -> None:
         if qd.static(s.flag):
             for i in range(N):
                 s.x[i] = 1
@@ -624,7 +797,7 @@ def test_src_ll_cache_data_oriented_property_value_in_key(
             return 3 if self.flag else 1
 
     @qd.kernel(fastcache=fastcache)
-    def fill_n_rows(cfg: qd.template(), out: qd.types.ndarray()) -> None:
+    def fill_n_rows(cfg: qd.Template, out: qd.types.ndarray()) -> None:
         n_rows = qd.static(cfg.n_rows)
         out[0] = n_rows
 
@@ -665,7 +838,7 @@ def test_src_ll_cache_data_oriented_unhashable_property_disables_fastcache(
             return (self.n, 2 * self.n)
 
     @qd.kernel(fastcache=fastcache)
-    def fill_dims(cfg: qd.template(), out: qd.types.ndarray()) -> None:
+    def fill_dims(cfg: qd.Template, out: qd.types.ndarray()) -> None:
         dim = qd.static(cfg.dims[1])
         out[0] = dim
 
@@ -722,7 +895,7 @@ def test_src_ll_cache_data_oriented_cached_property_disables_fastcache(
             return 2 * self.n
 
     @qd.kernel(fastcache=fastcache)
-    def fill_twice_n(cfg: qd.template(), out: qd.types.ndarray()) -> None:
+    def fill_twice_n(cfg: qd.Template, out: qd.types.ndarray()) -> None:
         twice_n = qd.static(cfg.twice_n)
         out[0] = twice_n
 

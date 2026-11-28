@@ -2,13 +2,100 @@
 #include "fp16.h"
 #include "spirv/unified1/GLSL.std.450.h"
 
+#include <cstdint>
+#include <iterator>
+
+#include "spirv-tools/linker.hpp"
+#include "workgroup_spv.h"
+
 namespace quadrants::lang {
 
 namespace spirv {
 
+// Link the kernel with the supplied compiled GLSL helper libraries, resolving imported functions to their
+// implementations. Return the combined SPIR-V module, or report an error if linking fails.
+std::vector<uint32_t> IRBuilder::link_shader_helpers(const std::vector<uint32_t> &kernel,
+                                                     std::vector<std::vector<uint32_t>> libraries) {
+  // These helper libraries use Input and Function pointers. Match their addressing model to the kernel.
+  // Any required physical-storage capability and extension must already be declared by the kernel.
+  uint32_t addressing_model = get_module_addressing_model(kernel);
+  for (auto &library : libraries) {
+    set_module_addressing_model(library, addressing_model);
+  }
+  // Accept inputs through SPIR-V 1.6; SetUseHighestVersion below keeps the output at the highest input version,
+  // so a 1.5 kernel linked with our 1.0 helper stays at 1.5 and does not require a device that supports 1.6.
+  spvtools::Context context(SPV_ENV_UNIVERSAL_1_6);
+  std::string error;
+  context.SetMessageConsumer([&](spv_message_level_t, const char *, const spv_position_t &, const char *message) {
+    error += message;
+    error += '\n';
+  });
+  spvtools::LinkerOptions options;
+  options.SetUseHighestVersion(true);
+  std::vector<uint32_t> linked;
+  libraries.insert(libraries.begin(), kernel);
+  auto result = spvtools::Link(context, libraries, &linked, options);
+  QD_ERROR_IF(result != SPV_SUCCESS, "Failed to link GLSL shader helpers: {}", error);
+  return linked;
+}
+
+// Return the module's addressing model, defaulting to Logical if OpMemoryModel is absent.
+uint32_t IRBuilder::get_module_addressing_model(const std::vector<uint32_t> &spirv_module) {
+  // OpMemoryModel has two operands: 0 is the addressing model (how pointers are represented), and 1 is the memory
+  // model (rules for memory operations). For example, OpMemoryModel Logical GLSL450 uses Logical addressing and
+  // GLSL450 memory rules. Read and update operand 0 to match the libraries' addressing model to the kernel's.
+  return get_instruction_operand(spirv_module, spv::OpMemoryModel, /* operand_index= */ 0,
+                                 /* default_value= */ spv::AddressingModelLogical);
+}
+
+// Update the module's addressing model if OpMemoryModel is present.
+void IRBuilder::set_module_addressing_model(std::vector<uint32_t> &spirv_module, uint32_t addressing_model) {
+  set_instruction_operand(spirv_module, spv::OpMemoryModel, /* operand_index= */ 0, addressing_model);
+}
+
+// Read a zero-based operand of the first matching instruction, or return default_value if the instruction is absent.
+uint32_t IRBuilder::get_instruction_operand(const std::vector<uint32_t> &spirv_module,
+                                            spv::Op opcode,
+                                            size_t operand_index,
+                                            uint32_t default_value) {
+  size_t instruction_index = find_instruction(spirv_module, opcode);
+  if (instruction_index == spirv_module.size()) {
+    return default_value;
+  }
+  // Add one because the instruction's word count includes its first word, which holds the opcode and word count.
+  QD_ASSERT(operand_index + 1 < (spirv_module[instruction_index] >> 16));
+  return spirv_module.at(instruction_index + 1 + operand_index);
+}
+
+// Update a zero-based operand of the first matching instruction; leave the module unchanged if it is absent.
+void IRBuilder::set_instruction_operand(std::vector<uint32_t> &spirv_module,
+                                        spv::Op opcode,
+                                        size_t operand_index,
+                                        uint32_t value) {
+  size_t instruction_index = find_instruction(spirv_module, opcode);
+  if (instruction_index == spirv_module.size()) {
+    return;
+  }
+  // Add one because the instruction's word count includes its first word, which holds the opcode and word count.
+  QD_ASSERT(operand_index + 1 < (spirv_module[instruction_index] >> 16));
+  spirv_module.at(instruction_index + 1 + operand_index) = value;
+}
+
+// Return the word index of the first matching instruction, or spirv_module.size() if it is absent.
+size_t IRBuilder::find_instruction(const std::vector<uint32_t> &spirv_module, spv::Op opcode) {
+  // Skip the five-word module header. Each instruction encodes its word count above its 16-bit opcode.
+  for (size_t i = 5; i < spirv_module.size(); i += spirv_module[i] >> 16) {
+    if ((spirv_module[i] & 0xffff) == opcode) {
+      return i;
+    }
+  }
+  return spirv_module.size();
+}
+
 using cap = DeviceCapability;
 
 void IRBuilder::init_header() {
+  QD_ASSERT_INFO(caps_->get(cap::spirv_version) >= 0x10500, "SPIR-V 1.5 or newer is required");
   QD_ASSERT(header_.size() == 0U);
   header_.push_back(spv::MagicNumber);
 
@@ -24,36 +111,36 @@ void IRBuilder::init_header() {
   header_.push_back(0U);
 
   // capability
-  ib_.begin(spv::OpCapability).add(spv::CapabilityShader).commit(&header_);
+  ib_.begin(spv::OpCapability).add(spv::CapabilityShader).commit(&capabilities_extensions_imports_);
 
   if (caps_->get(cap::spirv_has_atomic_float64_add)) {
-    ib_.begin(spv::OpCapability).add(spv::CapabilityAtomicFloat64AddEXT).commit(&header_);
+    ib_.begin(spv::OpCapability).add(spv::CapabilityAtomicFloat64AddEXT).commit(&capabilities_extensions_imports_);
   }
 
   if (caps_->get(cap::spirv_has_atomic_float_add)) {
-    ib_.begin(spv::OpCapability).add(spv::CapabilityAtomicFloat32AddEXT).commit(&header_);
+    ib_.begin(spv::OpCapability).add(spv::CapabilityAtomicFloat32AddEXT).commit(&capabilities_extensions_imports_);
   }
 
   if (caps_->get(cap::spirv_has_atomic_float_minmax)) {
-    ib_.begin(spv::OpCapability).add(spv::CapabilityAtomicFloat32MinMaxEXT).commit(&header_);
+    ib_.begin(spv::OpCapability).add(spv::CapabilityAtomicFloat32MinMaxEXT).commit(&capabilities_extensions_imports_);
   }
 
   if (caps_->get(cap::spirv_has_variable_ptr)) {
     /*
     ib_.begin(spv::OpCapability)
         .add(spv::CapabilityVariablePointers)
-        .commit(&header_);
+        .commit(&capabilities_extensions_imports_);
     ib_.begin(spv::OpCapability)
         .add(spv::CapabilityVariablePointersStorageBuffer)
-        .commit(&header_);
+        .commit(&capabilities_extensions_imports_);
         */
   }
 
   if (caps_->get(cap::spirv_has_int8)) {
-    ib_.begin(spv::OpCapability).add(spv::CapabilityInt8).commit(&header_);
+    ib_.begin(spv::OpCapability).add(spv::CapabilityInt8).commit(&capabilities_extensions_imports_);
   }
   if (caps_->get(cap::spirv_has_int16)) {
-    ib_.begin(spv::OpCapability).add(spv::CapabilityInt16).commit(&header_);
+    ib_.begin(spv::OpCapability).add(spv::CapabilityInt16).commit(&capabilities_extensions_imports_);
   }
   // `CapabilityStorageBuffer{8,16}BitAccess` gate narrow-typed loads / stores through a
   // descriptor-bound `StorageBuffer` pointer (e.g. `OpLoad %_ptr_StorageBuffer_ushort`). The
@@ -66,30 +153,32 @@ void IRBuilder::init_header() {
   // ndarray access is spec-compliant on drivers that enforce the letter of
   // `SPV_KHR_{8,16}bit_storage`.
   if (caps_->get(cap::spirv_has_storage_buffer_8bit_access)) {
-    ib_.begin(spv::OpCapability).add(spv::CapabilityStorageBuffer8BitAccess).commit(&header_);
+    ib_.begin(spv::OpCapability).add(spv::CapabilityStorageBuffer8BitAccess).commit(&capabilities_extensions_imports_);
   }
   if (caps_->get(cap::spirv_has_storage_buffer_16bit_access)) {
-    ib_.begin(spv::OpCapability).add(spv::CapabilityStorageBuffer16BitAccess).commit(&header_);
+    ib_.begin(spv::OpCapability).add(spv::CapabilityStorageBuffer16BitAccess).commit(&capabilities_extensions_imports_);
   }
   if (caps_->get(cap::spirv_has_int64)) {
-    ib_.begin(spv::OpCapability).add(spv::CapabilityInt64).commit(&header_);
+    ib_.begin(spv::OpCapability).add(spv::CapabilityInt64).commit(&capabilities_extensions_imports_);
   }
   if (caps_->get(cap::spirv_has_atomic_int64)) {
     // Required for OpAtomicLoad/OpAtomicCompareExchange on u64, used by
     // the CAS-based f64 shared float atomic emulation path.
-    ib_.begin(spv::OpCapability).add(spv::CapabilityInt64Atomics).commit(&header_);
+    ib_.begin(spv::OpCapability).add(spv::CapabilityInt64Atomics).commit(&capabilities_extensions_imports_);
   }
   if (caps_->get(cap::spirv_has_float16)) {
-    ib_.begin(spv::OpCapability).add(spv::CapabilityFloat16).commit(&header_);
+    ib_.begin(spv::OpCapability).add(spv::CapabilityFloat16).commit(&capabilities_extensions_imports_);
   }
   if (caps_->get(cap::spirv_has_float64)) {
-    ib_.begin(spv::OpCapability).add(spv::CapabilityFloat64).commit(&header_);
+    ib_.begin(spv::OpCapability).add(spv::CapabilityFloat64).commit(&capabilities_extensions_imports_);
   }
   if (caps_->get(cap::spirv_has_physical_storage_buffer)) {
-    ib_.begin(spv::OpCapability).add(spv::CapabilityPhysicalStorageBufferAddresses).commit(&header_);
+    ib_.begin(spv::OpCapability)
+        .add(spv::CapabilityPhysicalStorageBufferAddresses)
+        .commit(&capabilities_extensions_imports_);
   }
   if (caps_->get(cap::spirv_has_shader_clock)) {
-    ib_.begin(spv::OpCapability).add(spv::CapabilityShaderClockKHR).commit(&header_);
+    ib_.begin(spv::OpCapability).add(spv::CapabilityShaderClockKHR).commit(&capabilities_extensions_imports_);
   }
 
   // Subgroup / GroupNonUniform capabilities. Required by every SPIR-V module that lowers any
@@ -101,7 +190,7 @@ void IRBuilder::init_header() {
   // subgroup feature; the underlying caps are gated by Vulkan's
   // `VkPhysicalDeviceSubgroupProperties::supportedOperations` query in `vulkan_device_creator.cpp`.
   if (caps_->get(cap::spirv_has_subgroup_basic)) {
-    ib_.begin(spv::OpCapability).add(spv::CapabilityGroupNonUniform).commit(&header_);
+    ib_.begin(spv::OpCapability).add(spv::CapabilityGroupNonUniform).commit(&capabilities_extensions_imports_);
     // `Broadcast` / `Shuffle` and the relative variants used by `_exclusive_scan_tiled` / shuffle
     // intrinsics. The two are separate SPIR-V caps but every desktop/mobile Vulkan implementation
     // that advertises basic GroupNonUniform also advertises both shuffle variants in practice
@@ -114,65 +203,66 @@ void IRBuilder::init_header() {
     // from `VK_SUBGROUP_FEATURE_BASIC_BIT`, and the spec permits a conformant device to advertise
     // BASIC without SHUFFLE. A strict validator on such a device would reject every Quadrants
     // SPIR-V module here — even kernels that do not actually use shuffle — because the declared
-    // capability is unsupported. No such device has been observed in the wild (the codepath this
-    // change broadens was already exposed pre-PR for any kernel emitting
-    // `OpGroupNonUniformShuffle*`), so this PR does not make it worse, but it does extend the
-    // surface. Fix: introduce `spirv_has_subgroup_shuffle{,_relative}` device caps in
+    // capability is unsupported. Fix: introduce `spirv_has_subgroup_shuffle{,_relative}` device caps in
     // `rhi/rhi_constants.inc.h`, populate them from the two Vulkan bits in
     // `vulkan_device_creator.cpp::populate_subgroup_caps`, and gate the two
     // `CapabilityGroupNonUniformShuffle{,Relative}` emissions on those caps individually.
-    ib_.begin(spv::OpCapability).add(spv::CapabilityGroupNonUniformShuffle).commit(&header_);
-    ib_.begin(spv::OpCapability).add(spv::CapabilityGroupNonUniformShuffleRelative).commit(&header_);
+    ib_.begin(spv::OpCapability).add(spv::CapabilityGroupNonUniformShuffle).commit(&capabilities_extensions_imports_);
+    ib_.begin(spv::OpCapability)
+        .add(spv::CapabilityGroupNonUniformShuffleRelative)
+        .commit(&capabilities_extensions_imports_);
   }
   if (caps_->get(cap::spirv_has_subgroup_vote)) {
-    ib_.begin(spv::OpCapability).add(spv::CapabilityGroupNonUniformVote).commit(&header_);
+    ib_.begin(spv::OpCapability).add(spv::CapabilityGroupNonUniformVote).commit(&capabilities_extensions_imports_);
   }
   if (caps_->get(cap::spirv_has_subgroup_arithmetic)) {
-    ib_.begin(spv::OpCapability).add(spv::CapabilityGroupNonUniformArithmetic).commit(&header_);
+    ib_.begin(spv::OpCapability)
+        .add(spv::CapabilityGroupNonUniformArithmetic)
+        .commit(&capabilities_extensions_imports_);
   }
   if (caps_->get(cap::spirv_has_subgroup_ballot)) {
-    ib_.begin(spv::OpCapability).add(spv::CapabilityGroupNonUniformBallot).commit(&header_);
+    ib_.begin(spv::OpCapability).add(spv::CapabilityGroupNonUniformBallot).commit(&capabilities_extensions_imports_);
   }
 
-  ib_.begin(spv::OpExtension).add("SPV_KHR_storage_buffer_storage_class").commit(&header_);
+  ib_.begin(spv::OpExtension).add("SPV_KHR_storage_buffer_storage_class").commit(&capabilities_extensions_imports_);
 
   // `SPV_KHR_{8,16}bit_storage` is paired with `CapabilityStorageBuffer{8,16}BitAccess` above.
   // Both the capability and the extension are needed for narrow-typed `StorageBuffer` loads /
   // stores to validate on Vulkan; declaring only the capability without the extension is
   // ill-formed SPIR-V.
   if (caps_->get(cap::spirv_has_storage_buffer_8bit_access)) {
-    ib_.begin(spv::OpExtension).add("SPV_KHR_8bit_storage").commit(&header_);
+    ib_.begin(spv::OpExtension).add("SPV_KHR_8bit_storage").commit(&capabilities_extensions_imports_);
   }
   if (caps_->get(cap::spirv_has_storage_buffer_16bit_access)) {
-    ib_.begin(spv::OpExtension).add("SPV_KHR_16bit_storage").commit(&header_);
+    ib_.begin(spv::OpExtension).add("SPV_KHR_16bit_storage").commit(&capabilities_extensions_imports_);
   }
 
   if (caps_->get(cap::spirv_has_no_integer_wrap_decoration)) {
-    ib_.begin(spv::OpExtension).add("SPV_KHR_no_integer_wrap_decoration").commit(&header_);
+    ib_.begin(spv::OpExtension).add("SPV_KHR_no_integer_wrap_decoration").commit(&capabilities_extensions_imports_);
   }
 
   if (caps_->get(cap::spirv_has_non_semantic_info)) {
-    ib_.begin(spv::OpExtension).add("SPV_KHR_non_semantic_info").commit(&header_);
+    ib_.begin(spv::OpExtension).add("SPV_KHR_non_semantic_info").commit(&capabilities_extensions_imports_);
   }
 
   if (caps_->get(cap::spirv_has_variable_ptr)) {
-    ib_.begin(spv::OpExtension).add("SPV_KHR_variable_pointers").commit(&header_);
+    ib_.begin(spv::OpExtension).add("SPV_KHR_variable_pointers").commit(&capabilities_extensions_imports_);
   }
 
   if (caps_->get(cap::spirv_has_atomic_float_add)) {
-    ib_.begin(spv::OpExtension).add("SPV_EXT_shader_atomic_float_add").commit(&header_);
+    ib_.begin(spv::OpExtension).add("SPV_EXT_shader_atomic_float_add").commit(&capabilities_extensions_imports_);
   }
 
   if (caps_->get(cap::spirv_has_atomic_float_minmax)) {
-    ib_.begin(spv::OpExtension).add("SPV_EXT_shader_atomic_float_min_max").commit(&header_);
+    ib_.begin(spv::OpExtension).add("SPV_EXT_shader_atomic_float_min_max").commit(&capabilities_extensions_imports_);
   }
 
   if (caps_->get(cap::spirv_has_shader_clock)) {
-    ib_.begin(spv::OpExtension).add("SPV_KHR_shader_clock").commit(&header_);
+    ib_.begin(spv::OpExtension).add("SPV_KHR_shader_clock").commit(&capabilities_extensions_imports_);
   }
 
   if (caps_->get(cap::spirv_has_physical_storage_buffer)) {
-    ib_.begin(spv::OpExtension).add("SPV_KHR_physical_storage_buffer").commit(&header_);
+    ib_.begin(spv::OpExtension).add("SPV_KHR_physical_storage_buffer").commit(&capabilities_extensions_imports_);
 
     // memory model
     ib_.begin(spv::OpMemoryModel)
@@ -186,32 +276,55 @@ void IRBuilder::init_header() {
 }
 
 std::vector<uint32_t> IRBuilder::finalize() {
-  std::vector<uint32_t> data;
-  // set bound
+  // SPIR-V module layout, in order (each element is a 32-bit word):
+  // 1. Five-word header: magic number, version, generator ID, ID bound, reserved word.
+  // 2. Required capabilities, extensions, and extended-instruction-set imports.
+  // 3. Memory model, entry points, and execution modes.
+  // 4. Debug information and annotations.
+  // 5. Types, constants, and global variables.
+  // 6. Function declarations without bodies, then function definitions with bodies.
+  std::vector<uint32_t> spirv_module;
+
+  // 1. Five-word header: magic number, version, generator ID, ID bound, reserved word.
   const int bound_loc = 3;
   header_[bound_loc] = id_counter_;
-  data.insert(data.end(), header_.begin(), header_.end());
-  data.insert(data.end(), entry_.begin(), entry_.end());
-  data.insert(data.end(), exec_mode_.begin(), exec_mode_.end());
-  data.insert(data.end(), strings_.begin(), strings_.end());
-  data.insert(data.end(), names_.begin(), names_.end());
-  data.insert(data.end(), decorate_.begin(), decorate_.end());
-  data.insert(data.end(), global_.begin(), global_.end());
-  data.insert(data.end(), func_header_.begin(), func_header_.end());
-  data.insert(data.end(), function_.begin(), function_.end());
-  return data;
+  spirv_module.insert(spirv_module.end(), header_.begin(), header_.end());
+
+  // 2. Required capabilities, extensions, and extended-instruction-set imports.
+  if (!imported_glsl_function_declarations_.empty()) {
+    spirv_module.insert(spirv_module.end(), {(2u << 16) | spv::OpCapability, spv::CapabilityLinkage});
+  }
+  spirv_module.insert(spirv_module.end(), capabilities_extensions_imports_.begin(),
+                      capabilities_extensions_imports_.end());
+
+  // 3. Memory model, entry points, and execution modes.
+  spirv_module.insert(spirv_module.end(), entry_.begin(), entry_.end());
+  spirv_module.insert(spirv_module.end(), exec_mode_.begin(), exec_mode_.end());
+
+  // 4. Debug information and annotations.
+  spirv_module.insert(spirv_module.end(), strings_.begin(), strings_.end());
+  spirv_module.insert(spirv_module.end(), names_.begin(), names_.end());
+  spirv_module.insert(spirv_module.end(), decorate_.begin(), decorate_.end());
+
+  // 5. Types, constants, and global variables.
+  spirv_module.insert(spirv_module.end(), global_.begin(), global_.end());
+
+  // 6. Function declarations without bodies, then function definitions with bodies.
+  spirv_module.insert(spirv_module.end(), imported_glsl_function_declarations_.begin(),
+                      imported_glsl_function_declarations_.end());
+  spirv_module.insert(spirv_module.end(), func_header_.begin(), func_header_.end());
+  spirv_module.insert(spirv_module.end(), function_.begin(), function_.end());
+
+  // Link the completed module.
+  if (!imported_glsl_function_declarations_.empty()) {
+    std::vector<uint32_t> workgroup_library(std::begin(workgroup_helper_spv), std::end(workgroup_helper_spv));
+    return link_shader_helpers(spirv_module, {std::move(workgroup_library)});
+  }
+  return spirv_module;
 }
 
 void IRBuilder::init_pre_defs() {
   ext_glsl450_ = ext_inst_import("GLSL.std.450");
-  // `debug_printf_` is imported lazily in `call_debugprintf` on first use rather than here. A declared-but-unused
-  // `OpExtInstImport "NonSemantic.DebugPrintf"` at the top of a SPIR-V module is accepted by native Vulkan
-  // drivers but rejected by MoltenVK: the SPIRV-Cross -> MSL translator emits an unconditional stub that calls
-  // `debugPrintfEXT` even when no `OpExtInst` targets the import, and the subsequent MSL compile fails with
-  // `use of undeclared identifier 'debugPrintfEXT'`. Skipping the import entirely when no call site needs it
-  // keeps kernels without `print` or debug assert traffic compatible with MoltenVK even while the
-  // `spirv_has_non_semantic_info` capability is advertised by the Vulkan device.
-
   t_bool_ = declare_primitive_type(get_data_type<bool>());
   if (caps_->get(cap::spirv_has_int8)) {
     t_int8_ = declare_primitive_type(get_data_type<int8>());
@@ -524,12 +637,7 @@ SType IRBuilder::get_pointer_type(const SType &value_type, spv::StorageClass sto
 }
 
 SType IRBuilder::get_storage_pointer_type(const SType &value_type) {
-  spv::StorageClass storage_class;
-  if (caps_->get(cap::spirv_version) < 0x10300) {
-    storage_class = spv::StorageClassUniform;
-  } else {
-    storage_class = spv::StorageClassStorageBuffer;
-  }
+  const auto storage_class = spv::StorageClassStorageBuffer;
 
   return get_pointer_type(value_type, storage_class);
 }
@@ -617,16 +725,7 @@ SType IRBuilder::get_struct_array_type(const SType &value_type, uint32_t num_ele
   // decorate the array type.
   ib_.begin(spv::OpMemberDecorate).add_seq(struct_type, 0, spv::DecorationOffset, 0).commit(&decorate_);
 
-  if (caps_->get(cap::spirv_version) < 0x10300) {
-    // NOTE: BufferBlock was deprecated in SPIRV 1.3
-    // use StorageClassStorageBuffer instead.
-    // runtime array are always decorated as BufferBlock(shader storage buffer)
-    if (num_elems == 0) {
-      this->decorate(spv::OpDecorate, struct_type, spv::DecorationBufferBlock);
-    }
-  } else {
-    this->decorate(spv::OpDecorate, struct_type, spv::DecorationBlock);
-  }
+  this->decorate(spv::OpDecorate, struct_type, spv::DecorationBlock);
 
   return struct_type;
 }
@@ -658,25 +757,11 @@ Value IRBuilder::buffer_struct_argument(const SType &struct_type,
                                         uint32_t descriptor_set,
                                         uint32_t binding,
                                         const std::string &name) {
-  // NOTE: BufferBlock was deprecated in SPIRV 1.3
-  // use StorageClassStorageBuffer instead.
-  spv::StorageClass storage_class;
-  if (caps_->get(cap::spirv_version) < 0x10300) {
-    storage_class = spv::StorageClassUniform;
-  } else {
-    storage_class = spv::StorageClassStorageBuffer;
-  }
+  const auto storage_class = spv::StorageClassStorageBuffer;
 
   this->debug_name(spv::OpName, struct_type, name + "_t");
 
-  if (caps_->get(cap::spirv_version) < 0x10300) {
-    // NOTE: BufferBlock was deprecated in SPIRV 1.3
-    // use StorageClassStorageBuffer instead.
-    // runtime array are always decorated as BufferBlock(shader storage buffer)
-    this->decorate(spv::OpDecorate, struct_type, spv::DecorationBufferBlock);
-  } else {
-    this->decorate(spv::OpDecorate, struct_type, spv::DecorationBlock);
-  }
+  this->decorate(spv::OpDecorate, struct_type, spv::DecorationBlock);
 
   SType ptr_type = get_pointer_type(struct_type, storage_class);
 
@@ -696,8 +781,6 @@ Value IRBuilder::uniform_struct_argument(const SType &struct_type,
                                          uint32_t descriptor_set,
                                          uint32_t binding,
                                          const std::string &name) {
-  // NOTE: BufferBlock was deprecated in SPIRV 1.3
-  // use StorageClassStorageBuffer instead.
   spv::StorageClass storage_class = spv::StorageClassUniform;
 
   this->debug_name(spv::OpName, struct_type, name + "_t");
@@ -722,14 +805,7 @@ Value IRBuilder::buffer_argument(const SType &value_type,
                                  uint32_t descriptor_set,
                                  uint32_t binding,
                                  const std::string &name) {
-  // NOTE: BufferBlock was deprecated in SPIRV 1.3
-  // use StorageClassStorageBuffer instead.
-  spv::StorageClass storage_class;
-  if (caps_->get(cap::spirv_version) < 0x10300) {
-    storage_class = spv::StorageClassUniform;
-  } else {
-    storage_class = spv::StorageClassStorageBuffer;
-  }
+  const auto storage_class = spv::StorageClassStorageBuffer;
 
   SType sarr_type = get_struct_array_type(value_type, 0);
 
@@ -757,12 +833,7 @@ Value IRBuilder::struct_array_access(const SType &res_type, Value buffer, Value 
   // the AdStack float heap indexes the same runtime array with a vector result type.
   QD_ASSERT(res_type.flag == TypeKind::kPrimitive || res_type.flag == TypeKind::kVector);
 
-  spv::StorageClass storage_class;
-  if (caps_->get(cap::spirv_version) < 0x10300) {
-    storage_class = spv::StorageClassUniform;
-  } else {
-    storage_class = spv::StorageClassStorageBuffer;
-  }
+  const auto storage_class = spv::StorageClassStorageBuffer;
 
   SType ptr_type = this->get_pointer_type(res_type, storage_class);
   Value ret = new_value(ptr_type, ValueKind::kVariablePtr);
@@ -1058,6 +1129,65 @@ Value IRBuilder::cast(const SType &dst_type, Value value) {
   }
 }
 
+// Emit a call to a named GLSL function taking and returning a uint32, and return the value representing its result.
+//
+// glslang represents this GLSL value parameter as a pointer in SPIR-V. SPIR-V also supports value parameters; the
+// pointer representation is glslang's choice. The caller must match the compiled helper. Equivalent C++-style
+// pseudocode:
+//
+// GLSL source, with an illustrative caller:
+//   uint get_work_group_id(uint dim_index) {
+//     return gl_WorkGroupID[dim_index];
+//   }
+//
+//   void caller() {
+//     uint result = get_work_group_id(0);
+//   }
+//
+// Equivalent pointer passing, not literal generated source:
+//   uint get_work_group_id(uint* dim_index_ptr) {
+//     return gl_WorkGroupID[*dim_index_ptr];
+//   }
+//
+//   void caller() {
+//     uint argument = 0;  // Function storage: private to this thread's call.
+//     uint result = get_work_group_id(&argument);
+//   }
+//
+// This method emits the two statements inside caller() into the kernel being compiled; it does not create a separate
+// caller function. On first use, it also declares the imported helper and caches its reference in
+// ref_to_imported_function_declaration. glslang supplies the helper body. The GLSL parameter retains value semantics: a
+// write through the pointer changes only the temporary argument, not the caller's original input.
+Value IRBuilder::call_glsl_u32_to_u32(Value &ref_to_imported_function_declaration,
+                                      const char *name,
+                                      uint32_t argument_value) {
+  // On first use, declare the imported helper and cache its reference in ref_to_imported_function_declaration.
+  if (ref_to_imported_function_declaration.id == 0) {
+    SType p_uint32_type = get_pointer_type(t_uint32_, spv::StorageClassFunction);
+    SType ref_to_function_type_declaration;
+    ref_to_function_type_declaration.id = id_counter_++;
+    // The function type declaration is stored in global_, and ref_to_function_type_declaration holds a reference to it.
+    // A function type declaration is like a function declaration, but is not named.
+    ib_.begin(spv::OpTypeFunction).add_seq(ref_to_function_type_declaration, t_uint32_, p_uint32_type).commit(&global_);
+    ref_to_imported_function_declaration = new_value(ref_to_function_type_declaration, ValueKind::kFunction);
+    decorate(spv::OpDecorate, ref_to_imported_function_declaration, spv::DecorationLinkageAttributes, name,
+             spv::LinkageTypeImport);
+    ib_.begin(spv::OpFunction)
+        .add_seq(/* return_type= */ t_uint32_,
+                 /* result_id= */ ref_to_imported_function_declaration,
+                 /* function_control= */ 0,
+                 /* function_type= */ ref_to_function_type_declaration)
+        .commit(&imported_glsl_function_declarations_);
+    Value parameter = new_value(p_uint32_type, ValueKind::kVariablePtr);
+    ib_.begin(spv::OpFunctionParameter).add_seq(p_uint32_type, parameter).commit(&imported_glsl_function_declarations_);
+    ib_.begin(spv::OpFunctionEnd).commit(&imported_glsl_function_declarations_);
+  }
+  // GLSL passes scalar function arguments through Function-storage pointers.
+  Value argument = alloca_variable(t_uint32_);
+  store_variable(argument, uint_immediate_number(t_uint32_, argument_value));
+  return make_value(spv::OpFunctionCall, t_uint32_, ref_to_imported_function_declaration, argument);
+}
+
 Value IRBuilder::alloca_variable(const SType &type) {
   SType ptr_type = get_pointer_type(type, spv::StorageClassFunction);
   Value ret = new_value(ptr_type, ValueKind::kVariablePtr);
@@ -1247,6 +1377,82 @@ bool IRBuilder::check_value_existence(const std::string &name) const {
   return value_name_tbl_.find(name) != value_name_tbl_.end();
 }
 
+Value IRBuilder::get_const(const SType &dtype, const uint64_t *pvalue, bool cache) {
+  auto key = std::make_pair(dtype.id, pvalue[0]);
+  if (cache) {
+    auto it = const_tbl_.find(key);
+    if (it != const_tbl_.end()) {
+      return it->second;
+    }
+  }
+
+  QD_WARN_IF(dtype.flag != TypeKind::kPrimitive, "Trying to get const with dtype.flag={} , .dt={}", int(dtype.flag),
+             dtype.dt.to_string());
+  Value ret = new_value(dtype, ValueKind::kConstant);
+  if (dtype.dt->is_primitive(PrimitiveTypeID::u1)) {
+    // bool type
+    if (*pvalue) {
+      ib_.begin(spv::OpConstantTrue).add_seq(dtype, ret);
+    } else {
+      ib_.begin(spv::OpConstantFalse).add_seq(dtype, ret);
+    }
+  } else {
+    // Integral/floating-point types.
+    ib_.begin(spv::OpConstant).add_seq(dtype, ret);
+    uint64_t mask = 0xFFFFFFFFUL;
+    ib_.add(static_cast<uint32_t>(pvalue[0] & mask));
+    if (data_type_bits(dtype.dt) > 32) {
+      if (is_integral(dtype.dt)) {
+        int64_t sign_mask = 0xFFFFFFFFL;
+        const int64_t *sign_ptr = reinterpret_cast<const int64_t *>(pvalue);
+        ib_.add(static_cast<uint32_t>((sign_ptr[0] >> 32L) & sign_mask));
+      } else {
+        ib_.add(static_cast<uint32_t>((pvalue[0] >> 32UL) & mask));
+      }
+    }
+  }
+
+  ib_.commit(&global_);
+  if (cache) {
+    const_tbl_[key] = ret;
+  }
+  return ret;
+}
+
+SType IRBuilder::declare_primitive_type(DataType dt) {
+  SType t;
+  t.id = id_counter_++;
+  t.dt = dt;
+  t.flag = TypeKind::kPrimitive;
+
+  dt.set_is_pointer(false);
+  if (dt->is_primitive(PrimitiveTypeID::u1))
+    ib_.begin(spv::OpTypeBool).add(t).commit(&global_);
+  else if (is_real(dt))
+    ib_.begin(spv::OpTypeFloat).add_seq(t, data_type_bits(dt)).commit(&global_);
+  else if (is_integral(dt))
+    ib_.begin(spv::OpTypeInt).add_seq(t, data_type_bits(dt), static_cast<int>(is_signed(dt))).commit(&global_);
+  else {
+    QD_ERROR("Type {} not supported.", dt->to_string());
+  }
+
+  return t;
+}
+
+Value IRBuilder::make_access_chain(const SType &out_type, Value base, const std::vector<int> &indices) {
+  Value ret = new_value(out_type, ValueKind::kVariablePtr);
+  std::vector<Value> index_values;
+  for (auto &ind : indices) {
+    index_values.push_back(int_immediate_number(t_int32_, ind));
+  }
+  ib_.begin(spv::OpAccessChain).add_seq(out_type, ret, base);
+  for (auto &ind : index_values) {
+    ib_.add(ind);
+  }
+  ib_.commit(&function_);
+  return ret;
+}
+
 Value IRBuilder::float_atomic(AtomicOpType op_type, Value addr_ptr, Value data, const DataType &dt) {
   // Use dt-derived type instead of t_fp32_ so FMin/FMax work for f16/f64.
   auto float_type = get_primitive_type(dt);
@@ -1404,67 +1610,6 @@ Value IRBuilder::rand_i32(Value global_tmp_) {
   return val;
 }
 
-Value IRBuilder::get_const(const SType &dtype, const uint64_t *pvalue, bool cache) {
-  auto key = std::make_pair(dtype.id, pvalue[0]);
-  if (cache) {
-    auto it = const_tbl_.find(key);
-    if (it != const_tbl_.end()) {
-      return it->second;
-    }
-  }
-
-  QD_WARN_IF(dtype.flag != TypeKind::kPrimitive, "Trying to get const with dtype.flag={} , .dt={}", int(dtype.flag),
-             dtype.dt.to_string());
-  Value ret = new_value(dtype, ValueKind::kConstant);
-  if (dtype.dt->is_primitive(PrimitiveTypeID::u1)) {
-    // bool type
-    if (*pvalue) {
-      ib_.begin(spv::OpConstantTrue).add_seq(dtype, ret);
-    } else {
-      ib_.begin(spv::OpConstantFalse).add_seq(dtype, ret);
-    }
-  } else {
-    // Integral/floating-point types.
-    ib_.begin(spv::OpConstant).add_seq(dtype, ret);
-    uint64_t mask = 0xFFFFFFFFUL;
-    ib_.add(static_cast<uint32_t>(pvalue[0] & mask));
-    if (data_type_bits(dtype.dt) > 32) {
-      if (is_integral(dtype.dt)) {
-        int64_t sign_mask = 0xFFFFFFFFL;
-        const int64_t *sign_ptr = reinterpret_cast<const int64_t *>(pvalue);
-        ib_.add(static_cast<uint32_t>((sign_ptr[0] >> 32L) & sign_mask));
-      } else {
-        ib_.add(static_cast<uint32_t>((pvalue[0] >> 32UL) & mask));
-      }
-    }
-  }
-
-  ib_.commit(&global_);
-  if (cache) {
-    const_tbl_[key] = ret;
-  }
-  return ret;
-}
-
-SType IRBuilder::declare_primitive_type(DataType dt) {
-  SType t;
-  t.id = id_counter_++;
-  t.dt = dt;
-  t.flag = TypeKind::kPrimitive;
-
-  dt.set_is_pointer(false);
-  if (dt->is_primitive(PrimitiveTypeID::u1))
-    ib_.begin(spv::OpTypeBool).add(t).commit(&global_);
-  else if (is_real(dt))
-    ib_.begin(spv::OpTypeFloat).add_seq(t, data_type_bits(dt)).commit(&global_);
-  else if (is_integral(dt))
-    ib_.begin(spv::OpTypeInt).add_seq(t, data_type_bits(dt), static_cast<int>(is_signed(dt))).commit(&global_);
-  else {
-    QD_ERROR("Type {} not supported.", dt->to_string());
-  }
-
-  return t;
-}
 
 void IRBuilder::init_random_function(Value global_tmp_) {
   // variables declare
@@ -1570,20 +1715,6 @@ void IRBuilder::init_random_function(Value global_tmp_) {
   }
 
   init_rand_ = true;
-}
-
-Value IRBuilder::make_access_chain(const SType &out_type, Value base, const std::vector<int> &indices) {
-  Value ret = new_value(out_type, ValueKind::kVariablePtr);
-  std::vector<Value> index_values;
-  for (auto &ind : indices) {
-    index_values.push_back(int_immediate_number(t_int32_, ind));
-  }
-  ib_.begin(spv::OpAccessChain).add_seq(out_type, ret, base);
-  for (auto &ind : index_values) {
-    ib_.add(ind);
-  }
-  ib_.commit(&function_);
-  return ret;
 }
 
 }  // namespace spirv

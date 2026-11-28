@@ -257,6 +257,19 @@ class IRBuilder {
     return ib_.begin(op).add_seq(std::forward<Args>(args)...).commit(&function_);
   }
 
+  // Place an instruction at the start of the generated function, before its main body.
+  // Used to initialize random-number state before the body uses it.
+  template <typename... Args>
+  Instr make_function_header_inst(spv::Op op, Args &&...args) {
+    return ib_.begin(op).add_seq(std::forward<Args>(args)...).commit(&func_header_);
+  }
+
+  // Record an input, such as the global thread ID, for the kernel's SPIR-V entry-point declaration.
+  // SPIR-V requires that declaration to list the input variables the kernel uses.
+  void register_entry_point_input(Value input) {
+    entry_point_inputs_.push_back(input);
+  }
+
   // Initialize header
   void init_header();
   // Initialize the predefined contents
@@ -267,7 +280,7 @@ class IRBuilder {
 
   Value ext_inst_import(const std::string &name) {
     Value val = new_value(SType(), ValueKind::kExtInst);
-    ib_.begin(spv::OpExtInstImport).add_seq(val, name).commit(&header_);
+    ib_.begin(spv::OpExtInstImport).add_seq(val, name).commit(&capabilities_extensions_imports_);
     return val;
   }
 
@@ -419,6 +432,9 @@ class IRBuilder {
         ib_.add(v);
       }
     }
+    for (const auto &input : entry_point_inputs_) {
+      ib_.add(input);
+    }
     if (gl_global_invocation_id_.id != 0) {
       ib_.add(gl_global_invocation_id_);
     }
@@ -448,6 +464,9 @@ class IRBuilder {
     ib_.begin(spv::OpLabel).add_seq(start_label).commit(&func_header_);
     curr_label_ = start_label;
   }
+
+  // Import and call a GLSL uint(uint) helper, caching its declaration in ref_to_imported_function_declaration.
+  Value call_glsl_u32_to_u32(Value &ref_to_imported_function_declaration, const char *name, uint32_t argument_value);
 
   // Declare gl compute shader related methods
   void set_work_group_size(const std::array<int, 3> group_size);
@@ -487,23 +506,6 @@ class IRBuilder {
         .add_seq(std::forward<Args>(args)...)
         .commit(&function_);
     return val;
-  }
-
-  // Create a debugPrintf call
-  void call_debugprintf(std::string formats, const std::vector<Value> &args) {
-    // Lazy import: see the explanatory comment in `IRBuilder::init_pre_defs`. We only emit
-    // `OpExtInstImport "NonSemantic.DebugPrintf"` the first time a printf / debug-assert call site actually
-    // needs it so kernels with no debug traffic stay MoltenVK-compatible.
-    if (!debug_printf_.id) {
-      debug_printf_ = ext_inst_import("NonSemantic.DebugPrintf");
-    }
-    Value format_str = debug_string(formats);
-    Value val = new_value(t_void_, ValueKind::kNormal);
-    ib_.begin(spv::OpExtInst).add_seq(t_void_, val, debug_printf_, 1, format_str);
-    for (const auto &arg : args) {
-      ib_.add(arg);
-    }
-    ib_.commit(&function_);
   }
 
   // Local allocate, load, store methods
@@ -562,6 +564,12 @@ class IRBuilder {
   }
   SType f32_type() const {
     return t_fp32_;
+  }
+  SType void_type() const {
+    return t_void_;
+  }
+  SType v3_u32_type() const {
+    return t_v3_uint_;
   }
   SType v4_u32_type() const {
     return t_v4_uint_;
@@ -635,6 +643,29 @@ class IRBuilder {
   Value rand_i32(Value global_tmp_);
 
  private:
+  // Link the kernel with the supplied GLSL libraries and return the combined SPIR-V module.
+  static std::vector<uint32_t> link_shader_helpers(const std::vector<uint32_t> &kernel,
+                                                   std::vector<std::vector<uint32_t>> libraries);
+
+  // Read the addressing model, defaulting to Logical if OpMemoryModel is absent.
+  static uint32_t get_module_addressing_model(const std::vector<uint32_t> &spirv_module);
+  // Update the addressing model if OpMemoryModel is present.
+  static void set_module_addressing_model(std::vector<uint32_t> &spirv_module, uint32_t addressing_model);
+
+  // Read a zero-based operand, using default_value if the instruction is absent.
+  static uint32_t get_instruction_operand(const std::vector<uint32_t> &spirv_module,
+                                          spv::Op opcode,
+                                          size_t operand_index,
+                                          uint32_t default_value);
+  // Update a zero-based operand if the instruction exists.
+  static void set_instruction_operand(std::vector<uint32_t> &spirv_module,
+                                      spv::Op opcode,
+                                      size_t operand_index,
+                                      uint32_t value);
+
+  // Return the first matching instruction's word index, or spirv_module.size() if absent.
+  static size_t find_instruction(const std::vector<uint32_t> &spirv_module, spv::Op opcode);
+
   Value get_const(const SType &dtype, const uint64_t *pvalue, bool cache);
   SType declare_primitive_type(DataType dt);
 
@@ -652,9 +683,6 @@ class IRBuilder {
 
   // glsl 450 extension
   Value ext_glsl450_;
-
-  // debugprint extension
-  Value debug_printf_;
 
   SType t_bool_;
   SType t_int8_;
@@ -706,8 +734,12 @@ class IRBuilder {
   // scope stack for push_value_scope / pop_value_scope
   std::vector<std::unordered_map<std::string, Value>> value_name_scope_;
 
-  // Header segment, include import
+  std::vector<Value> entry_point_inputs_;
+
+  // Five-word SPIR-V module header.
   std::vector<uint32_t> header_;
+  // Required capabilities, extensions, and extended-instruction-set imports.
+  std::vector<uint32_t> capabilities_extensions_imports_;
   // engtry point segment
   std::vector<uint32_t> entry_;
   // Header segment
@@ -728,6 +760,7 @@ class IRBuilder {
   std::vector<uint32_t> decorate_;
   // Global segment: types, variables, types
   std::vector<uint32_t> global_;
+  std::vector<uint32_t> imported_glsl_function_declarations_;
   // Function header segment
   std::vector<uint32_t> func_header_;
   // Main Function segment

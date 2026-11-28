@@ -282,6 +282,7 @@ void Operations::init_internals() {
 #undef INSERT_TRIPLET
 
   PLAIN_OP(linear_thread_idx, i32, true);
+  PLAIN_OP(global_block_idx, i32, true);
   PLAIN_OP(block_thread_idx, i32, false);
   // CPU block-tier barriers: `qd.simt.block.sync()` / `mem_fence()` on the CPU backend (see
   // python/quadrants/lang/simt/block.py). `cpu_block_barrier` is a runtime-context op: it reads
@@ -359,6 +360,7 @@ void Operations::init_internals() {
   PLAIN_OP(workgroupBarrier, i32_void, false);
   PLAIN_OP(workgroupMemoryBarrier, i32_void, false);
   PLAIN_OP(gridMemoryBarrier, i32_void, false);
+  PLAIN_OP(workgroupId, i32, false);
   PLAIN_OP(localInvocationId, i32, false);
   PLAIN_OP(globalInvocationId, i32, false);
   PLAIN_OP(vkGlobalThreadIdx, i32, false);

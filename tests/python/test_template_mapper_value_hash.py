@@ -18,7 +18,10 @@ import numpy as np
 import pytest
 
 import quadrants as qd
-from quadrants.lang._template_mapper import TemplateMapper, _value_slot
+from quadrants.lang._kernel_specialization_mapper import (
+    KernelSpecializationMapper as TemplateMapper,
+    _value_slot,
+)
 from quadrants.lang.kernel_arguments import ArgMetadata
 
 from tests import test_utils
@@ -164,7 +167,7 @@ def test_value_hash_torch_ext_arr():
 @test_utils.test()
 def test_value_hash_env_gate_off_reproduces_old_behavior():
     """QD_MAPPER_VALUE_HASH=0: value tier fully inert, identity tier byte-identical to pre-fix."""
-    from quadrants.lang import _template_mapper as tm
+    from quadrants.lang import _kernel_specialization_mapper as tm
 
     mapper_on = _runtime_mapper()
     mapper_off = _runtime_mapper()

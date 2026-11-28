@@ -51,6 +51,9 @@ struct RuntimeContext {
   // (a barrier call reaching the runtime without a live block is a codegen-contract bug and
   // fires a runtime assert). Never touched on GPU backends.
   void *block_barrier{nullptr};
+
+  // Use runtime accessors in LLVM code generation; Clang can insert explicit padding between these fields.
+  int32_t cpu_block_idx{0};
 };
 
 #if defined(QD_RUNTIME_HOST)

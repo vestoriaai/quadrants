@@ -8,9 +8,9 @@ import warnings
 
 from colorama import Fore, Style
 
-if sys.version_info[0] < 3 or sys.version_info[1] <= 5:
+if sys.version_info < (3, 12):
     raise RuntimeError(
-        "\nPlease restart with Python 3.6+\n" + "Current Python version:",
+        "\nPlease restart with Python 3.12+\n" + "Current Python version:",
         sys.version_info,
     )
 
@@ -40,7 +40,10 @@ def import_qd_python_core():
     if get_os_name() != "win":
         # pylint: disable=E1101
         old_flags = sys.getdlopenflags()
-        sys.setdlopenflags(2 | 8)  # RTLD_NOW | RTLD_DEEPBIND
+        # RTLD_NOW: resolve external symbols immediately when loading the library.
+        # RTLD_LAZY: defer function symbol resolution until the function is first called.
+        # RTLD_DEEPBIND (Linux): search the library and its dependencies before the global symbol scope.
+        sys.setdlopenflags(os.RTLD_NOW)
     else:
         pyddir = os.path.dirname(os.path.realpath(__file__))
         os.environ["PATH"] += os.pathsep + pyddir
@@ -78,12 +81,7 @@ def locale_encode(path):
     try:
         import locale  # pylint: disable=C0415
 
-        # Use getencoding() if available (Python 3.11+), otherwise fall back to getdefaultlocale()
-        # TODO: remove the conditional once our minimum python version is 3.11
-        if sys.version_info >= (3, 11):
-            encoding = locale.getencoding()  # pylint: disable=E1101
-        else:
-            encoding = locale.getdefaultlocale()[1]
+        encoding = locale.getencoding()
         return path.encode(encoding)
     except (UnicodeEncodeError, TypeError):
         try:
