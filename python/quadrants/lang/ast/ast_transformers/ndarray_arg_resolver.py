@@ -11,20 +11,19 @@ so resolving the arg-id here -- once, at kernel build time -- means the runtime 
 with no per-launch name matching (which was the original ``_checkpoint_helpers`` approach and is incompatible with
 member-ndarray flattening, since the flattened name is synthesised).
 
-See ``docs/source/user_guide/graph.md`` for the user-facing surface and ``perso_hugh/doc/qipc/reentrant.md`` for the
-design.
+See ``docs/source/user_guide/graph.md`` for the user-facing surface.
 """
 
 from __future__ import annotations
 
 import ast
 
-from quadrants.lang.ast.ast_transformer_utils import ASTTransformerFuncContext
+from quadrants.lang.ast.ast_transformer_utils import FuncCompilePassContext
 from quadrants.lang.exception import QuadrantsSyntaxError
 
 
 def resolve_ndarray_kernel_arg_id(
-    ctx: ASTTransformerFuncContext,
+    ctx: FuncCompilePassContext,
     kernel,
     node: ast.expr,
     usage: str,

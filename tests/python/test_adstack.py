@@ -15,7 +15,7 @@ from quadrants.lang import impl
 from quadrants.lang.exception import QuadrantsAssertionError
 from quadrants.lang.misc import is_extension_supported
 
-from tests import test_utils
+from tests.helpers import test_utils
 
 # Diffable unary ops whose reverse formula accumulates a constant coefficient onto `stmt->operand` and therefore
 # does not need per-iteration operand spilling on the adstack. Update this set and `unary_collections` in

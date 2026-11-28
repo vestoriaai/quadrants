@@ -1,8 +1,3 @@
-# pyright: reportPrivateImportUsage=false
-# Reason: this file accesses public torch API (torch.zeros, torch.float32,
-# torch.bool, ...) which the torch stubs (as of pyright 1.1.409) flag as
-# private because they are not explicitly re-exported via __all__ /
-# `from ... import ... as ...`. The accesses are intended public API.
 import functools
 import os
 import traceback
@@ -53,23 +48,6 @@ def has_pytorch():
         except ImportError:
             pass
     return _has_pytorch
-
-
-def get_clangpp():
-    from distutils.spawn import find_executable  # pylint: disable=C0415
-
-    # Quadrants itself uses llvm-10.0.0 to compile.
-    # There will be some issues compiling CUDA with other clang++ version.
-    _clangpp_candidates = ["clang++-10"]
-    for c in _clangpp_candidates:
-        if find_executable(c) is not None:
-            _clangpp_presence = find_executable(c)
-            return _clangpp_presence
-    return None
-
-
-def has_clangpp():
-    return get_clangpp() is not None
 
 
 def is_matrix_class(rhs):
@@ -319,8 +297,7 @@ def in_python_scope():
 def quadrants_scope(func):
     @functools.wraps(func)
     def wrapped(*args, **kwargs):
-        if not impl.is_python_backend():
-            assert in_quadrants_scope(), f"{func.__name__} cannot be called in Python-scope"
+        assert in_quadrants_scope(), f"{func.__name__} cannot be called in Python-scope"
         return func(*args, **kwargs)
 
     return wrapped
@@ -358,12 +335,10 @@ def get_traceback(stacklevel=1):
 
 
 def is_data_oriented(obj: Any) -> bool:
-    # Look up ``_data_oriented`` directly via ``__dict__`` on each class in the MRO, never through ``getattr``. Some
-    # third-party metaclasses (notably Pydantic's ``ModelMetaclass``) override ``__getattr__`` and recurse infinitely
-    # on missing attributes when probed for arbitrary names — ``getattr(type(obj), "_data_oriented", False)`` blows
-    # the stack on a Genesis ``RigidOptions`` instance. The MRO walk via ``__dict__`` skips any descriptor /
-    # ``__getattr__`` machinery; ``@qd.data_oriented`` always sets the flag directly on the decorated class so this
-    # finds it via ``cls.__dict__["_data_oriented"]`` without ever touching the metaclass attribute protocol.
+    """Check whether the object's class inherits the data-oriented marker.
+
+    Class dictionaries bypass metaclass attribute hooks, which can recurse indefinitely on Genesis's Pydantic objects.
+    """
     for klass in type(obj).__mro__:
         flag = klass.__dict__.get("_data_oriented")
         if flag is not None:
@@ -371,26 +346,23 @@ def is_data_oriented(obj: Any) -> bool:
     return False
 
 
-def wants_runtime_primitives(obj: Any) -> bool:
-    # True when ``obj`` is an instance of a class decorated ``@qd.data_oriented(template_primitives=False)``, meaning
-    # its primitive (int/float/bool) members should be lifted into runtime scalar kernel args rather than baked into
-    # the compiled kernel as compile-time constants. Uses the same metaclass-safe MRO ``__dict__`` walk as
-    # ``is_data_oriented`` (never ``getattr``). The flag stores the ``template_primitives`` value (True = bake, the
-    # default), so runtime-lifting is requested iff the nearest flag in the MRO is explicitly ``False``.
+def uses_template_primitives(obj: Any) -> bool:
+    """Return whether primitive members are treated as compile-time constants.
+
+    Check the nearest template_primitives flag, defaulting to True, using the metaclass-safe lookup of is_data_oriented.
+    """
     for klass in type(obj).__mro__:
         flag = klass.__dict__.get("_qd_template_primitives")
         if flag is not None:
-            return flag is False
-    return False
+            return flag is not False
+    return True
 
 
 def is_dataclass_instance(obj: Any) -> bool:
-    # Metaclass-safe replacement for ``dataclasses.is_dataclass(obj) and not isinstance(obj, type)``. The stdlib
-    # implementation calls ``hasattr(type(obj), '__dataclass_fields__')``, which delegates to the metaclass
-    # ``__getattr__`` for missing names. Pathological metaclasses (Pydantic's ``ModelMetaclass``) recurse infinitely
-    # on arbitrary attribute lookups and blow the stack. Walking the MRO and probing ``__dict__`` directly avoids
-    # any descriptor / ``__getattr__`` machinery, mirroring ``is_data_oriented`` above. Also folds in the
-    # ``not isinstance(obj, type)`` guard since callers always pair the two.
+    """Recognize a dataclass instance, excluding class objects.
+
+    Direct class-dictionary lookup avoids the metaclass recursion that dataclasses.is_dataclass can trigger.
+    """
     if isinstance(obj, type):
         return False
     for klass in type(obj).__mro__:

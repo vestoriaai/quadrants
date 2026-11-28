@@ -18,7 +18,7 @@ import numpy as np
 import pytest
 
 import quadrants as qd
-from tests import test_utils
+from tests.helpers import test_utils
 
 def _launch_validated(kernel, *args):
     """Launch under a validation-mode tape (dummy scalar loss, no adjoint eval)

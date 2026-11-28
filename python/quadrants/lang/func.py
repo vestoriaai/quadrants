@@ -5,7 +5,7 @@ from quadrants._lib.core.quadrants_python import (
     Function as FunctionCxx,
 )
 from quadrants._lib.core.quadrants_python import FunctionKey
-from quadrants.lang import _kernel_impl_dataclass, impl, ops
+from quadrants.lang import impl, ops
 from quadrants.lang._func_base import inline_cycle_guard
 from quadrants.lang.any_array import AnyArray
 from quadrants.lang.ast import (
@@ -20,6 +20,7 @@ from quadrants.lang.expr import Expr
 from quadrants.lang.matrix import MatrixType
 from quadrants.lang.struct import StructType
 from quadrants.types import (
+    Template,
     ndarray_type,
     primitive_types,
     template,
@@ -57,12 +58,14 @@ class Func(FuncBase):
 
     def __call__(self: "Func", *py_args, **kwargs) -> Any:
         runtime = impl.get_runtime()
-        if impl.is_python_backend():
-            return self.func(*py_args, **kwargs)
-        global_context = runtime._current_global_context
-        current_kernel = global_context.current_kernel if global_context is not None else None
+        kernel_compile_context = runtime._current_kernel_compile_context
+        current_kernel = kernel_compile_context.current_kernel if kernel_compile_context is not None else None
         py_args = self.fuse_args(
-            is_func=True, is_pyfunc=self.pyfunc, py_args=py_args, kwargs=kwargs, global_context=global_context  # type: ignore[arg-type]
+            is_func=True,
+            is_pyfunc=self.pyfunc,
+            py_args=py_args,
+            kwargs=kwargs,
+            kernel_compile_context=kernel_compile_context,  # type: ignore[arg-type]
         )
 
         if not impl.inside_kernel():
@@ -71,14 +74,14 @@ class Func(FuncBase):
             return self.func(*py_args)
 
         assert current_kernel is not None
-        assert global_context is not None
+        assert kernel_compile_context is not None
         if self.is_real_function:
             if current_kernel.autodiff_mode != _NONE:
                 raise QuadrantsSyntaxError("Real function in gradient kernels unsupported.")
-            instance_id, arg_features = self.mapper.lookup(impl.current_cfg().raise_on_templated_floats, py_args)
+            instance_id, arg_spec_sigs = self.mapper.lookup(impl.current_cfg().raise_on_templated_floats, py_args)
             key = FunctionKey(self.func.__name__, self.func_id, instance_id)
             if key.instance_id not in self.compiled:
-                self.do_compile(key=key, args=py_args, arg_features=arg_features)
+                self.do_compile(key=key, args=py_args, arg_spec_sigs=arg_spec_sigs)
             return self.func_call_rvalue(key=key, args=py_args)
         # A41/A44 (Family R): when this @qd.func is called from inside a real_func's
         # own body compilation, `current_kernel` still points at the OUTER kernel,
@@ -102,9 +105,6 @@ class Func(FuncBase):
                 is_real_function=self.is_real_function,
             )
 
-            struct_locals = _kernel_impl_dataclass.extract_struct_locals_from_context(ctx)
-
-            tree = _kernel_impl_dataclass.unpack_ast_struct_expressions(tree, struct_locals=struct_locals)
             ret = transform_tree(tree, ctx)
             if not self.is_real_function:
                 if self.return_type and ctx.returned != ReturnStatus.ReturnedValue:
@@ -119,7 +119,7 @@ class Func(FuncBase):
         dbg_info = _qd_core.DebugInfo(impl.get_runtime().get_current_src_info())
         for i, kernel_arg in enumerate(self.arg_metas):
             anno = kernel_arg.annotation
-            if not isinstance(anno, template):
+            if anno is not Template and type(anno) is not template:
                 if id(anno) in primitive_types.type_ids:
                     non_template_args.append(ops.cast(args[i], anno))
                 elif isinstance(anno, primitive_types.RefType):
@@ -154,14 +154,14 @@ class Func(FuncBase):
             return ret[0]
         return tuple(ret)
 
-    def do_compile(self, key: FunctionKey, args: tuple[Any, ...], arg_features: tuple[Any, ...]) -> None:
+    def do_compile(self, key: FunctionKey, args: tuple[Any, ...], arg_spec_sigs: tuple[Any, ...]) -> None:
         """
         only for real func
         """
         tree, ctx = self.get_tree_and_ctx(
             is_kernel=False,
             py_args=args,
-            arg_features=arg_features,
+            arg_spec_sigs=arg_spec_sigs,
             is_real_function=self.is_real_function,
         )
         fn = impl.get_runtime().prog.create_function(key)

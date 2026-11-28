@@ -43,6 +43,9 @@ struct RuntimeContext {
   int32_t *checkpoint_resume_point_ptr{nullptr};
   int32_t *checkpoint_yield_signal_ptr{nullptr};
 
+  // Use runtime accessors in LLVM code generation; Clang can insert explicit padding between these fields.
+  int32_t cpu_block_idx{0};
+
   // CPU block-tier ("virtual block") support: pointer to the barrier shared by the current
   // block's virtual threads. `cpu_block_parallel_for` (runtime.cpp) allocates one barrier per
   // block on its own stack, publishes it here before spawning the block's threads, and clears
