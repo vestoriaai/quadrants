@@ -1134,6 +1134,16 @@ LLVMCompiledKernel QuadrantsLLVMContext::link_compiled_tasks(std::vector<std::un
   // slower than optimized code (the body-local slot traffic alone measured ~3x
   // on the mujoqo humanoid solver kernels). Run the host optimization pipeline
   // once per linked kernel module (offline-cacheable, one-time cost).
+  // [cuda_bringup guard] CPU-2/CPU-3/CPU-7 pipeline is CPU-kernel-only: it
+  // runs the HOST optimization pipeline and force-sets the module triple to
+  // the host (x86_64). On non-CPU arches that corrupts the NVPTX kernel
+  // module (triple + datalayout mismatch -> "'sm_86' is not a recognized
+  // processor" + "64-bit code requested on a subtarget that doesn't support
+  // it" fatal at first launch). Gate on CPU arch; CUDA/other backends keep
+  // their own triple untouched.
+  if (!arch_is_cpu(arch_)) {
+    // non-CPU: skip the host pipeline entirely (triple stays per-arch)
+  } else
   {
     const int opt = std::getenv("QD_LLVM_OPT_LEVEL")
                         ? std::atoi(std::getenv("QD_LLVM_OPT_LEVEL"))
