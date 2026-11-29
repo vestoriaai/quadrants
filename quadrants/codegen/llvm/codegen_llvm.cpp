@@ -106,10 +106,17 @@ FunctionCreationGuard::~FunctionCreationGuard() {
       const std::string fname = body->getName().str();
       if (diag) {
         fprintf(diag, "verifyFunction failed in %s:\n%s\n", fname.c_str(), err_str.c_str());
+        // CPU-10 补充 22: the header goes through the FILE* stdio buffer while
+        // the module dump below goes through raw_fd_ostream's own buffer —
+        // without flushing here the QD_ASSERT abort at scope exit discards the
+        // header (observed: dumps whose first line is the module), leaving the
+        // actual verifier error lost.
+        std::fflush(diag);
         if (mb->module) {
           llvm::raw_fd_ostream mod_os(fileno(diag), /*shouldClose=*/false);
           mod_os << "---- full function ----\n";
           mb->module->print(mod_os, nullptr);
+          mod_os.flush();
         }
       }
       QD_ASSERT_INFO(false, "verifyFunction failed in {} (dump at /tmp/quadrants_verify_fail.log)", fname);
