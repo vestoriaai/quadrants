@@ -6,6 +6,7 @@
 
 #include "quadrants/program/adstack/cache.h"
 #include "quadrants/program/program.h"
+#include "quadrants/rhi/alloc_log_hook.h"  // P0 'N' 事件(见 set_ndarray_ptrs)
 
 namespace quadrants::lang {
 
@@ -58,7 +59,15 @@ LaunchContextBuilder::LaunchContextBuilder(CallableBase *kernel)
 }
 
 void LaunchContextBuilder::copy(const LaunchContextBuilder &other) {
-  QD_ASSERT(kernel_ == other.kernel_);
+  if (kernel_ != other.kernel_) {
+    // Diagnostic upgrade (perf/adstack-sizer S1a): `QD_ASSERT` logs and continues, so a cross-kernel
+    // copy proceeds and poisons `arg_buffer` / `array_ptrs` with another kernel's bindings. Print the
+    // two identities + arg-buffer sizes so the aliased pair is attributable from the log alone.
+    QD_ERROR(
+        "[s1a-diag] LaunchContextBuilder::copy kernel identity mismatch: this={} args_size={} other={} "
+        "args_size={} (proceeding; bindings below are CROSS-KERNEL)",
+        (const void *)kernel_, kernel_->args_size, (const void *)other.kernel_, other.kernel_->args_size);
+  }
   QD_ASSERT(array_runtime_sizes.empty());
   QD_ASSERT(device_allocation_type.empty());
   QD_ASSERT(array_ptrs.empty());
@@ -156,6 +165,19 @@ void LaunchContextBuilder::set_struct_arg(const std::vector<int> &arg_indices, T
 }
 
 void LaunchContextBuilder::set_ndarray_ptrs(int arg_id, uint64 data_ptr, uint64 grad_ptr) {
+  // P0 (perf/flush-revival) S1 对账扩展: 'N' 事件 = 本 launch 实际路由的 ndarray 指针对。
+  // 编码: addr=data_ptr, size 字段=grad_ptr, slot_id=arg_id。QD_PTR_LOG=1 且 Metal RHI 已在
+  // QD_ALLOC_LOG 门下注册钩子时生效(未注册 = no-op, 其他后端/未开门 = 零成本)。
+  // 用途: 与 A/D/S/F/R/V 事件同一 seq-时间流对账, 钉死"陈旧 device 指针值被哪个 launch
+  // 路由进 args"(宿主侧 stale 指针值审计, §五十二 挂账①)。
+  static const bool ptr_log = [] {
+    const char *v = std::getenv("QD_PTR_LOG");
+    return v != nullptr && std::string(v) == "1";
+  }();
+  if (ptr_log) {
+    quadrants::lang::qd_alloc_log_emit('N', (unsigned long long)data_ptr, (unsigned long long)grad_ptr,
+                                       (void *)(uintptr_t)arg_id);
+  }
   set_struct_arg(std::array{arg_id, TypeFactory::DATA_PTR_POS_IN_NDARRAY}, data_ptr);
   if (kernel_->nested_parameters[arg_id].needs_grad) {
     set_struct_arg(std::array{arg_id, TypeFactory::GRAD_PTR_POS_IN_NDARRAY}, grad_ptr);
@@ -174,7 +196,21 @@ void LaunchContextBuilder::set_host_accessible_ndarray_ptrs(int arg_id, uint64 d
   // stamping it into `array_ptrs` would just move the stale read to a harder-to-diagnose segfault.
   set_ndarray_ptrs(arg_id, data_ptr, grad_ptr);
   array_ptrs[{arg_id, TypeFactory::DATA_PTR_POS_IN_NDARRAY}] = reinterpret_cast<void *>(data_ptr);
-  if (kernel_->nested_parameters[arg_id].needs_grad) {
+  // A86 追踪五十一: 门控结果追踪 —— nested_parameters.needs_grad 为 False 时
+  // grad_ptr 不进 kernel 可见 args buffer(伴随写静默丢失)。
+  static const bool a86_trace2 = [] {
+    const char *env = std::getenv("QD_LAUNCH_TRACE");
+    return env != nullptr && std::string(env) == "1";
+  }();
+  const bool ng_meta = kernel_->nested_parameters[arg_id].needs_grad;
+  if (a86_trace2) {
+    const std::string kname = kernel_ != nullptr ? kernel_->name : "<null>";
+    if (kname.find("reverse_grad") != std::string::npos && grad_ptr != 0) {
+      fmt::print("  [cpp] host_rebind kernel={} arg_id={} ng_meta={} grad_ptr={:x} -> {}\n", kname, arg_id,
+                 ng_meta, (uint64)grad_ptr, ng_meta ? "written" : "DROPPED");
+    }
+  }
+  if (ng_meta) {
     array_ptrs[{arg_id, TypeFactory::GRAD_PTR_POS_IN_NDARRAY}] = reinterpret_cast<void *>(grad_ptr);
   }
 }
@@ -198,6 +234,12 @@ void LaunchContextBuilder::set_arg_int(int arg_id, int64 d) {
   QD_ASSERT_INFO(dt->is<PrimitiveType>(),
                  "Assigning scalar value to external (numpy) array argument is "
                  "not allowed.");
+
+  // §一百二十三 sizer2: mirror the value for the adstack diagnose snapshot / `SizeExpr::ArgScalar` replay.
+  // Only the signed integer widths the grammar admits are recorded.
+  if (dt->is_primitive(PrimitiveTypeID::i32) || dt->is_primitive(PrimitiveTypeID::i64)) {
+    scalar_int_args[arg_id] = d;
+  }
 
   if (dt->is_primitive(PrimitiveTypeID::i32)) {
     set_arg(arg_id, (int32)d);
@@ -378,6 +420,19 @@ void LaunchContextBuilder::set_arg_ndarray_with_grad(int arg_id, const Ndarray &
   intptr_t ptr_grad = arr_grad.get_device_allocation_ptr_as_int();
   QD_ASSERT_INFO(arr.shape.size() <= quadrants_max_num_indices,
                  "External array cannot have > {max_num_indices} indices");
+  // A86 追踪五十一: grad 指针绑定追踪(QD_LAUNCH_TRACE=1 门控)。排查 REV kernel
+  // 的自动伴随写入静默无效时, 对比 python 侧 companion id 与此处实际打包的指针。
+  static const bool a86_trace = [] {
+    const char *env = std::getenv("QD_LAUNCH_TRACE");
+    return env != nullptr && std::string(env) == "1";
+  }();
+  if (a86_trace) {
+    const std::string kname = kernel_ != nullptr ? kernel_->name : "<null>";
+    if (kname.find("reverse_grad") != std::string::npos) {
+      fmt::print("  [cpp] set_with_grad kernel={} arg_id={} primal={:x} grad={:x}\n", kname, arg_id,
+                 (uint64)ptr, (uint64)ptr_grad);
+    }
+  }
   set_arg_ndarray_impl(arg_id, ptr, arr.shape, ptr_grad);
 }
 

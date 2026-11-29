@@ -1,4 +1,5 @@
 #include "quadrants/codegen/spirv/kernel_compiler.h"
+#include "quadrants/util/vec_selective.h"
 
 #include "quadrants/ir/analysis.h"
 #include "quadrants/codegen/spirv/spirv_codegen.h"
@@ -24,6 +25,12 @@ KernelCompiler::CKDPtr KernelCompiler::compile(const CompileConfig &compile_conf
                                                const Kernel &kernel_def,
                                                IRNode &chi_ir) const {
   QD_TRACE("VK codegen for Quadrants kernel={}", kernel_def.name);
+  // perf/vec-selective (P2a): one scope for the whole SPIR-V/Metal codegen of
+  // this kernel (the transform phase ran under its own scope on this thread;
+  // this re-arms it for the emission below, which consults the same gate
+  // family - wide_vec_value_class_enabled / adstack slot sizing).
+  const vecsel::ScopedKernelGate vecsel_gate(kernel_def.name,
+                                             kernel_def.autodiff_mode == AutodiffMode::kReverse);
   KernelCodegen::Params params;
   params.qd_kernel_name = kernel_def.name;
   params.kernel = &kernel_def;

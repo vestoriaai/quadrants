@@ -408,6 +408,53 @@ void BinaryOpExpression::flatten(FlattenContext *ctx) {
   auto rhs_type = rhs.get_rvalue_type();
 
   if (binary_is_logical(type) && !is_tensor(lhs_type) && !is_tensor(rhs_type)) {
+    // perf/seg-grid-const (QD_SEG_GRID_CONST, default ON): constant-LHS scalar
+    // logical ops fold away the short-circuit alloca dance. The dominant
+    // producer is Python chained-comparison lowering: even a single `a < b`
+    // becomes `logical_and(True, cmp)` (ast_transformer build_Compare), and
+    // every `if`/`elif`/`while` condition in a kernel therefore lowered to
+    // [alloca; store lhs; if (load) { store rhs }; load] -- the "unknown
+    // wrapper" chain the codegen then emits per branch (~8 ops/thread/level).
+    // `True and X` / `False or X` return X's value with X still evaluated
+    // (identical to the alloca form, which stores X's bits when the constant
+    // LHS selects the short-circuit arm); `False and X` / `True or X` return
+    // the constant without flattening X (X was only ever flattened into the
+    // never-taken arm). Bit patterns are unchanged: the folded form hands the
+    // consumer the exact stmt value the alloca path would have loaded.
+    // QD_LOGIC_FOLD split off QD_SEG_GRID_CONST after a flaky CPU-side
+    // out-of-bounds store surfaced in the contact-release (nefc==0) reverse
+    // replay path (§一百一十九 incident): the fold is the only seg-grid-const
+    // change that takes effect on Arch::cpu, and the crash reproduced on CPU.
+    // Default 0 until the fold is exonerated or fixed; QD_SEG_GRID_CONST below
+    // (offload ArgLoad demote, metal/vulkan-only) stays default ON.
+    static const bool seg_grid_const = [] {
+      const char *env = std::getenv("QD_LOGIC_FOLD");
+      return env != nullptr && std::string(env) == "1";
+    }();
+    if (seg_grid_const && lhs_stmt->is<ConstStmt>()) {
+      const auto lhs_val = lhs_stmt->as<ConstStmt>()->val.val_i32;
+      const bool is_and = (type == BinaryOpType::logical_and);
+      if ((is_and && lhs_val != 0) || (!is_and && lhs_val == 0)) {
+        // Constant selects the RHS arm: result is the RHS value itself.
+        auto rhs_stmt = flatten_rvalue(rhs, ctx);
+        if (rhs_stmt->ret_type == ret_type) {
+          stmt = rhs_stmt;
+          stmt->ret_type = ret_type;
+          return;
+        }
+        // Type-mismatched RHS (non-u1 logical operand): keep the alloca form.
+      } else {
+        // Constant selects the LHS arm: RHS is never evaluated; the alloca
+        // path stores the constant and the conditional arm is dead. Emit the
+        // constant directly (re-typed to the logical result type).
+        auto const_stmt = lhs_stmt;
+        if (const_stmt->ret_type == ret_type) {
+          stmt = const_stmt;
+          stmt->ret_type = ret_type;
+          return;
+        }
+      }
+    }
     auto result = ctx->push_back<AllocaStmt>(ret_type, dbg_info);
     ctx->push_back<LocalStoreStmt>(result, lhs_stmt, lhs_stmt->dbg_info);
     auto cond = ctx->push_back<LocalLoadStmt>(result, dbg_info);
@@ -1033,7 +1080,7 @@ void AtomicOpExpression::type_check(const CompileConfig *config) {
     }
     // Cast `expected` to the destination element type so it matches what the codegen will load from memory.
     // LLVM `CreateAtomicCmpXchg` and SPIR-V `OpAtomicCompareExchange` both require the comparator to have the
-    // same width as the in-memory value; without this, a common call like `qd.atomic_cas(i64_field[None], 0, 1)`
+    // same width as the in-memory value; without this, a common call like `qd.atomic_cas(i64_field[()], 0, 1)`
     // would leave `expected` at the i32 default and produce invalid IR. Mirrors how `val` gets widened later in
     // `irpass::type_check::type_check_store`, which doesn't see `expected`.
     if (expected_dtype != ret_element_type) {

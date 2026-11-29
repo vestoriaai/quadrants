@@ -66,8 +66,17 @@ class TaskCodegen : public IRVisitor {
 
   void visit(OffloadedStmt *) override;
   void visit(Block *stmt) override;
+  // A1 (mujocoqd/compiler-line): real_func calls lower to FuncCallStmt, which the SPIR-V
+  // backend does not implement (cpu/llvm does). Without this override the permissive
+  // visitor skips the call silently and the result use dies with a confusing
+  // `query_value: Value "tmp" does not yet exist` runtime error.
+  void visit(FuncCallStmt *stmt) override;
   void visit(PrintStmt *stmt) override;
   void visit(ConstStmt *const_stmt) override;
+  // perf/spirv-vector: whole-tensor construct of the scalarize vec-exempt class
+  // (1-D Tensor[3|4] x f32) -> OpCompositeConstruct of the vector value. Scalarize
+  // lowers every MatrixInit when the exempt envs are off, so this only fires env-on.
+  void visit(MatrixInitStmt *stmt) override;
   void visit(AllocaStmt *alloca) override;
   void visit(MatrixPtrStmt *stmt) override;
   void visit(LocalLoadStmt *stmt) override;
@@ -106,6 +115,86 @@ class TaskCodegen : public IRVisitor {
   void visit(AdStackAccAdjointStmt *stmt) override;
 
  private:
+  // ---- C2: SPIR-V inner-loop vectorization (SIMD-within-thread) ----
+  // See the long comment above `TaskCodegen::vec_analyze` in spirv_codegen.cpp
+  // for the design and the safety rules.
+  struct VecMemGroup {
+    // Exactly one of load/store is set; `ptr` is the shared ExternalPtrStmt.
+    GlobalLoadStmt *load{nullptr};
+    GlobalStoreStmt *store{nullptr};
+    ExternalPtrStmt *ptr{nullptr};
+    int coeff{0};  // element-unit coefficient of the loop var: 1 = stride-1 contiguous, 0 = loop-invariant
+    int arg_id{-1};
+  };
+  struct VecReduction {
+    AllocaStmt *alloca_stmt{nullptr};
+    LocalLoadStmt *load{nullptr};
+    BinaryOpStmt *op{nullptr};
+    LocalStoreStmt *store{nullptr};
+    BinaryOpType binop{};
+    bool load_is_lhs{true};
+    // Fast path: the accumulated operand is a pure add/mul DAG over loads
+    // (no neg / sub / constant factors). Such chains survive Apple's MSL
+    // fast-math reassociation bitwise (verified on the physics shapes), so
+    // they can use cheap static lane extraction. Everything else takes the
+    // order-barrier path (inner runtime-bound lane loop).
+    bool fast{false};
+  };
+  // One reassociated reduction (opt-in `reassociate` flag): the k=4
+  // partial-sum phis carried through the C2 vector main loop. acc[0] seeds
+  // from the pre-loop accumulator (the prologue left it in the alloca);
+  // acc[1..3] seed from the op identity (+0.0, or 1.0 for mul). `next` holds
+  // the per-iteration lane updates, wired as the phis' backedge at the
+  // continue block. The in-loop alloca store is dropped; at loop exit acc[0]
+  // is parked in the alloca so the scalar remainder keeps chaining onto
+  // partial sum 0 (probe-exact order: prologue -> lane 0 -> tail), and the
+  // tree merge ((t + acc1) + (acc2 + acc3), multiplicative for mul) runs
+  // after the remainder in try_emit_vectorized_range_for.
+  struct VecReassoc {
+    AllocaStmt *alloca_stmt{nullptr};
+    BinaryOpType binop{};
+    spirv::PhiValue acc[4];
+    spirv::Value next[4];
+  };
+  enum class VecRole {
+    ScalarCompute,     // emit via the normal visitor (accept)
+    VectorCompute,     // lane-wise vector Binary/Unary op
+    VecLoad,           // stride-1 global load -> float4 load
+    ScalarMemLoad,     // loop-invariant global load -> scalar load (hoisted)
+    VecStore,          // stride-1 global store -> float4 store
+    ReductionLoad,     // scalar load of a carried reduction accumulator
+    ReductionOp,       // accumulate op (combined at the store)
+    ReductionStore,    // sequential 4-lane update of the scalar accumulator
+    ShadowStore,       // non-carried local store -> lane env value
+    ShadowLoad,        // non-carried local load -> lane env value
+    Inert,             // ExternalPtr / ArgLoad / shape / affine DAG node: no direct emission
+  };
+
+  bool spirv_vectorize_enabled() const;
+  bool vec_reassociate_enabled() const;
+  bool vec_rea_qualifies(const VecReduction &r) const;
+  bool try_emit_vectorized_range_for(RangeForStmt *for_stmt);
+  bool vec_analyze(RangeForStmt *for_stmt, std::vector<VecMemGroup> *groups, std::vector<VecReduction> *reductions,
+                   std::unordered_map<const Stmt *, VecRole> *roles, std::string *reject_reason) const;
+  bool vec_affine_coeff(const Stmt *stmt, const RangeForStmt *loop, int64_t *coeff) const;
+  bool vec_emit_affine(const Stmt *stmt, const RangeForStmt *loop, spirv::Value subst_j, spirv::Value *out);
+  bool vec_emit_linear_elem(ExternalPtrStmt *ep, const RangeForStmt *loop, spirv::Value subst_j, spirv::Value *out);
+  void vec_emit_scalar_range_loop(spirv::Value begin_val, spirv::Value end_val, RangeForStmt *for_stmt,
+                                  Block *body, spirv::Value *loop_var_out);
+  void vec_emit_vector_loop(const RangeForStmt *for_stmt, Block *body, const std::vector<VecMemGroup> &groups,
+                            const std::vector<VecReduction> &reductions,
+                            const std::unordered_map<const Stmt *, VecRole> &roles, spirv::Value e_val,
+                            spirv::Value start,
+                            spirv::Value n_vec, const std::unordered_map<ExternalPtrStmt *, spirv::Value> &g0_vec,
+                            const std::unordered_map<ExternalPtrStmt *, spirv::Value> &base_b0,
+                            const std::unordered_map<int, spirv::Value> &base_u64_by_arg,
+                            const std::unordered_map<int, spirv::Value> &scalar_base_by_arg,
+                            std::vector<std::pair<AllocaStmt *, std::pair<spirv::Value, bool>>> *spills,
+                            std::vector<VecReassoc> *reassoc);
+  // Re-entrancy guard: the plain visitors reused during vector emission must
+  // not recurse back into try_emit_vectorized_range_for.
+  bool for_stmt_guard_{false};
+
   void emit_headers();
   void generate_serial_kernel(OffloadedStmt *stmt);
   void gen_array_range(Stmt *stmt);
@@ -115,6 +204,8 @@ class TaskCodegen : public IRVisitor {
   spirv::Value load_buffer(const Stmt *ptr, DataType dt, bool is_volatile = false);
   void store_buffer(const Stmt *ptr, spirv::Value val);
   spirv::Value get_buffer_value(BufferInfo buffer, DataType dt);
+  // perf/spirv-vector: SType-keyed overload (vector element-type views of existing buffers).
+  spirv::Value get_buffer_value(BufferInfo buffer, const spirv::SType &type);
   spirv::Value make_pointer(size_t offset);
   void compile_args_struct();
   void compile_ret_struct();
@@ -239,6 +330,17 @@ class TaskCodegen : public IRVisitor {
     // host launcher's no-size_expr path publishes the same layout the codegen assumed.
     uint32_t offset_in_elems_compile_time{0};
     spirv::SType elem_type;
+    // perf/spirv-vector (+ perf/metal-slotw): whole-tensor slots (the QD_VECTOR_ADSTACK class).
+    // `elem_type` is the VALUE type - OpTypeVector (vec3/vec4 of f32) for widths <=4, or a
+    // chunked struct of <=4-lane vectors for wider values (Vulkan forbids >4-lane
+    // OpTypeVector); heap storage goes through the padded vec4 view (see
+    // `get_ad_stack_heap_buffer_vec4`), one granule per chunk, and `value_width` is the unpadded
+    // TENSOR lane count for the pad-at-push / narrow-at-load shuffles and the chunk layout.
+    // `slot_width_elems` is the padded f32-element count per heap half-slot (4 for n<=4,
+    // 4*ceil(n/4) for wider values) mirrored into the metadata publishers' stride advance.
+    bool is_vector_slot{false};
+    uint32_t value_width{0};
+    uint32_t slot_width_elems{1};
     // Per-alloca cached loads from the AdStackMetadata buffer (offset, max_size, and the derived
     // `adjoint_offset = offset + max_size`). Lazily emitted on the first push/load_top/load_top_adj
     // visitor for this alloca, reused for every subsequent site.
@@ -252,7 +354,7 @@ class TaskCodegen : public IRVisitor {
   // `size_expr` trees and publishes them into the `AdStackMetadata` buffer; the shader reads the
   // per-dispatch values from the metadata buffer rather than using these immediates directly. The
   // compile-time values are still mirrored into `task_attribs.ad_stack.*` so the offline-cache-hit
-  // path with no symbolic bound captured reproduces the pre-PR shader layout.
+  // path with no symbolic bound captured uses the compile-time shader layout.
   uint32_t ad_stack_heap_per_thread_stride_float_{0};
   uint32_t ad_stack_heap_per_thread_stride_int_{0};
   // Total number of `AdStackAllocaStmt` the body will visit, pre-computed by the same scan that builds the heap
@@ -277,6 +379,11 @@ class TaskCodegen : public IRVisitor {
   // task so the `OpLoad` falls inside the dispatch body rather than the function header.
   spirv::Value ad_stack_heap_buffer_float_;
   spirv::Value ad_stack_heap_buffer_int_;
+  // perf/spirv-vector: second, vec4-typed view of the SAME `BufferType::AdStackHeapFloat` allocation,
+  // bound at its own descriptor/binding and `Aliased`-decorated by `get_buffer_value`'s type-punning
+  // machinery once both views exist. Vector slots live at 16B-aligned heap indices; scalar f32 slots
+  // keep the original f32 view untouched.
+  spirv::Value ad_stack_heap_buffer_vec4_;
   // No SSA cache for the per-thread heap base: the heap base is `row_id_var * stride`, where `row_id_var` is a
   // Function-scope OpVariable load. Per-call-site OpLoad yields a fresh SSA in the call site's basic block, so a single
   // cached SSA cannot be reused across sibling blocks of the LCA without violating SPIR-V section 2.16 dominance.
@@ -351,6 +458,19 @@ class TaskCodegen : public IRVisitor {
   spirv::Value get_ad_stack_heap_buffer_float();
   spirv::Value get_ad_stack_heap_thread_base_float();
   spirv::Value ad_stack_heap_float_ptr(spirv::Value slot_offset, spirv::Value count);
+  // perf/spirv-vector: vec4-granular view of the float heap for whole-tensor adstack slots. The
+  // `slot_offset`/`count` arithmetic stays in f32-elem units (the metadata contract is unchanged);
+  // the final index is shifted down by 2 to address vec4 elements. Both operands must be multiples
+  // of 4: per-thread stride and slot offsets are, by construction (vector slots advance 4 elems and
+  // scalar f32 slots are addressed through the separate f32 view only).
+  spirv::Value get_ad_stack_heap_buffer_vec4();
+  // perf/metal-slotw: `slot_width_elems` is the slot's f32-elem width (4 for n<=4 slots,
+  // 4*ceil(n/4) for wide slots) and `extra_elem_offset` a constant 4-multiple addressing an
+  // individual vec4 granule within a multi-granule (wide) slot.
+  spirv::Value ad_stack_heap_vec4_ptr(spirv::Value slot_offset_in_f32_elems,
+                                      spirv::Value slot_count,
+                                      uint32_t slot_width_elems,
+                                      uint32_t extra_elem_offset = 0);
   // Same accessors for the int-typed heap buffer (backs i32 and u1 adstacks).
   spirv::Value get_ad_stack_heap_buffer_int();
   spirv::Value get_ad_stack_heap_thread_base_int();
@@ -363,6 +483,51 @@ class TaskCodegen : public IRVisitor {
   spirv::Value get_ad_stack_metadata_stride_int();
   void preload_ad_stack_metadata_strides();
   void ensure_ad_stack_metadata_loaded(AdStackSpirv &info);
+  // perf/adstack-meta-lift (QD_ADSTACK_META_LIFT, default ON): for every AdStackAllocaStmt that
+  // lives inside at least one IR loop, emit its `(offset, max_size)` metadata load pair at the
+  // preheader of the alloca's OUTERMOST enclosing loop instead of at the alloca's IR position, so
+  // `visit(AdStackAllocaStmt)` reuses the preheader-cached SSA ids. In reverse-grad kernels the
+  // guard-replay loops carry the alloca sites in their bodies, and the AdStackMetadata buffer
+  // keeps the metal blanket-volatile decoration (MoltenVK LICM workaround, see `load_buffer`'s A5
+  // note) - so every loop iteration re-reads device memory for values that are constant for the
+  // whole dispatch. House profile (docs ledger §一百一十六): kinematics_tree reverse spends ~12%
+  // of its 3.34ms/cycle on exactly these constant-index volatile reloads (2240 loads / world /
+  // launch). Safety: the metadata buffer is immutable during the main kernel - host-published per
+  // launch (`publish_adstack_metadata` / copy_h2d) and the only device-side writer is the
+  // on-device sizer shader, which runs on its own `submit_synced` cmdlist before the main kernel
+  // is recorded (runtime/gfx/adstack_sizer_launch.cpp). Lifting changes only the load count,
+  // never the loaded values: numerics stay bitwise identical, and QD_ADSTACK_META_LIFT=0 restores
+  // site-local emission bit-for-bit (env is in both cache-key fingerprints, see
+  // get_codegen_env_fingerprint / CODEGEN_ENV_VARS).
+  //
+  // Root allocas (no IR loop ancestor) are deliberately NOT lifted: their site-local loads
+  // already execute once per thread (the codegen grid-stride wrapper iterates ~once per thread),
+  // so lifting buys nothing and only extends live ranges - an unconditional entry lift measured
+  // +33% ktime on next_activation reverse (282 root metadata words all live from entry ->
+  // register-pressure spills), offsetting the kinematics win. Preheader bucketing keeps each
+  // loop's metadata live only across that loop.
+  void preload_ad_stack_metadata_entries();
+  // Emit the lifted metadata loads bucketed under `loop_stmt` (an IR loop statement whose body
+  // contains the bucket's allocas). Called from the loop statement visitors
+  // (`visit(RangeForStmt)` / `visit(WhileStmt)`) at visitor entry - the current insertion point is
+  // then the loop's preheader, which dominates the whole loop.
+  void emit_ad_stack_meta_lift_bucket(const Stmt *loop_stmt);
+  struct AdStackMetaLiftVals {
+    // SPIR-V ids of the emitted loads; `offset_val.id == 0` marks "bucket never emitted" (loop
+    // container the scan descended into but codegen never visits) - `visit(AdStackAllocaStmt)`
+    // then falls back to site-local emission.
+    spirv::Value offset_val;
+    spirv::Value max_size_val;
+    spirv::Value adjoint_offset_val;
+    // stack_id the pre-scan assigned (IR pre-order over the visitor-accepted type set). The
+    // visitor cross-checks it against its own id; drift -> site-local fallback. The metadata
+    // buffer index (2 + 2*stack_id) derived from the scan id is always in bounds because the
+    // scan-accepted set is a subset of the visitor-accepted set.
+    uint32_t scan_stack_id{0};
+  };
+  std::unordered_map<const Stmt *, AdStackMetaLiftVals> ad_stack_meta_lift_vals_;
+  std::unordered_map<const Stmt *, std::vector<const AdStackAllocaStmt *>> ad_stack_meta_lift_buckets_;
+  bool ad_stack_meta_lift_enabled_{false};
   // Lazy-allocate the per-task overflow-signal accumulator at the function entry block. See the member
   // doc on `any_overflow_signal_var_` for the design rationale.
   spirv::Value ensure_any_overflow_signal_var();
@@ -372,6 +537,11 @@ class TaskCodegen : public IRVisitor {
   // Routes to the correct backing-typed pointer (`*f32` for `heap_float`, `*i32` for `heap_int`) based on
   // `info.heap_kind`. See comment on the implementation for the bool<->i32 conversion contract.
   spirv::Value ad_stack_slot_ptr(AdStackSpirv &info, spirv::Value idx, bool primal);
+  // perf/metal-slotw: ptr<vec4> of one granule of a wide (multi-granule) vector slot.
+  spirv::Value ad_stack_slot_granule_ptr(AdStackSpirv &info, spirv::Value idx, bool primal, uint32_t granule);
+  // Update the per-thread adstack overflow-signal accumulator at a push site (shared by the
+  // single-granule and wide push paths).
+  void emit_adstack_push_overflow_update(const AdStackSpirv &info, spirv::Value count, spirv::Value max_val);
   spirv::SType ad_stack_backing_type(const AdStackSpirv &info) const;
   // OpAccessChain pointer to element `stack_id` of the shared Function-scope count array. Lazily allocates
   // `ad_stack_count_array_var_` on first call (sized at `num_ad_stacks_` from the pre-pass scan). Returned

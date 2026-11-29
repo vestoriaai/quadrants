@@ -1,3 +1,4 @@
+#include <cstdarg>
 #include "quadrants/runtime/llvm/llvm_runtime_executor.h"
 #include "quadrants/program/adstack_size_expr_eval.h"
 
@@ -20,6 +21,29 @@
 #include "quadrants/rhi/llvm/device_memory_pool.h"
 #include "quadrants/program/program_impl.h"
 #include "quadrants/program/program.h"
+#include "quadrants/program/py_print_buffer.h"
+
+
+// A53: kernel printf used to be routed to unbuffered stderr (A21: keep the
+// "printf then abort" diagnostics message alive). That broke the upstream
+// print contract: tests capture *stdout* (capfd .out) and taichi semantics
+// route kernel prints through the PythonPrintBuffer to qd.sync(). Route via
+// py_cout instead: enabled -> buffer (PyQuadrants.sync() flushes it to the
+// real fd), disabled -> std::cout (flushed at synchronize_and_assert). The
+// A21 abort case is covered by flushing the buffer inside assert_failed_host
+// before the error log.
+static void kernel_printf_via_pybuf(const char *fmt, ...) {
+  va_list ap;
+  va_start(ap, fmt);
+  char stackbuf[4096];
+  int n = std::vsnprintf(stackbuf, sizeof(stackbuf), fmt, ap);
+  va_end(ap);
+  if (n <= 0)
+    return;
+  if (n >= (int)sizeof(stackbuf))
+    n = (int)sizeof(stackbuf) - 1;
+  quadrants::py_cout << std::string_view(stackbuf, (std::size_t)n);
+}
 
 #if defined(QD_WITH_CUDA)
 #include "quadrants/rhi/cuda/cuda_context.h"
@@ -30,11 +54,36 @@
 #include "quadrants/rhi/amdgpu/amdgpu_device.h"
 #if defined(QD_WITH_AMDGPU)
 #include "quadrants/rhi/amdgpu/amdgpu_context.h"
+
+// A53: see kernel_printf_via_pybuf above.
+static void kernel_printf_via_pybuf(const char *fmt, ...) {
+  va_list ap;
+  va_start(ap, fmt);
+  char stackbuf[4096];
+  int n = std::vsnprintf(stackbuf, sizeof(stackbuf), fmt, ap);
+  va_end(ap);
+  if (n <= 0)
+    return;
+  if (n >= (int)sizeof(stackbuf))
+    n = (int)sizeof(stackbuf) - 1;
+  quadrants::py_cout << std::string_view(stackbuf, (std::size_t)n);
+}
 #endif
 
 namespace quadrants::lang {
 namespace {
 void assert_failed_host(const char *msg) {
+  // A53/A21: kernel prints now land in py_cout (buffered when a wrapped
+  // stdout was detected) -- flush the buffer to stderr before the error log
+  // so a "printf then abort" diagnostic is never lost to the buffer.
+  try {
+    auto pending = quadrants::py_cout.pop_content();
+    if (!pending.empty()) {
+      std::fwrite(pending.data(), 1, pending.size(), stderr);
+      std::fflush(stderr);
+    }
+  } catch (...) {
+  }
   QD_ERROR("Assertion failure: {}", msg);
 }
 
@@ -617,8 +666,8 @@ void LlvmRuntimeExecutor::finalize() {
     // MiB at context construction) would otherwise keep up to that many bytes of freed pages cached, which shows up to
     // other co-tenant processes on the same device as memory still in use. Aligning post-`qd.reset()` driver-visible
     // free VRAM with the user-facing contract that `qd.reset()` releases everything Quadrants allocated materially
-    // reduces multi-process `HSA_STATUS_ERROR_OUT_OF_RESOURCES` failures across `pytest-xdist` workers (see
-    // perso_hugh/doc/amdgpu_test_suite_oom_followup.md). No-op on devices without mempool support.
+    // reduces multi-process `HSA_STATUS_ERROR_OUT_OF_RESOURCES` failures across `pytest-xdist` workers. No-op on
+    // devices without mempool support.
 #if defined(QD_WITH_CUDA)
     if (config_.arch == Arch::cuda) {
       CUDAContext::get_instance().trim_default_mem_pool();
@@ -774,7 +823,7 @@ void LlvmRuntimeExecutor::materialize_runtime(KernelProfilerBase *profiler, uint
   auto *host_memory_pool = &HostMemoryPool::get_instance();
   runtime_jit->call<void *, void *, std::size_t, void *, int, void *, void *, void *, void *>(
       "runtime_initialize", *result_buffer_ptr, host_memory_pool, runtime_objects_prealloc_size,
-      runtime_objects_prealloc_buffer, num_rand_states, (void *)&host_allocate_aligned, (void *)std::printf,
+      runtime_objects_prealloc_buffer, num_rand_states, (void *)&host_allocate_aligned, (void *)&kernel_printf_via_pybuf,
       (void *)std::vsnprintf, external_rand_states_buffer);
 
   QD_TRACE("LLVMRuntime initialized (excluding `root`)");
@@ -792,12 +841,7 @@ void LlvmRuntimeExecutor::materialize_runtime(KernelProfilerBase *profiler, uint
   if (config_.arch == Arch::cuda || config_.arch == Arch::amdgpu) {
     // Parallel rand-state init on the GPU. Both CUDA and AMDGPU launch one thread per state via
     // `runtime_initialize_rand_states_cuda` (the function uses generic GPU intrinsics — `block_dim()`, `block_idx()`,
-    // `thread_idx()` — so the same kernel works on both backends despite the historical name). Previously AMDGPU fell
-    // through to `runtime_initialize_rand_states_serial`, which initialised every state sequentially from a single GPU
-    // lane: at the default config that is `saturating_grid_dim * max_block_dim` states (~20M on a typical GPU),
-    // spending ~4 s on the device for every `qd.init()`. Because the runtime dispatch is async on the default stream,
-    // that ~4 s was paid by whatever first user kernel waited behind it in `qd.sync()`, surfacing as a ~4 s
-    // first-launch penalty per `qd.init`.
+    // `thread_idx()` - so the same kernel works on both backends).
     QD_TRACE("Initializing {} random states (parallel GPU)", num_rand_states);
     runtime_jit->launch<void *, int>("runtime_initialize_rand_states_cuda", config_.saturating_grid_dim,
                                      config_.max_block_dim, 0, llvm_runtime_, starting_rand_state);
@@ -899,7 +943,7 @@ LLVMRuntime *LlvmRuntimeExecutor::get_llvm_runtime() {
 
 void LlvmRuntimeExecutor::init_runtime_jit_module(std::unique_ptr<llvm::Module> module) {
   llvm_context_->init_runtime_module(module.get());
-  runtime_jit_module_ = create_jit_module(std::move(module));
+  runtime_jit_module_ = jit_session_->add_module(std::move(module), 0, /*cache=*/true);
 }
 
 }  // namespace quadrants::lang

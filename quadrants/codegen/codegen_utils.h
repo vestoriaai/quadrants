@@ -1,11 +1,68 @@
 #pragma once
+#include <cstdlib>
+#include <string>
+
 #include "quadrants/program/program.h"
 #include "quadrants/util/lang_util.h"
+#include "quadrants/util/vec_selective.h"
 
 namespace quadrants::lang {
 
 inline bool codegen_vector_type(const CompileConfig &config) {
   return !(config.real_matrix_scalarize || config.force_scalarize_matrix);
+}
+
+// V1 vector passthrough (perf/adj-vector-native stage-1): when
+// QD_SCALARIZE_VEC_EXEMPT=1, 1-D TensorType[3|4] x f32 values are typed as
+// LLVM vectors in codegen even though the scalarize pass ran (the exempt
+// class survives it un-split). Must match the exempt predicate in
+// transforms/scalarize.cpp. CPU-only: SPIR-V has no TensorType value path.
+inline bool scalarize_vec_exempt_enabled() {
+  static const bool enabled = [] {
+    const char *env = std::getenv("QD_SCALARIZE_VEC_EXEMPT");
+    return env != nullptr && std::string(env) == "1";
+  }();
+  // M1 tensor-native form (QD_TN_NATIVE): listed kernels' reverse compiles arm
+  // the exempt value class with the global env unset (per-call bit, outside
+  // the static-once lambda). Must track vec_exempt_enabled() in
+  // transforms/scalarize.cpp exactly.
+  const bool armed = enabled || vecsel::tn_native_for_current_kernel();
+  // perf/vec-selective (P2a): per-kernel suppression, must track
+  // vec_exempt_enabled() in transforms/scalarize.cpp exactly.
+  return armed && !vecsel::suppressed_for_current_kernel();
+}
+
+// Exempt-window widening (perf/exempt-widen): inclusive [3, MAXW] instead of
+// the enumerated {3, 4}. QD_VEC_EXEMPT_MAXW (default 4 - bit-compatible with
+// the historical window; 10 admits the f32[6] / f32[10] spatial-vector shapes
+// on CPU arms) widens the LLVM vector typing; llvm_context `get_data_type`
+// pow2-pads any width (CPU-10), so <8>/<16> (and wider) need no new typing
+// code. Must match the window in transforms/scalarize.cpp
+// (`exempt_window_max_width`) and ir/statements.h
+// (`is_vector_adstack_slot_dtype`).
+inline int codegen_vec_exempt_max_width() {
+  static const int max_w = [] {
+    const char *env = std::getenv("QD_VEC_EXEMPT_MAXW");
+    if (env == nullptr)
+      return 4;
+    int v = std::atoi(env);
+    return v >= 3 ? v : 4;
+  }();
+  // M2 tn-native lift (see exempt_window_max_width in transforms/scalarize.cpp
+  // - must track it exactly): a tn-armed kernel's compile covers the
+  // spatial-vector width 6 without the global env.
+  const int lift = vecsel::tn_native_exempt_width_lift();
+  return lift > max_w ? lift : max_w;
+}
+
+inline bool codegen_vec_exempt_value_type(const CompileConfig &config, const Type *dt) {
+  if (!scalarize_vec_exempt_enabled() || !arch_is_cpu(config.arch))
+    return false;
+  const auto *tensor = dt->cast<TensorType>();
+  if (tensor == nullptr || tensor->get_shape().size() != 1)
+    return false;
+  const int n = tensor->get_num_elements();
+  return n >= 3 && n <= codegen_vec_exempt_max_width() && tensor->get_element_type() == PrimitiveType::f32;
 }
 
 // Parses a C-style printf format string specifier into its constituent parts.

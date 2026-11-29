@@ -1,5 +1,6 @@
 #include "quadrants/ir/ir.h"
 #include "quadrants/ir/transforms.h"
+#include "quadrants/util/vec_selective.h"
 #include "quadrants/ir/analysis.h"
 #include "quadrants/ir/pass.h"
 #include "quadrants/ir/visitors.h"
@@ -9,6 +10,7 @@
 #include "quadrants/program/kernel.h"
 #include "quadrants/util/lang_util.h"
 #include "quadrants/codegen/ir_dump.h"
+#include "quadrants/transforms/adstack_lse.h"
 #include <fstream>
 
 namespace quadrants::lang {
@@ -23,6 +25,12 @@ void compile_to_offloads(IRNode *ir,
                          bool ad_use_stack,
                          bool start_from_ast) {
   QD_AUTO_PROF;
+
+  // perf/vec-selective (P2a): announce the kernel being compiled for the whole
+  // transform phase (make_adjoint SSA + scalarize exempt family gate on this
+  // thread). Deterministic in the kernel name; QD_VEC_SELECTIVE=0 inert.
+  const vecsel::ScopedKernelGate vecsel_gate(kernel->get_name(),
+                                             autodiff_mode == AutodiffMode::kReverse);
 
   auto print = make_pass_printer(verbose, config.print_ir_dbg_info, kernel->get_name(), ir);
   print("Initial IR");
@@ -84,10 +92,12 @@ void compile_to_offloads(IRNode *ir,
   }
 
   // Removes MatrixOfMatrixPtrStmt & MatrixOfGlobalPtrStmt
-  irpass::lower_matrix_ptr(ir, config.force_scalarize_matrix);
+  irpass::lower_matrix_ptr(ir, config.force_scalarize_matrix, arch_is_cpu(config.arch));
 
   if (config.force_scalarize_matrix) {
     irpass::scalarize(ir, false /*half2_optimization_enabled*/);
+    // audit right at the ownership-sensitive transform (ledger A37)
+    irpass::analysis::verify_if_debug(ir, config);
     irpass::die(ir);
   }
 
@@ -113,16 +123,25 @@ void compile_to_offloads(IRNode *ir,
     irpass::differentiation_validation_check(ir, config, kernel->get_name());
     irpass::analysis::verify_if_debug(ir, config);
   }
+  if (autodiff_mode == AutodiffMode::kCheckAutodiffValid) {
+    // A63: static GDAR scan for ndarray arguments. Runs with or without debug:
+    // the scan is compile-time only (QD_WARN diagnostics) and must not inherit
+    // the debug-mode bounds-check side effects of the check-bit branch above.
+    irpass::gdar_static_scan(ir, kernel->get_name());
+  }
 
   if (autodiff_mode == AutodiffMode::kReverse || autodiff_mode == AutodiffMode::kForward) {
     // Remove local atomics here so that we don't have to handle their gradients
     irpass::demote_atomics(ir, config);
 
     irpass::full_simplify(ir, config, {false, /*autodiff_enabled*/ true, kernel->get_name(), verbose, "pre_autodiff"});
+    dump_ir("a3_pre_autodiff");
     irpass::auto_diff(ir, config, autodiff_mode, ad_use_stack);
+    dump_ir("a4_after_autodiff");
     // TODO: Be carefull with the full_simplify when do high-order autodiff
     irpass::full_simplify(ir, config,
                           {false, /*autodiff_enabled*/ false, kernel->get_name(), verbose, "post_autodiff"});
+    dump_ir("a5_post_autodiff");
     irpass::analysis::verify_if_debug(ir, config);
   }
 
@@ -130,6 +149,7 @@ void compile_to_offloads(IRNode *ir,
     irpass::check_out_of_bound(ir, config, {kernel->get_name()});
     irpass::analysis::verify_if_debug(ir, config);
   }
+  dump_ir("a6_out_of_bound");
 
   // Merge a global's separate read/write GlobalPtrStmts (same address) into one shared, activate=true pointer BEFORE
   // this first flag_access, so flag_access cannot stamp a read-only (activate=false) copy that the CSE eliminability
@@ -141,12 +161,15 @@ void compile_to_offloads(IRNode *ir,
   // compile regression for no extra benefit).
   irpass::merge_global_ptrs(ir);
   irpass::analysis::verify_if_debug(ir, config);
+  dump_ir("a7_merge_global_ptrs");
 
   irpass::flag_access(ir);
   irpass::analysis::verify_if_debug(ir, config);
+  dump_ir("a8_flag_access");
 
   irpass::full_simplify(ir, config, {false, /*autodiff_enabled*/ false, kernel->get_name(), verbose, "simplify_II"});
   irpass::analysis::verify_if_debug(ir, config);
+  dump_ir("a9_simplify2");
 
   irpass::offload(ir, config);
   irpass::analysis::verify_if_debug(ir, config);
@@ -184,6 +207,42 @@ void compile_to_offloads(IRNode *ir,
     irpass::determine_ad_stack_size(ir, config);
     print("Autodiff stack size determined");
   }
+
+
+  // CPU block-tier ("virtual block") contract validation. Deliberately at the end of
+  // `compile_to_offloads`, which runs on the main compile thread: `KernelCodeGen::compile_kernel_to_module`
+  // clones each offloaded task onto a compilation worker (`ParallelExecutor`) and re-runs
+  // `offload_to_executable` there per task, and an exception escaping a worker thread aborts
+  // the process instead of surfacing as a Python compile error (`QD_ERROR` throws a
+  // `std::string`, which only translates on the main thread). Misused block-tier ops must
+  // therefore be rejected here, where the error propagates cleanly. codegen_cpu.cpp carries a
+  // mirrored last-resort guard.
+  if (arch_is_cpu(config.arch)) {
+    if (auto *root = ir->cast<Block>()) {
+      for (auto &s : root->statements) {
+        if (auto *offloaded = s->cast<OffloadedStmt>(); offloaded && offloaded->uses_block_tier_ops()) {
+          using Type = OffloadedStmt::TaskType;
+          if (offloaded->task_type != Type::range_for) {
+            QD_ERROR(
+                "CPU block-tier ops (qd.simt.block.SharedArray / block.sync / block.mem_fence) require a top-level "
+                "`for` annotated with qd.loop_config(block_dim=N); this loop is a {}",
+                OffloadedStmt::task_type_name(offloaded->task_type));
+          }
+          if (offloaded->uses_rand_stmt()) {
+            QD_ERROR(
+                "qd.random inside a CPU block-tier loop is not supported: rand states are indexed by the pool thread "
+                "id, which block-tier virtual threads (up to block_dim-1) would index out of bounds");
+          }
+          if (offloaded->block_dim <= 0 || offloaded->block_dim > 1024) {
+            QD_ERROR(
+                "CPU block-tier loops need qd.loop_config(block_dim=N) with 1 <= N <= 1024 (one std::thread per "
+                "virtual thread per block; N must be a power of two), but block_dim is {}",
+                offloaded->block_dim);
+          }
+        }
+      }
+    }
+  }
 }
 
 void offload_to_executable(IRNode *ir,
@@ -196,7 +255,39 @@ void offload_to_executable(IRNode *ir,
                            bool make_block_local) {
   QD_AUTO_PROF;
 
+  // perf/vec-selective (P2a): keep the per-kernel gate live through the
+  // offload->executable phase (make_block_local's scalarize call included).
+  const vecsel::ScopedKernelGate vecsel_gate(kernel->get_name(),
+                                             kernel->autodiff_mode == AutodiffMode::kReverse);
+
   auto print = make_pass_printer(verbose, config.print_ir_dbg_info, kernel->get_name(), ir);
+
+  // A68 audit: per-task stage dumps (QD_DUMP_IR=1), mirroring the main-thread dump_ir in
+  // compile_to_offloads. task_index disambiguates sibling tasks of the same kernel.
+  const char *dump_ir_env = std::getenv(DUMP_IR_ENV.data());
+  std::filesystem::path ir_dump_dir = config.debug_dump_path;
+  bool should_dump = (dump_ir_env != nullptr && std::string(dump_ir_env) == "1");
+  int pertask_dump_idx = 0;
+  if (auto *root_blk = ir->cast<Block>()) {
+    if (!root_blk->statements.empty()) {
+      if (auto *off0 = root_blk->statements[0]->cast<OffloadedStmt>()) {
+        pertask_dump_idx = off0->task_index;
+      }
+    }
+  }
+  auto dump_ir = [&](const std::string &stage_name) {
+    if (!should_dump)
+      return;
+    std::filesystem::create_directories(ir_dump_dir);
+    std::filesystem::path filename =
+        ir_dump_dir / (kernel->name + "_t" + std::to_string(pertask_dump_idx) + "_" + stage_name + ".ll");
+    std::string ir_str;
+    irpass::print(ir, &ir_str);
+    std::ofstream ofs(filename.string());
+    if (ofs.good()) {
+      ofs << ir_str;
+    }
+  };
 
   // TODO: This is just a proof that we can demote struct-fors after offloading.
   // Eventually we might want the order to be TLS/BLS -> demote struct-for.
@@ -212,15 +303,18 @@ void offload_to_executable(IRNode *ir,
     irpass::detect_read_only(ir);
     print("Detect read-only accesses");
   }
+  dump_ir("01_detect_ro");
 
   irpass::demote_atomics(ir, config);
   print("Atomics demoted I");
   irpass::analysis::verify_if_debug(ir, config);
+  dump_ir("02_demote_atomic1");
 
   if (config.cache_loop_invariant_global_vars) {
     irpass::cache_loop_invariant_global_vars(ir, config);
     print("Cache loop-invariant global vars");
   }
+  dump_ir("03_cligv");
 
   if (config.demote_dense_struct_fors) {
     irpass::demote_dense_struct_fors(ir);
@@ -228,6 +322,7 @@ void offload_to_executable(IRNode *ir,
     print("Dense struct-for demoted");
     irpass::analysis::verify_if_debug(ir, config);
   }
+  dump_ir("04_demote_dsfor");
 
   if (config.cpu_work_scheduling == CPUWorkScheduling::PER_WORKER && arch_is_cpu(config.arch)) {
     irpass::make_cpu_per_worker_range_for(ir, config);
@@ -235,6 +330,7 @@ void offload_to_executable(IRNode *ir,
     print("Make CPU multithreaded range-for");
     irpass::analysis::verify_if_debug(ir, config);
   }
+  dump_ir("05_cpu_mt");
 
   if (is_extension_supported(config.arch, Extension::mesh) && config.demote_no_access_mesh_fors) {
     irpass::demote_no_access_mesh_fors(ir);
@@ -247,6 +343,7 @@ void offload_to_executable(IRNode *ir,
     irpass::make_thread_local(ir, config);
     print("Make thread local");
   }
+  dump_ir("06_tls");
 
   if (is_extension_supported(config.arch, Extension::mesh)) {
     irpass::make_mesh_thread_local(ir, config, {kernel->get_name()});
@@ -263,6 +360,7 @@ void offload_to_executable(IRNode *ir,
     irpass::make_block_local(ir, config, {kernel->get_name(), verbose});
     print("Make block local");
   }
+  dump_ir("07_block_local");
 
   if (is_extension_supported(config.arch, Extension::mesh)) {
     irpass::demote_mesh_statements(ir, config, {kernel->get_name()});
@@ -272,6 +370,7 @@ void offload_to_executable(IRNode *ir,
   irpass::demote_atomics(ir, config);
   print("Atomics demoted II");
   irpass::analysis::verify_if_debug(ir, config);
+  dump_ir("08_demote_atomic2");
 
   if (is_extension_supported(config.arch, Extension::quant) && config.quant_opt_atomic_demotion) {
     irpass::analysis::gather_uniquely_accessed_bit_structs(ir, amgr.get());
@@ -279,10 +378,12 @@ void offload_to_executable(IRNode *ir,
 
   irpass::remove_range_assumption(ir);
   print("Remove range assumption");
+  dump_ir("09_remove_range_assumption");
 
   irpass::remove_loop_unique(ir);
   print("Remove loop_unique");
   irpass::analysis::verify_if_debug(ir, config);
+  dump_ir("10_remove_loop_unique");
 
   if (lower_global_access) {
     irpass::full_simplify(ir, config,
@@ -300,13 +401,16 @@ void offload_to_executable(IRNode *ir,
     print("Access flagged III");
     irpass::analysis::verify_if_debug(ir, config);
   }
+  dump_ir("11_lower_access");
 
   irpass::demote_operations(ir, config);
   print("Operations demoted");
+  dump_ir("12_demote_ops");
 
   irpass::full_simplify(ir, config,
                         {lower_global_access, /*autodiff_enabled*/ false, kernel->get_name(), verbose, "simplify_IV"});
   print("Simplified IV");
+  dump_ir("13_simplify4");
 
   // `determine_ad_stack_size` used to run here, but the pre-pass needs the full kernel IR (all offloaded
   // tasks as siblings) so cross-task `GlobalTemporaryStmt` sources can be resolved. It now runs at the end
@@ -323,6 +427,8 @@ void offload_to_executable(IRNode *ir,
       (config.arch == Arch::cuda && config.half2_vectorization && !get_custom_cuda_library_path().empty());
   if (config.real_matrix_scalarize) {
     if (irpass::scalarize(ir, half2_optimization_enabled)) {
+      // audit before anything walks the scalarized operands (ledger A37)
+      irpass::analysis::verify_if_debug(ir, config);
       irpass::die(ir);
       print("DIE");
 
@@ -330,6 +436,20 @@ void offload_to_executable(IRNode *ir,
       irpass::full_simplify(ir, config, {false, /*autodiff_enabled*/ false, kernel->get_name(), verbose, "scalarize"});
       print("Scalarized");
     }
+  }
+  dump_ir("14_scalarize");
+
+  // P2b LSE-2 (§一百二十八, QD_ADSTACK_LSE2, default off, in the offline-cache
+  // env fingerprint): SSA relay for load-top sites that re-read the value
+  // pushed earlier in the same straight-line window. Runs at the very tail of
+  // the kernel pipeline - after the final scalarize, before the closing
+  // type_check - so the transformed IR goes straight to codegen. (LSE-3 is
+  // scalarize-side, see is_lse3_adstack_dtype; this second invocation catches
+  // windows that only form after function inlining / per-task offloading.)
+  if (irpass::adstack_ssa_relay(ir)) {
+    print("AdStack SSA relay (LSE-2)");
+    irpass::type_check(ir, config);
+    irpass::analysis::verify_if_debug(ir, config);
   }
 
   // Final field registration correctness & type checking
@@ -363,8 +483,20 @@ void compile_function(IRNode *ir,
                       bool verbose,
                       Function::IRStage target_stage) {
   QD_AUTO_PROF;
+  if (const char *fr_dbg = std::getenv("QD_FR_DEBUG")) {
+    if (std::string(fr_dbg) == "1") {
+      std::printf("[FRDBG] compile_function tree root=%p func=%s stage=%d\n", (void *)ir,
+                  func->get_name().c_str(), (int)target_stage);
+    }
+  }
 
   auto current_stage = func->ir_stage();
+  // perf/vec-selective (P2a): functions compile OUTSIDE any kernel scope, so
+  // without this they would take the raw env semantics (wide) while calling
+  // kernels compile suppressed under QD_VEC_SELECTIVE=1 - a mixed form that
+  // asserts in codegen (test_real_func_tuple_ret family). Under the selective
+  // gate only allowlisted reverse kernels may widen; functions stay scalar.
+  const vecsel::ScopedKernelGate vecsel_gate(func->get_name(), /*reverse_mode=*/false);
   auto print = make_pass_printer(verbose, config.print_ir_dbg_info, func->get_name(), ir);
   print("Initial IR");
 
@@ -381,7 +513,7 @@ void compile_function(IRNode *ir,
     }
 
     // Removes MatrixOfMatrixPtrStmt & MatrixOfGlobalPtrStmt
-    irpass::lower_matrix_ptr(ir, config.force_scalarize_matrix);
+    irpass::lower_matrix_ptr(ir, config.force_scalarize_matrix, arch_is_cpu(config.arch));
     print("Matrix ptr lowered");
 
     irpass::demote_atomics(ir, config);
@@ -416,6 +548,8 @@ void compile_function(IRNode *ir,
 
     if (config.real_matrix_scalarize) {
       if (irpass::scalarize(ir)) {
+        // audit before anything walks the scalarized operands (ledger A37)
+        irpass::analysis::verify_if_debug(ir, config);
         // Remove redundant MatrixInitStmt inserted during scalarization
         irpass::die(ir);
         print("Scalarized");
@@ -424,6 +558,16 @@ void compile_function(IRNode *ir,
 
     irpass::full_simplify(ir, config, {true, autodiff_mode != AutodiffMode::kNone, func->get_name(), verbose, "final"});
     print("Simplified");
+    // P2b LSE-2 (§一百二十八, QD_ADSTACK_LSE2, default off): same SSA relay as
+    // the kernel tail - function-level adstack replay IR (the reverse_grad
+    // functions mujoqo inlines into kernels) gets its push->load-top re-reads
+    // relayed before the OptimizedIR stage snapshot, so every inlining site
+    // inherits the relayed form. (LSE-3 keep-whole happened inside the
+    // scalarize above: is_lse3_adstack_dtype.)
+    if (irpass::adstack_ssa_relay(ir)) {
+      print("AdStack SSA relay (LSE-2)");
+      irpass::type_check(ir, config);
+    }
     irpass::analysis::verify_if_debug(ir, config);
     func->set_ir_stage(Function::IRStage::OptimizedIR);
   }

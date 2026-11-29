@@ -6,6 +6,7 @@ This module supplies two decorators for users to customize their
 gradient computation task.
 """
 
+import os
 import warnings
 from functools import reduce
 
@@ -21,6 +22,14 @@ from quadrants.lang.kernel_impl import kernel
 from quadrants.lang.snode import SNode
 from quadrants.types import ndarray, template
 from quadrants.types.enums import AutodiffMode, SNodeGradType
+
+# [ad-batch-clear] Batch the Tape-entry ndarray-grad zero wipe into one
+# `zero_fill_ndarray_batch` submission (default on). QD_AD_BATCH_CLEAR=0
+# reverts to per-array `.fill(0)` kernel launches.
+try:
+    _AD_BATCH_CLEAR = os.environ.get("QD_AD_BATCH_CLEAR", "1") != "0"
+except ValueError:
+    _AD_BATCH_CLEAR = True
 
 
 class GradChecker:
@@ -162,7 +171,7 @@ class Tape:
             >>> @qd.kernel
             >>> def sum(a: qd.float32):
             >>>     for I in qd.grouped(x):
-            >>>         y[None] += x[I] ** a
+            >>>         y[()] += x[I] ** a
             >>>
             >>> with qd.ad.Tape(loss = y):
             >>>     sum(2)
@@ -237,6 +246,17 @@ class Tape:
             calls[0].autodiff_mode = mode
 
     def insert(self, func, args):
+        # A86 追踪五十: 内部数据搬运 helper(`quadrants._kernels` 的 fill_field/
+        # fill_ndarray/clear_gradients/各 to_ext_arr/ext_arr_to_* 布局转换)没有
+        # 伴随语义, 但 kernel 对象统一具备 `.grad` 属性, grad() 的 hasattr 检查
+        # 拦不住它们。tape 块内的任何 .fill()/clear_all_gradients()/to_numpy()
+        # 都会把这类 helper 记进 calls, grad() 的逆序回放随即执行其伴随 kernel
+        # —— "读后清零"协议把已经回放好的下游伴随清零(实测: with 块内一次
+        # ndarray.grad.fill(0) 即整条梯度链归零)。按被装饰函数的源模块整组跳过
+        # (Kernel.source_module 由 Kernel.__init__ 记录; 实例自身的 __module__
+        # 是 Kernel 类所在模块, 不可用)。
+        if getattr(func, "source_module", None) == "quadrants._kernels":
+            return
         # Kernels with mode `AutodiffMode.NONE` and `AutodiffMode.VALIDATION` are all forward kernels.
         # The difference is there are `assert` for global data access rule check in VALIDATION kernels.
         assert func.autodiff_mode in (
@@ -251,6 +271,14 @@ class Tape:
     def grad(self):
         assert self.entered, "Before evaluating gradients tape must be entered."
         assert not self.gradient_evaluated, "Gradients of grad can be evaluated only once."
+
+        # Detach the tape before evaluating gradients. Grad functions (grad_for
+        # blocks, host-side FD reruns) launch forward kernels legitimately; with
+        # the tape still mounted those launches were appended to self.calls and
+        # picked up by the reversed iteration below, compiling adjoints that the
+        # user never asked for (crashing on unsupported shapes, e.g. non-static
+        # ranges in actuator kernels) and polluting recorded-gradient state.
+        self.runtime.target_tape = None
 
         # Set grad for loss
         if isinstance(self.loss, (Field, Ndarray)):
@@ -267,7 +295,7 @@ class Tape:
         for func, args in reversed(self.calls):
             # we need to check whether "func" has "grad" attribute
             # since we insert write_int and write_float kernels to self.calls
-            # e.g. x[None] = 0.0, this func has no grad attribute
+            # e.g. x[()] = 0.0, this func has no grad attribute
             if hasattr(func, "grad"):
                 func.grad(*args)
 
@@ -299,6 +327,32 @@ def clear_all_gradients(gradient_type=SNodeGradType.ADJOINT):
 
     for root_fb in _snode.FieldsBuilder._finalized_roots():
         visit(root_fb)
+
+    # A86: ndarray grads are not SNode places, so the field walk above misses
+    # them. mujoqo's warp-bridge allocates the whole Data as ndarrays with
+    # needs_grad=True (grad-scratch included), so a tape re-entry would
+    # otherwise accumulate onto stale adjoints from the previous iteration.
+    if gradient_type == SNodeGradType.ADJOINT:
+        grads = []
+        for arr in list(impl.get_runtime().ndarrays):
+            g = getattr(arr, "grad", None)
+            if g is not None:
+                grads.append(g)
+        if not grads:
+            return
+        # [ad-batch-clear] The per-array `g.fill(0)` loop launched one
+        # `fill_ndarray` kernel per grad companion (~150+ on the humanoid AD
+        # fixture) at every Tape entry -- the dominant invisible fwd-window fill
+        # burst (§一百零一 C2 ①: fwd 183 fills/cycle, of which ~159 here). One
+        # `zero_fill_ndarray_batch` call encodes all fills into a single command
+        # list submission on gfx backends (same all-zero bytes, same stream
+        # ordering after the SNode clear above). QD_AD_BATCH_CLEAR=0 reverts to
+        # the per-array kernel-launch loop (bit-identical result).
+        if _AD_BATCH_CLEAR:
+            impl.get_runtime().prog.zero_fill_ndarray_batch([g.arr for g in grads])
+        else:
+            for g in grads:
+                g.fill(0)
 
 
 def grad_replaced(func):
@@ -337,13 +391,21 @@ def grad_replaced(func):
 
     def decorated(*args, **kwargs):
         # TODO [#3025]: get rid of circular imports and move this to the top.
+        # A86: 嵌套 grad_replaced(整步边界包住内部边界)时, 内层不再插带 ——
+        # 外层已把整块记为一个单元, 内层重复记录会双算伴随.
+        # A86 追踪七十: finally 必须栈式恢复 _already 而非硬设 False ——
+        # 硬设 False 会让外层(如 rollout_ift 整段边界)forward 重放中的
+        # 第二个起所有内层 grad_replaced 边界漏记 tape(内层 finally 把
+        # 外层的嵌套标志清掉了), 反向时整段 FD 与内层伴随双重执行
+        # (rollout 路径 ctrl.grad 污染 -15744 的根因)。
+        _already = impl.get_runtime().grad_replaced
         impl.get_runtime().grad_replaced = True
-        if impl.get_runtime().target_tape:
+        if impl.get_runtime().target_tape and not _already:
             impl.get_runtime().target_tape.insert(decorated, args)
         try:
             func(*args, **kwargs)
         finally:
-            impl.get_runtime().grad_replaced = False
+            impl.get_runtime().grad_replaced = _already
 
     decorated.grad = None
     decorated.autodiff_mode = AutodiffMode.NONE
@@ -478,7 +540,7 @@ class FwdMode:
         if len(self.seed) == 1:
             if len(self.param.shape) == 0:
                 # e.g., x= qd.field(float, shape = ())
-                self.param.dual[None] = 1.0 * self.seed[0]
+                self.param.dual[()] = 1.0 * self.seed[0]
             else:
                 # e.g., qd.root.dense(qd.i, 1).place(x.dual)
                 self.param.dual[0] = 1.0 * self.seed[0]
@@ -512,7 +574,7 @@ class FwdMode:
         if len(self.seed) == 1:
             if len(self.param.shape) == 0:
                 # e.g., x= qd.field(float, shape = ())
-                self.param.dual[None] = 0.0
+                self.param.dual[()] = 0.0
             else:
                 # e.g., qd.root.dense(qd.i, 1).place(x.dual)
                 self.param.dual[0] = 0.0

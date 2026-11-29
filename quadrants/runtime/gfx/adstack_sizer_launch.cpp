@@ -116,6 +116,8 @@ void eval_per_task_metadata_on_host(const std::vector<size_t> &adstack_task_indi
     rt.metadata.assign(3 + 2 * n_stacks, 0);  // trailing slot is the overflow-flag the on-device sizer writes
     uint32_t running_off_f = 0;
     uint32_t running_off_i = 0;
+    // perf/spirv-vector: set when any float-heap alloca in this task is a whole-tensor slot.
+    bool any_vec_float_slot = false;
     for (size_t i = 0; i < n_stacks; ++i) {
       const auto &a = allocas[i];
       uint32_t max_size;
@@ -146,16 +148,33 @@ void eval_per_task_metadata_on_host(const std::vector<size_t> &adstack_task_indi
         max_size = static_cast<uint32_t>(evaluated);
       }
       uint32_t offset;
+      // perf/spirv-vector (+ perf/metal-slotw): whole-tensor float-heap slots (slot_width_elems =
+      // 4 padded vec4 for widths <=4; 4*ceil(n/4) for wider values) advance
+      // the prefix sum by `2 * max_size * slot_width` and are aligned up to a multiple of 4 first -
+      // the main kernel addresses them through a vec4 view of the same buffer whose >>2 index is
+      // only exact on 4-elem-aligned addresses. Mirrors the codegen-side compile-time walk and the
+      // device sizer shader exactly. Scalar slots (slot_width_elems == 1) keep the legacy
+      // `2 * max_size` arithmetic untouched.
+      const uint32_t slot_width = std::max<uint32_t>(a.slot_width_elems, 1u);
       if (a.heap_kind == HeapKind::Float) {
+        if (slot_width > 1u) {
+          any_vec_float_slot = true;
+          running_off_f = (running_off_f + 3u) & ~3u;
+        }
         offset = running_off_f;
         // Primal + adjoint interleaved.
-        running_off_f += 2u * max_size;
+        running_off_f += 2u * max_size * slot_width;
       } else {
         offset = running_off_i;
         running_off_i += max_size;
       }
       rt.metadata[2 + 2 * i] = offset;
       rt.metadata[2 + 2 * i + 1] = max_size;
+    }
+    // Round the float stride to a multiple of 4 when any vector slot is present so per-thread row
+    // bases `row * stride` stay vec4-addressable (matches the device sizer's finalise step).
+    if (any_vec_float_slot) {
+      running_off_f = (running_off_f + 3u) & ~3u;
     }
     rt.metadata[0] = running_off_f;
     rt.metadata[1] = running_off_i;
@@ -186,6 +205,9 @@ std::vector<PerTaskAdStackRuntime> GfxRuntime::publish_adstack_metadata_spirv(
   }
 
   if (adstack_task_indices.empty()) {
+    last_adstack_publish_mode_ = 0;
+    last_adstack_publish_outcome_ = 0;
+    sizer_publish_outcome_counts_[0]++;
     return per_task_ad_stack;
   }
 
@@ -286,8 +308,47 @@ std::vector<PerTaskAdStackRuntime> GfxRuntime::publish_adstack_metadata_spirv(
   if (all_size_exprs_host_resolvable(adstack_task_indices, task_attribs)) {
     eval_per_task_metadata_on_host(adstack_task_indices, task_attribs, program_impl_->program, host_ctx,
                                    per_task_ad_stack, max_reducer_results);
+    last_adstack_publish_mode_ = 1;
+    last_adstack_publish_outcome_ = 1;
+    sizer_publish_outcome_counts_[1]++;
+    // [P3④ QD_LAUNCH_REPLAY_ADSTACK] Record per-task entries on the host-resolvable
+    // branch too (same dep-set walk the sizer path uses below): the replay fast path's
+    // per-launch validation then checks generation counters instead of re-running the
+    // host evaluator (FieldLoad reads via accessors dominate the re-eval cost). The
+    // record is keyed by the same stable `AdStackSizingAttribs` address; a kernel is
+    // structurally either host-resolvable or not, so these entries never feed the
+    // sizer-side cache-hit branch (publish checks host-resolvability first) -- they
+    // exist for `replay_adstack_metadata_matches` alone.
+    for (size_t k = 0; k < adstack_task_indices.size(); ++k) {
+      size_t ti = adstack_task_indices[k];
+      auto &rt = per_task_ad_stack[ti];
+      std::unordered_set<int> snode_ids;
+      std::unordered_set<int> arg_ids;
+      for (const auto &alloca : task_attribs[ti].ad_stack.allocas) {
+        collect_size_expr_dep_keys(alloca.size_expr, snode_ids, arg_ids);
+      }
+      std::vector<std::pair<int, uint64_t>> snode_gens;
+      snode_gens.reserve(snode_ids.size());
+      for (int snode_id : snode_ids) {
+        snode_gens.emplace_back(snode_id, program_impl_->program->adstack_cache().snode_write_gen(snode_id));
+      }
+      std::vector<std::tuple<int, void *, uint64_t>> arg_gens;
+      arg_gens.reserve(arg_ids.size());
+      for (int arg_id : arg_ids) {
+        ArgArrayPtrKey data_key{arg_id, TypeFactory::DATA_PTR_POS_IN_NDARRAY};
+        auto ap_it = host_ctx.array_ptrs.find(data_key);
+        void *devalloc = (ap_it == host_ctx.array_ptrs.end()) ? nullptr : ap_it->second;
+        arg_gens.emplace_back(arg_id, devalloc, program_impl_->program->adstack_cache().ndarray_data_gen(devalloc));
+      }
+      program_impl_->program->adstack_cache().record_per_task_ad_stack(
+          static_cast<const void *>(&task_attribs[ti].ad_stack), rt.metadata, rt.stride_float, rt.stride_int,
+          std::move(snode_gens), std::move(arg_gens));
+    }
     return per_task_ad_stack;
   }
+  // [P3④] Not host-resolvable: the per-task cache / device-sizer branches below share
+  // validation semantics (generation-counter-checked byte reuse), so both record mode 2.
+  last_adstack_publish_mode_ = 2;
 
   // Per-task metadata cache fast path. Each adstack-bearing task is keyed by the stable address of its
   // `AdStackSizingAttribs` struct (lifetime of the compiled kernel); cached payload is the metadata
@@ -317,6 +378,13 @@ std::vector<PerTaskAdStackRuntime> GfxRuntime::publish_adstack_metadata_spirv(
       }
     }
     if (all_hit) {
+      // [P3⑤] Mode-2 per-task cache hit: the on-device sizer, its `flush() +
+      // wait_idle()` stall pair, and the blocking metadata readback are all elided.
+      // This is the steady-state outcome for every adstack kernel whose size-exprs
+      // read data that has not been written since the entry was recorded (the giant
+      // reverse kernels' model-topology row counts sit here for the whole run).
+      last_adstack_publish_outcome_ = 2;
+      sizer_publish_outcome_counts_[2]++;
       return per_task_ad_stack;
     }
     // Reset per-task strides clobbered by partial hits above; the GPU sizer pipeline below repopulates
@@ -328,6 +396,10 @@ std::vector<PerTaskAdStackRuntime> GfxRuntime::publish_adstack_metadata_spirv(
       per_task_ad_stack[ti].stride_int = task_attribs[ti].ad_stack.per_thread_stride_int_compile_time;
     }
   }
+  // [P3⑤] Mode-2 cache miss (or first-ever launch for a task): the on-device sizer
+  // pipeline below runs to completion for at least one task.
+  last_adstack_publish_outcome_ = 3;
+  sizer_publish_outcome_counts_[3]++;
 
   QD_ERROR_IF(!device_->get_caps().get(DeviceCapability::spirv_has_physical_storage_buffer) ||
                   !device_->get_caps().get(DeviceCapability::spirv_has_int64) ||
@@ -444,6 +516,7 @@ std::vector<PerTaskAdStackRuntime> GfxRuntime::publish_adstack_metadata_spirv(
   // `qd.sync()`.
   flush();
   device_->wait_idle();
+  sizer_gpu_stall_pairs_total_++;  // [P3⑤] sizer-miss GPU-host stall pair (see header ledger comment)
   auto [sizer_cmdlist, cmdlist_res] = device_->get_compute_stream()->new_command_list_unique();
   QD_ASSERT_INFO(cmdlist_res == RhiResult::success, "Failed to create adstack sizer cmdlist");
 
@@ -599,6 +672,87 @@ std::vector<PerTaskAdStackRuntime> GfxRuntime::publish_adstack_metadata_spirv(
   }
 
   return per_task_ad_stack;
+}
+
+// [P3④ QD_LAUNCH_REPLAY_ADSTACK] Per-replay byte-identity check for the parked
+// adstack metadata snapshot. Mirrors the publish decision tree's cheap branches:
+//   mode 1 (host-resolvable): re-run the host evaluator (its internal size-expr cache
+//     is generation-checked, so drifted reads re-evaluate to the CURRENT correct
+//     values) and compare every task's metadata + strides against the snapshot.
+//   mode 2 (ExternalTensorRead-bearing): for every adstack task, take the same
+//     `try_per_task_ad_stack_cache_hit` the full path would take (generation counters
+//     over every snode/ndarray the recorded entry observed; drift erases the entry and
+//     fails here, exactly like the full-path miss would) and compare bytes.
+// Any mismatch returns false and the caller falls back to the full path (which may
+// then re-record fresh metadata and recapture). `max_reducer_results` is empty by
+// construction: max-reducer kernels are refused fast-path eligibility.
+bool GfxRuntime::replay_adstack_metadata_matches(const ReplayLaunchEntry &entry,
+                                                 LaunchContextBuilder &host_ctx,
+                                                 const std::vector<quadrants::lang::spirv::TaskAttributes> &task_attribs,
+                                                 int publish_mode) {
+  if (publish_mode == 0) {
+    return true;  // kernel has no adstack tasks; nothing parked to validate
+  }
+  QD_ASSERT_INFO(program_impl_ != nullptr && program_impl_->program != nullptr,
+                 "replay_adstack_metadata_matches: program back-reference missing");
+  std::vector<size_t> adstack_task_indices;
+  for (size_t ti = 0; ti < task_attribs.size(); ++ti) {
+    if (!task_attribs[ti].ad_stack.allocas.empty()) {
+      adstack_task_indices.push_back(ti);
+    }
+  }
+  if (publish_mode == 1) {
+    // Cheap arm first: the host-resolvable branch records per-task entries with the
+    // same generation snapshots the sizer path uses, so a full-set cache hit with
+    // byte-identical metadata proves the full path's publish would re-produce the
+    // parked bytes without re-walking any tree.
+    bool all_hit = true;
+    for (size_t ti : adstack_task_indices) {
+      AdStackCache::PerTaskAdStackCacheEntry centry;
+      if (program_impl_->program->adstack_cache().try_per_task_ad_stack_cache_hit(
+              static_cast<const void *>(&task_attribs[ti].ad_stack), &host_ctx, centry) &&
+          centry.stride_float == entry.per_task_ad_stack[ti].stride_float &&
+          centry.stride_int == entry.per_task_ad_stack[ti].stride_int &&
+          centry.metadata == entry.per_task_ad_stack[ti].metadata) {
+        continue;
+      }
+      all_hit = false;
+      break;
+    }
+    if (all_hit) {
+      return true;
+    }
+    // Fallback (first replay after a record, or post-drift): re-run the host evaluator
+    // and compare -- the exact computation the full path's publish would perform.
+    std::vector<PerTaskAdStackRuntime> scratch(task_attribs.size());
+    for (size_t ti = 0; ti < task_attribs.size(); ++ti) {
+      scratch[ti].stride_float = task_attribs[ti].ad_stack.per_thread_stride_float_compile_time;
+      scratch[ti].stride_int = task_attribs[ti].ad_stack.per_thread_stride_int_compile_time;
+    }
+    eval_per_task_metadata_on_host(adstack_task_indices, task_attribs, program_impl_->program, host_ctx, scratch,
+                                   quadrants::lang::MaxReducerResultMap{});
+    for (size_t ti : adstack_task_indices) {
+      if (scratch[ti].stride_float != entry.per_task_ad_stack[ti].stride_float ||
+          scratch[ti].stride_int != entry.per_task_ad_stack[ti].stride_int ||
+          scratch[ti].metadata != entry.per_task_ad_stack[ti].metadata) {
+        return false;
+      }
+    }
+    return true;
+  }
+  for (size_t ti : adstack_task_indices) {
+    AdStackCache::PerTaskAdStackCacheEntry centry;
+    if (!program_impl_->program->adstack_cache().try_per_task_ad_stack_cache_hit(
+            static_cast<const void *>(&task_attribs[ti].ad_stack), &host_ctx, centry)) {
+      return false;
+    }
+    if (centry.stride_float != entry.per_task_ad_stack[ti].stride_float ||
+        centry.stride_int != entry.per_task_ad_stack[ti].stride_int ||
+        centry.metadata != entry.per_task_ad_stack[ti].metadata) {
+      return false;
+    }
+  }
+  return true;
 }
 
 }  // namespace gfx

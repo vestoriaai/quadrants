@@ -4,7 +4,9 @@
 The sort is exposed as the graph-composable ``@qd.func`` :func:`sort`: call it at the **top level** of your own
 ``@qd.kernel`` to compose the sort inline with other phases in one compiled kernel / captured graph (the qipc path); it
 takes the count as a device-resident 0-d ``n`` and the params as templates, and does no host-side validation. Size the
-caller-owned ``u32`` scratch with :func:`sort_scratch_slots`.
+caller-owned ``u32`` scratch with :func:`sort_scratch_slots`. Stable, frozen API (contract in
+``docs/source/user_guide/algorithms.md``). On the CPU backend ``sort`` dispatches at compile time to a serial LSD radix
+(``_cpu_paths``) with the same external semantics — twiddle, ``end_bit``, stability, NaN ordering and scratch contract.
 
 The body is a fixed sequence of top-level ``for`` loops - each of which Quadrants offloads as its own serialized GPU
 launch, giving the implicit grid-wide synchronization the algorithm needs between phases. (This replaces an earlier
@@ -22,7 +24,7 @@ Three properties make this form graph-friendly:
    taken as a host int; ``num_blocks`` / ``hist_len`` are derived on-device. Because those sizes reach the per-phase
    loop bounds as ``Expr``s (dynamic, not compile-time constant), the CUDA codegen leaves each offload's grid at the
    *saturating* value (``num_SMs * max_blocks_per_SM * 2``) and the runtime grid-stride loop walks the actual range -
-   a fixed ~core-count grid regardless of ``n``. See ``perso_hugh/doc/qipc/qipc_sort_as_kernel.md`` §D4.
+   a fixed ~core-count grid regardless of ``n``.
 3. **Single call.** One :func:`sort` invocation replaces the host ping-pong loop.
 
 Algorithm (classical histogram-scan-scatter LSB radix sort, Knuth Vol. 3 §5.2.5, Blelloch 1990). Each digit pass
@@ -51,8 +53,10 @@ owns the buffer (graph- / multi-stream-safe, no global state). :func:`sort` does
 (a DtoH would defeat graph capture), so size ``scratch`` correctly up front when composing the func.
 """
 
-from quadrants.lang.impl import static
+from quadrants.algorithms._cpu_paths import _cpu_radix_sort
+from quadrants.lang.impl import current_cfg, static
 from quadrants.lang.kernel_impl import func as _func
+from quadrants.lang.misc import cpu as _arch_cpu
 from quadrants.lang.misc import loop_config
 from quadrants.lang.ops import atomic_add, bit_cast
 from quadrants.lang.simt import block as _block
@@ -289,8 +293,6 @@ def sort(
 ):
     """Whole LSB radix sort as one ``@qd.func`` - the composable form; see module docstring.
 
-    **Experimental** - this API is new and may change in a future release.
-
     Call it at the **top level** of your own ``@qd.kernel`` (e.g. a qipc ``graph=True`` parent that chains it with other
     phases). Each phase helper's single top-level ``for`` stays its own offloaded GPU launch, so the inter-phase
     grid-wide synchronization survives and every phase is captured as a node in the parent's graph. A
@@ -315,33 +317,42 @@ def sort(
     host-side validation or scratch-sufficiency check (a DtoH would defeat graph capture) - pass distinct, same-shape
     buffers and size ``scratch`` correctly up front.
     """
-    _validate_log256_max_n(log256_max_n)
-    key_width = static(_key_width_bits(key_dtype))
-    num_passes = static(end_bit // RADIX_BITS)
-    needs_twiddle = static(key_dtype in _TWIDDLE_KEY_DTYPES)
-    count = n[()]
-    num_blocks = (count + (BLOCK_DIM - 1)) // BLOCK_DIM
-    hist_len = num_blocks * RADIX_DIGITS
-    if static(needs_twiddle):
-        _radix_twiddle(keys, count, key_dtype, key_width, True)
-    for p in static(range(num_passes)):
-        _emit_pass(
-            keys,
-            tmp_keys,
-            values,
-            tmp_values,
-            scratch,
-            count,
-            num_blocks,
-            hist_len,
-            p,
-            key_dtype,
-            has_values,
-            key_width,
-            log256_max_n,
-        )
-    if static(needs_twiddle):
-        _radix_twiddle(keys, count, key_dtype, key_width, False)
+    if static(current_cfg().arch == _arch_cpu):
+        # C5 (mujocoqd/algorithms-2): CPU backend — serial LSD radix sort with the same twiddle /
+        # digit / end_bit semantics as the GPU staircase below (scratch[0:256] digit counters).
+        # The block-tier GPU path itself cannot lower on the CPU backend (no shared-memory /
+        # barrier / subgroup substrate — see _cpu_paths module docstring and the algorithms
+        # ledger entry for the three-layer evidence chain).
+        key_width = static(_key_width_bits(key_dtype))
+        _cpu_radix_sort(keys, tmp_keys, values, tmp_values, scratch, n, has_values, end_bit, key_dtype, key_width)
+    else:
+        _validate_log256_max_n(log256_max_n)
+        key_width = static(_key_width_bits(key_dtype))
+        num_passes = static(end_bit // RADIX_BITS)
+        needs_twiddle = static(key_dtype in _TWIDDLE_KEY_DTYPES)
+        count = n[()]
+        num_blocks = (count + (BLOCK_DIM - 1)) // BLOCK_DIM
+        hist_len = num_blocks * RADIX_DIGITS
+        if static(needs_twiddle):
+            _radix_twiddle(keys, count, key_dtype, key_width, True)
+        for p in static(range(num_passes)):
+            _emit_pass(
+                keys,
+                tmp_keys,
+                values,
+                tmp_values,
+                scratch,
+                count,
+                num_blocks,
+                hist_len,
+                p,
+                key_dtype,
+                has_values,
+                key_width,
+                log256_max_n,
+            )
+        if static(needs_twiddle):
+            _radix_twiddle(keys, count, key_dtype, key_width, False)
 
 
 def _min_log256_for_n(n: int) -> int:

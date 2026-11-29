@@ -159,6 +159,8 @@ MaxReducerResultMap GfxRuntime::dispatch_max_reducers(LaunchContextBuilder &host
         int64_t cached;
         if (cache->try_max_reducer_cache_hit(registry_id, spec.stack_id, spec.mor_node_idx, &host_ctx, cached)) {
           result[key] = cached;
+          last_max_reducer_cache_hits_++;
+          max_reducer_cache_hits_total_++;
           continue;
         }
       }
@@ -425,6 +427,9 @@ MaxReducerResultMap GfxRuntime::dispatch_max_reducers(LaunchContextBuilder &host
 
     flush();
     device_->wait_idle();
+    sizer_gpu_stall_pairs_total_++;  // [P3⑤] max-reducer dispatch level GPU-host stall pair
+    last_max_reducer_gpu_dispatches_++;
+    max_reducer_gpu_dispatches_total_++;
 
     // GPU-side clear of the output buffer. Apple Silicon Metal leaves a host-side `map_range` + memset clear sitting in
     // a write-combined cache that the next compute pipeline read does not observe; a `buffer_fill` is sequenced by the

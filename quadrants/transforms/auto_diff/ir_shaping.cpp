@@ -310,6 +310,18 @@ class DuplicateIndependentBlocksCleaner : public BasicStmtVisitor {
     check_children_ib(stmt->body.get());
     stmt->body->accept(this);
   }
+  // A83: a non-IB for-body pushes its parent_block() into the IB set
+  // (IdentifyIndependentBlocks::visit_loop_body), and that parent may be an
+  // IfStmt branch. The ancestor IB that contains this branch walks it during
+  // its own make_adjoint pass, so a surviving branch IB would be processed a
+  // second time over first-pass adjoint code (AdStackPopStmt in walked IR ->
+  // QD_NOT_IMPLEMENTED). Erase branch IBs nested under the block being
+  // visited, same contract as the for-body case above.
+  void visit(IfStmt *stmt) override {
+    check_children_ib(stmt->true_statements.get());
+    check_children_ib(stmt->false_statements.get());
+    BasicStmtVisitor::visit(stmt);
+  }
 
   static std::set<Block *> run(const std::vector<std::pair<int, Block *>> &raw_IBs) {
     DuplicateIndependentBlocksCleaner cleaner;
@@ -335,8 +347,14 @@ class IdentifyIndependentBlocks : public BasicStmtVisitor {
  public:
   using BasicStmtVisitor::visit;
 
+  // A65 专项②: WhileStmt reverse is supported downstream by MakeAdjoint's
+  // scoped visitor (non-real carried allocas + adstack replay). Treat the
+  // while as an ordinary statement of the enclosing IB: do not throw, and do
+  // not descend into its body - IB identification only needs for-loop
+  // scopes, and MakeAdjoint walks the while body itself. Descending would
+  // also trip the WhileControlStmt (break) rejection below on every lowered
+  // while head, which is internal to the supported replay form.
   void visit(WhileStmt *stmt) override {
-    QD_ERROR("WhileStmt is not supported in AutoDiff.");
   }
 
   void visit(ContinueStmt *stmt) override {
@@ -372,7 +390,18 @@ class IdentifyIndependentBlocks : public BasicStmtVisitor {
         // The top level block is already not an IB, store it
         independent_blocks_.push_back({depth_ - 1, block});
       } else {
-        independent_blocks_.push_back({depth_ - 1, block->parent_block()});
+        // A86: single-hop parent_block() is only correct when the non-IB for-body hangs directly off the enclosing
+        // loop body. With an intervening IfStmt (`if guard: for k in ...: acc += ...`), parent_block() is the BRANCH
+        // block; promoting the branch to the IB makes make_adjoint process only the branch and silently drop adjoints
+        // of every sibling statement in the same iteration (e.g. the `res[d] = acc` store after the if) - gradients
+        // come out all-zero with no diagnostic. Walk up to the nearest enclosing loop body instead: that scope is the
+        // iteration unit MakeAdjoint must transform in place, and it is always itself an IB candidate by induction
+        // (its own visit_loop_body call pushed it or descended into it).
+        Block *target = block->parent_block();
+        while (target != nullptr && loop_bodies_.find(target) == loop_bodies_.end()) {
+          target = target->parent_block();
+        }
+        independent_blocks_.push_back({depth_ - 1, target != nullptr ? target : block->parent_block()});
       }
     }
   }
@@ -381,6 +410,7 @@ class IdentifyIndependentBlocks : public BasicStmtVisitor {
     QD_ASSERT(depth_ == 0);
     depth_++;
     current_ib_ = stmt->body.get();
+    loop_bodies_.insert(stmt->body.get());
     visit_loop_body(stmt->body.get());
     depth_--;
   }
@@ -390,6 +420,7 @@ class IdentifyIndependentBlocks : public BasicStmtVisitor {
       current_ib_ = stmt->body.get();
     }
     depth_++;
+    loop_bodies_.insert(stmt->body.get());
     visit_loop_body(stmt->body.get());
     depth_--;
   }
@@ -422,6 +453,9 @@ class IdentifyIndependentBlocks : public BasicStmtVisitor {
   std::vector<std::pair<int, Block *>> independent_blocks_;
   int depth_{0};
   Block *current_ib_{nullptr};
+  // A86: every for-body entered during the walk (see visit(RangeForStmt/StructForStmt)). Used by visit_loop_body's
+  // non-IB fallback to find the nearest enclosing loop body instead of the immediate parent block.
+  std::set<Block *> loop_bodies_;
 };
 
 // ============================================================================

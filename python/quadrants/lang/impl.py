@@ -1,4 +1,6 @@
+import atexit
 import numbers
+import sys
 import threading
 import weakref
 from types import FunctionType, MethodType
@@ -6,15 +8,21 @@ from typing import TYPE_CHECKING, Any, Callable, Iterable, Sequence
 
 import numpy as np
 
+from quadrants import _logging
 from quadrants._lib import core as _qd_core
 from quadrants._lib.core.quadrants_python import (
-    Arch,
     DataTypeCxx,
     Function,
     KernelCxx,
     Program,
 )
 from quadrants._snode import fields_builder
+from quadrants.lang._fill_initializer import (
+    FieldInitializers,
+    _FillValue,
+    apply_initial_ndarray_fill,
+    capture_fill_value,
+)
 from quadrants.lang._ndarray import Ndarray, ScalarNdarray
 from quadrants.lang._ndrange import GroupedNDRange, _Ndrange
 from quadrants.lang.any_array import AnyArray
@@ -38,7 +46,6 @@ from quadrants.lang.matrix import (
     MatrixType,
     Vector,
     VectorNdarray,
-    VectorType,
     make_matrix,
 )
 from quadrants.lang.mesh import (
@@ -60,6 +67,7 @@ from quadrants.lang.util import (
     is_quadrants_class,
     python_scope,
     quadrants_scope,
+    to_numpy_type,
     warning,
 )
 from quadrants.types.enums import SNodeGradType
@@ -77,7 +85,7 @@ from quadrants.types.primitive_types import (
 )
 
 if TYPE_CHECKING:
-    from .ast.ast_transformer_utils import ASTTransformerGlobalContext
+    from .ast.ast_transformer_utils import KernelCompileContext
 
 
 @quadrants_scope
@@ -222,12 +230,18 @@ def validate_subscript_index(value, index):
 def subscript(ast_builder, value, *_indices, skip_reordered=False):
     dbg_info = _qd_core.DebugInfo(get_runtime().get_current_src_info())
     ast_builder = get_runtime().compiling_callable.ast_builder()
+    # Stale-field guard (see PyQuadrants.generation): this is the single choke point where a
+    # field -- a member of a template instance or a direct template arg -- enters compiled IR.
+    # A field under a finalized program must be refused before its dangling SNode pointers are
+    # lowered (use-after-free otherwise).
+    if isinstance(value, Field):
+        value._check_not_stale()
     # Ndarray from struct template field: resolve via the AnyArray cache populated by _predeclare_struct_ndarrays
     # during kernel compilation.
     if isinstance(value, Ndarray):
-        gc = getattr(get_runtime(), "_current_global_context", None)
-        if gc is not None:
-            arr = gc.ndarray_to_any_array.get(id(value))
+        kernel_ctx = get_runtime()._current_kernel_compile_context
+        if kernel_ctx is not None:
+            arr = kernel_ctx.current_pass.ndarray_to_any_array.get(id(value))
             if arr is not None:
                 value = arr
         if isinstance(value, Ndarray):
@@ -402,20 +416,45 @@ class SrcInfoGuard:
         self.info_stack.pop()
 
 
+# [ad-grad-hv] ndarray grad companions inherit the primal's host_visible
+# placement (default on; QD_AD_GRAD_HV=0 reverts to device-private companions).
+try:
+    import os as _os
+
+    _AD_GRAD_HV = _os.environ.get("QD_AD_GRAD_HV", "1") != "0"
+except ValueError:
+    _AD_GRAD_HV = True
+
+
+DEFAULT_CONTAINER_ALIAS_CACHE_SIZE = 1024
+
+
 class PyQuadrants:
     def __init__(self, kernels=None):
         self.materialized = False
         self._prog: Program | None = None
-        self._arch: Arch | None = None
+        # Program generation: bumped on every ``reset()`` (i.e. every re-``qd.init``). Python
+        # objects that own C++ state tied to a specific Program (``Field``) record the
+        # generation they were created under and refuse to operate once it is stale. Without
+        # this, a re-init leaves those objects pointing into the finalized Program's memory
+        # (``Program::finalize`` resets the process-global HostMemoryPool) and any later use is
+        # use-after-free -- silent corruption or SIGSEGV. ``Ndarray`` already had the equivalent
+        # guard (``Ndarray._reset``); this closes the same hole for ``Field``.
+        self.generation = 0
+        # Fields created under this program (incremented by ``Field.__init__``). Lets ``reset()``
+        # warn only when a re-init actually orphans user fields (module-internal kernels are
+        # carried across by design and recompile cleanly under the new program).
+        self.fields_alive = 0
         self.src_info_stack = []
         self.inside_kernel: bool = False
         self.compilation_lock = threading.RLock()
         self._compiling_callable: KernelCxx | Kernel | Function | None = None
-        self._current_global_context: "ASTTransformerGlobalContext | None" = None
+        self._current_kernel_compile_context: "KernelCompileContext | None" = None
         self.global_vars = []
         self.grad_vars = []
         self.dual_vars = []
         self.matrix_fields = []
+        self.field_initializers = FieldInitializers()
         self.default_fp = f32
         self.default_ip = i32
         self.default_up = u32
@@ -429,8 +468,12 @@ class PyQuadrants:
         self.unfinalized_fields_builder = {}
         self.print_non_pure: bool = False
         self.short_circuit_operators: bool = False
+        self.container_alias_cache_size = DEFAULT_CONTAINER_ALIAS_CACHE_SIZE
         self.unrolling_limit: int = 0
         self.src_ll_cache: bool = True
+        # C0-S: set by clear() once this runtime's Program has been torn
+        # down; field expressions created under it are dead afterwards.
+        self.cleared = False
 
     @property
     def compiling_callable(self) -> KernelCxx | Kernel | Function:
@@ -452,6 +495,12 @@ class PyQuadrants:
     def clear_compiled_functions(self):
         for k in self.kernels:
             k.materialized_kernels.clear()
+            # C0-S: launch_kernel consults compiled_kernel_data_by_key
+            # directly; leaving it populated re-served the stale artifact
+            # even after the materialized_kernels clear (the round-2 fix
+            # probe crashed for exactly this reason).
+            k.compiled_kernel_data_by_key = {}
+            k._last_compiled_kernel_data = None
 
     def finalize_fields_builder(self, builder):
         self.unfinalized_fields_builder.pop(builder)
@@ -497,6 +546,7 @@ class PyQuadrants:
     def create_program(self):
         if self._prog is None:
             self._prog = _qd_core.Program()
+            _register_exit_cache_dump()
 
     @staticmethod
     def materialize_root_fb(is_first_call):
@@ -588,21 +638,22 @@ class PyQuadrants:
         self.grad_vars.clear()
         self.dual_vars.clear()
         self.matrix_fields.clear()
+        self.field_initializers.run()
 
     def _register_signal_handlers(self):
         if self._signal_handler_registry is None:
             self._signal_handler_registry = _qd_core.HackedSignalRegister()
 
     def clear(self):
+        self.field_initializers.clear()
         if self._prog:
             self._prog.finalize()
             self._prog = None
         self._signal_handler_registry = None
         self.materialized = False
+        self.cleared = True
 
     def sync(self):
-        if is_python_backend():
-            return
         self.materialize()
         assert self._prog is not None
         try:
@@ -612,6 +663,28 @@ class PyQuadrants:
             if wrapped is e:
                 raise
             raise wrapped from None
+        self._flush_python_print_buffer()
+
+    @staticmethod
+    def _flush_python_print_buffer():
+        # A53: kernel prints land in the C++ python print buffer whenever a
+        # wrapped sys.stdout was detected at import (shell.py) -- flush them to
+        # sys.__stdout__ (the real fd) here, restoring the documented
+        # "prints take effect at qd.sync()" semantics for capfd/capsys/Jupyter
+        # alike. No-op when the buffer path is disabled (C++ already wrote to
+        # the real fd). Late imports guarded: shell imports kernel machinery,
+        # so import it lazily to avoid an import cycle.
+        from quadrants.lang.shell import pybuf_enabled
+
+        if not pybuf_enabled:
+            return
+        try:
+            buf = _qd_core.pop_python_print_buffer()
+        except Exception:  # noqa: BLE001 - flush must never break sync
+            return
+        if buf:
+            sys.__stdout__.write(buf)
+            sys.__stdout__.flush()
 
 
 pyquadrants = PyQuadrants()
@@ -619,6 +692,37 @@ pyquadrants = PyQuadrants()
 
 def get_runtime() -> PyQuadrants:
     return pyquadrants
+
+
+# A56: interpreter shutdown does not reliably destroy the Program -- co-imported heavy
+# frameworks (torch is pulled in transitively by ``import quadrants`` whenever it is
+# installed) change module-clear ordering so ``~Program`` (and the kernel-cache dump that
+# lives in ``Program::finalize``) never runs. The offline cache then misses on the next
+# process: the Python-side L1/L2 entries are written eagerly, but the C++ artifacts they
+# name are never dumped. Flush the dump via atexit instead. Only the dump, not finalize():
+# other exit hooks may still use the runtime, and ``KernelCompilationManager::dump`` is
+# idempotent (it moves out and clears ``caching_kernels_``), so the finalize-time dump
+# no-ops after ours.
+_exit_cache_dump_registered = False
+
+
+def _register_exit_cache_dump() -> None:
+    global _exit_cache_dump_registered
+    if _exit_cache_dump_registered:
+        return
+    _exit_cache_dump_registered = True
+
+    def _dump_caches_at_exit():
+        # Late-bind through the module global: ``reset()`` swaps in a fresh PyQuadrants
+        # (and Program) after this hook was registered.
+        prog = getattr(pyquadrants, "_prog", None)
+        if prog is not None:
+            try:
+                prog.dump_cache_data_to_disk()
+            except Exception:  # noqa: BLE001 - shutdown must not raise
+                pass
+
+    atexit.register(_dump_caches_at_exit)
 
 
 _reset_hooks: list[Callable[[], None]] = []
@@ -633,8 +737,17 @@ def reset():
     global pyquadrants
     old_ndarrays = pyquadrants.ndarrays
     old_kernels = pyquadrants.kernels
+    old_generation = pyquadrants.generation
+    old_fields_alive = pyquadrants.fields_alive
     pyquadrants.clear()
     pyquadrants = PyQuadrants(old_kernels)
+    pyquadrants.generation = old_generation + 1
+    if old_kernels and old_fields_alive:
+        _logging.warn(
+            f"qd.reset()/re-init: {old_fields_alive} field(s) created under the previous program "
+            f"still have live Python objects. They are stale and will raise on any use; "
+            f"re-create their owning objects under the new program."
+        )
     for nd in old_ndarrays:
         nd._reset()
     for k in old_kernels:
@@ -796,6 +909,11 @@ def create_field_member(dtype, name, needs_grad, needs_dual):
     x.ptr = _qd_core.expr_field(x.ptr, dtype)
     x.ptr.set_name(name)
     x.ptr.set_grad_type(SNodeGradType.PRIMAL)
+    # C0-S: remember the runtime this field was born under; a kernel
+    # materializing under a different, already-cleared runtime would resolve
+    # this expr against a freed Program (SNodeType::place asserts, garbage
+    # dims, SIGSEGV) -- refused loudly at materialize time instead.
+    x._qd_owner_runtime = get_runtime()
     pyquadrants.global_vars.append(x)
 
     x_grad = None
@@ -845,7 +963,10 @@ def _field(
     offset=None,
     needs_grad=False,
     needs_dual=False,
+    *,
+    fill: _FillValue | None = None,
 ):
+    captured_fill_value = capture_fill_value(fill)
     x, x_grad, x_dual, x_grad_checkbit = create_field_member(dtype, name, needs_grad, needs_dual)
     x = ScalarField(x)
     if x_grad:
@@ -900,11 +1021,10 @@ def _field(
         #     ``build_struct_for`` permute canonical user indices into physical storage order at the AST level (same
         #     rewrite mechanism as layout-tagged ndarrays).
         #
-        # This replaces the legacy scheme of building a nested stack of rank-1 dense SNodes (one per axis), which
-        # doubled the number of ``linearize`` / SNode ``lookup`` operations per subscript for no memory-layout benefit
-        # (physical byte order is determined by the shape-permutation, not by SNode nesting depth). See the CHI IR
-        # comparison in ``perso_hugh/doc/regression_2026apr23_stork_log.md`` (Experiment N+1) and the byte-identity
-        # regression tests in ``tests/python/test_tensor_layout_physical_bytes.py``.
+        # A nested stack of rank-1 dense SNodes (one per axis) doubles the number of ``linearize`` / SNode ``lookup``
+        # operations per subscript for no memory-layout benefit (physical byte order is determined by the
+        # shape-permutation, not by SNode nesting depth). See the byte-identity regression tests in
+        # ``tests/python/test_tensor_layout_physical_bytes.py``.
         flat_axis_seq = list(range(dim))
         phys_offset = offset
         if order is not None and offset is not None:
@@ -932,11 +1052,12 @@ def _field(
                 object.__setattr__(x_grad, "_qd_layout", _qd_layout)  # type: ignore[attr-defined]
             if x_dual is not None:
                 object.__setattr__(x_dual, "_qd_layout", _qd_layout)  # type: ignore[attr-defined]
+    get_runtime().field_initializers.add(x, captured_fill_value)
     return x
 
 
 @python_scope
-def field(dtype, shape=None, *args, **kwargs):
+def field(dtype, shape=None, *args, fill: _FillValue | None = None, **kwargs):
     """Defines a Quadrants field.
 
     A Quadrants field can be viewed as an abstract N-dimensional array, hiding away the complexity of how its
@@ -955,6 +1076,8 @@ def field(dtype, shape=None, *args, **kwargs):
             adjoint field to store the gradients.
         needs_dual (bool, optional): whether this field participates in autodiff (forward mode) and thus needs a dual
             field to store the gradients.
+        fill (optional): Initial value, applied once when the field is materialized. Defaults to None (no explicit
+            initialization). Unlike calling ``field.fill()``, this does not materialize fields immediately.
 
     Example::
 
@@ -975,35 +1098,26 @@ def field(dtype, shape=None, *args, **kwargs):
     """
     if isinstance(shape, numbers.Number):
         shape = (shape,)
-    if is_python_backend():
-        if shape is None:
-            shape = ()
-        from . import _py_tensor as py_tensor  # pylint: disable=C0415
-        from .util import dtype_to_torch_dtype  # pylint: disable=C0415
-
-        batch_ndim = len(shape)
-        if isinstance(dtype, MatrixType):
-            if dtype.ndim == 1:
-                shape = (*shape, dtype.n)
-            else:
-                shape = (*shape, dtype.n, dtype.m)
-            dtype = dtype.dtype
-        dtype = dtype_to_torch_dtype(dtype)
-        return py_tensor.create_tensor(shape, dtype, batch_ndim=batch_ndim)
     if isinstance(dtype, MatrixType):
         if dtype.ndim == 1:
-            return Vector.field(dtype.n, dtype.dtype, shape, *args, **kwargs)
-        return Matrix.field(dtype.n, dtype.m, dtype.dtype, shape, *args, **kwargs)
-    return _field(dtype, shape, *args, **kwargs)
+            return Vector.field(dtype.n, dtype.dtype, shape, *args, fill=fill, **kwargs)
+        return Matrix.field(dtype.n, dtype.m, dtype.dtype, shape, *args, fill=fill, **kwargs)
+    return _field(dtype, shape, *args, fill=fill, **kwargs)
 
 
 @python_scope
-def ndarray(dtype, shape, needs_grad=False):
+def ndarray(dtype, shape, needs_grad=False, host_visible=False, *, fill: _FillValue | None = None):
     """Defines a Quadrants ndarray with scalar elements.
 
     Args:
         dtype (Union[DataType, MatrixType]): Data type of each element. This can be either a scalar type like qd.f32 or a compound type like qd.types.vector(3, qd.i32).
         shape (Union[int, tuple[int]]): Shape of the ndarray.
+        host_visible (bool): Opt-in (R5). Allocate this ndarray's backing buffer host-mappable
+            (Metal ``MTLStorageModeShared``) so ``to_numpy`` / ``from_numpy`` skip the
+            bridge-kernel copy and become a plain map+memcpy. Use for per-step host
+            traffic buffers (e.g. obs/readback); leave the default for GPU-only data.
+        fill (optional): Initial scalar or per-component values, applied before returning the ndarray. None (default)
+            preserves the allocator's default values. Gradient buffers are not filled.
 
     Example:
         The code below shows how a Quadrants ndarray with scalar elements can be declared and defined::
@@ -1017,31 +1131,16 @@ def ndarray(dtype, shape, needs_grad=False):
     # primal
     if isinstance(shape, numbers.Number):
         shape = (shape,)
-    if is_python_backend():
-        from . import _py_tensor as py_tensor  # pylint: disable=C0415
-        from .util import dtype_to_torch_dtype  # pylint: disable=C0415
-
-        batch_ndim = len(shape)
-        if type(dtype) is VectorType:
-            shape = (*shape, dtype.n)
-            dtype = dtype.dtype
-        elif type(dtype) is MatrixType:
-            shape = (*shape, dtype.n, dtype.m)
-            dtype = dtype.dtype
-        if type(shape) == int:
-            shape = (shape,)
-        dtype = dtype_to_torch_dtype(dtype)
-        return py_tensor.create_tensor(shape, dtype, batch_ndim=batch_ndim)
     if not all((isinstance(x, int) or isinstance(x, np.integer)) and x > 0 and x <= 2**31 - 1 for x in shape):
         raise QuadrantsRuntimeError(f"{shape} is not a valid shape for ndarray")
     if dtype in all_types:
         dt = cook_dtype(dtype)
-        x = ScalarNdarray(dt, shape)
+        x = ScalarNdarray(dt, shape, host_visible=host_visible)
     elif isinstance(dtype, MatrixType):
         if dtype.ndim == 1:
-            x = VectorNdarray(dtype.n, dtype.dtype, shape)
+            x = VectorNdarray(dtype.n, dtype.dtype, shape, host_visible=host_visible)
         else:
-            x = MatrixNdarray(dtype.n, dtype.m, dtype.dtype, shape)
+            x = MatrixNdarray(dtype.n, dtype.m, dtype.dtype, shape, host_visible=host_visible)
         dt = dtype.dtype
     else:
         raise QuadrantsRuntimeError(f"{dtype} is not supported as ndarray element type")
@@ -1051,9 +1150,18 @@ def ndarray(dtype, shape, needs_grad=False):
             raise QuadrantsRuntimeError(
                 f"{dt} is not supported for ndarray with `needs_grad=True` or `needs_dual=True`."
             )
-        x_grad = ndarray(dtype, shape, needs_grad=False)
+        # [ad-grad-hv] The grad companion inherits the primal's host_visible
+        # placement: host-visible primals (e.g. the per-step host-traffic
+        # buffers the warp-bridge allocates) previously got device-private
+        # grads, so every `.grad.to_numpy()/from_numpy()` paid the bridge
+        # kernel + per-call sync drain (the "grad-buffer bridge",
+        # §一百零一 C2 ②). Inheriting routes those reads/writes through the R5
+        # map+memcpy fast path (bit-identical bytes). QD_AD_GRAD_HV=0 reverts
+        # to the legacy device-private companion.
+        grad_hv = host_visible if _AD_GRAD_HV else False
+        x_grad = ndarray(dtype, shape, needs_grad=False, host_visible=grad_hv)
         x._set_grad(x_grad)  # type: ignore[arg-type]
-    return x
+    return apply_initial_ndarray_fill(x, fill)
 
 
 @quadrants_scope
@@ -1328,7 +1436,9 @@ def static(x, *xs) -> Any:
     if isinstance(x, (FunctionType, MethodType, BoundQuadrantsCallable, QuadrantsCallable)):
         return x
 
-    raise ValueError(f"Input to qd.static must be compile-time constants or global pointers, instead of {type(x)}")
+    raise QuadrantsSyntaxError(
+        f"Input to qd.static must be compile-time constants or global pointers, instead of {type(x)}"
+    )
 
 
 @quadrants_scope
@@ -1354,11 +1464,6 @@ def grouped(x):
     """
     if isinstance(x, _Ndrange):
         return x.grouped()
-    if is_python_backend():
-        shape = x.shape
-        if len(shape) == 0:
-            return [Matrix([])]
-        return [Matrix(list(idx)) for idx in np.ndindex(*shape)]
     return x
 
 
@@ -1375,13 +1480,6 @@ def stop_grad(x):
 
 def current_cfg():
     return get_runtime().prog.config()
-
-
-_ARCH_PYTHON = _qd_core.Arch.python
-
-
-def is_python_backend() -> bool:
-    return get_runtime()._arch == _ARCH_PYTHON
 
 
 def default_cfg():
@@ -1435,9 +1533,55 @@ def mesh_relation_access(mesh, from_index, to_element_type):
     raise RuntimeError("Relation access should be with a mesh instance!")
 
 
+def copy(dst, src, count=None):
+  """Copies `src` into the ndarray `dst`.
+
+  Python-scope convenience that mirrors warp's ``wp.copy``: fills an
+  existing ndarray from another ndarray or from host data.
+
+  Args:
+    dst (Ndarray): Destination ndarray.
+    src (Ndarray | numpy.ndarray | list | tuple): Source data. Ndarray
+      sources are copied elementwise via ``copy_from`` (shapes must
+      match); host data is cast to `dst`'s dtype and reshaped to `dst`'s
+      numpy shape (element dims appended for vector/matrix dtypes).
+    count (int, optional): Number of leading elements of `dst` to fill
+      (host-data sources only). ``None`` copies everything.
+
+  Returns:
+    Ndarray: The destination ndarray, for chaining.
+  """
+  import numpy as np
+
+  if hasattr(src, "copy_from"):
+    if count is not None:
+      raise ValueError("count is only supported for host-data sources")
+    dst.copy_from(src)
+    return dst
+  arr = np.asarray(src)
+  shape = tuple(dst.shape)
+  n_total = int(np.prod(shape, dtype=np.int64)) if shape else 1
+  if arr.size % n_total != 0:
+    raise ValueError(f"src size {arr.size} is not divisible by dst size {n_total}")
+  elem = arr.size // n_total
+  elem_shape = shape + ((elem,) if elem > 1 else ())
+  arr = arr.reshape(elem_shape)
+  elem_dt = getattr(dst.dtype, "dtype", dst.dtype)
+  arr = arr.astype(to_numpy_type(elem_dt), copy=False)
+  if count is not None:
+    # from_numpy is whole-array only; fill the leading `count` elements over a
+    # host readback of the current contents (documented convenience cost).
+    whole = dst.to_numpy().reshape(elem_shape).copy()
+    whole.reshape(-1)[: count * elem] = arr.reshape(-1)[: count * elem]
+    dst.from_numpy(whole)
+    return dst
+  dst.from_numpy(arr)
+  return dst
+
+
 __all__ = [
     "axes",
-    "deactivate_all_snodes",
+    "copy",    "deactivate_all_snodes",
     "field",
     "grouped",
     "ndarray",

@@ -11,6 +11,18 @@ struct CompileConfig {
   Arch arch;
   bool debug;
   bool cfg_optimization;
+  // A24 Phase 1: skip the cfg pass for kernels whose IR statement count exceeds
+  // this threshold (its data structures scale superlinearly on huge kernels).
+  // 0 disables the skip. Default 50000 (A54 recalibration): the 150000 of
+  // Phase 1 let a 143k-statement scalarized SPIR-V kernel (ccd_hfield) through,
+  // where the pass held 9 GB; typical kernels are a few thousand statements.
+  std::size_t cfg_auto_skip_threshold;
+  // A54: same guard for the whole advanced-optimization simplify loop. Its
+  // passes (constant fold / die / alg_simp / LICM / simplify / CSE) iterated to
+  // a fixpoint also scale superlinearly; on a 150k+-statement scalarized SPIR-V
+  // kernel they held several GB for minutes. Above the threshold the light
+  // path runs instead (semantics identical, less optimized). 0 disables.
+  std::size_t advanced_optimization_auto_skip_threshold;
   bool check_out_of_bound;
   bool validate_autodiff;
   int simd_width;
@@ -58,6 +70,28 @@ struct CompileConfig {
   // always capture (force the sparse path - useful for tests that pin the reducer-backed sizing) or to a very large
   // value to always disable it.
   std::size_t ad_stack_sparse_threshold_bytes{100u * 1024u * 1024u};
+
+  // C2 (mujocoqd/spirv-vectorize): SIMD-within-thread vectorization of serial
+  // innermost loops on the SPIR-V backends. When on, an innermost runtime
+  // `range` loop whose memory accesses are provably stride-1 on ndarray args
+  // is rewritten at SPIR-V emission into [scalar align-up prologue] +
+  // [float4 vector main loop] + [scalar remainder]; loop-carried reductions
+  // keep a sequential scalar accumulator so results stay bitwise identical to
+  // the scalar path. Metal/Vulkan only; physical-storage-buffer devices only.
+  bool spirv_vectorize{false};
+
+  // mujocoqd/reassociate-flag: opt-in FP reassociation of the loop-carried
+  // scalar reduction accumulators inside the C2 vector main loop. When on,
+  // qualifying reductions (add/mul on either side, or sub with the
+  // accumulator on the LHS) become k=4 partial sums (stride-4) with a tree
+  // merge at loop exit, and the order-barrier inner lane loop is dropped for
+  // them: results are NO longer bitwise identical to the scalar path
+  // (probe-measured payoff 1.5-2.8x on under-occupied long-chain solver
+  // shapes; worst rel-err vs an f64 reference ~1e-6, inside the 1e-5 physics
+  // gate). Implies spirv_vectorize: the mechanism only exists inside the C2
+  // vector path, so a bare reassociate=true silently enabling nothing would
+  // be a footgun. Metal/Vulkan only.
+  bool reassociate{false};
 
   int saturating_grid_dim;
   int max_block_dim;

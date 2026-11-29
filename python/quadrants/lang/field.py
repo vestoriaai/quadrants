@@ -137,6 +137,7 @@ def _patch_field_dlpack_canonical(capsule, layout):
 
 
 if TYPE_CHECKING:
+    from quadrants.lang._ndarray import Ndarray
     from quadrants.lang.expr import Expr
 
 _ARCH_METAL = _qd_core.Arch.metal
@@ -161,7 +162,7 @@ def _compute_torch_mps_supports_dlpack_bytes_offset() -> bool:
 _TORCH_MPS_SUPPORTS_DLPACK_BYTES_OFFSET = _compute_torch_mps_supports_dlpack_bytes_offset()
 
 
-def _is_aos_struct_member(field: "Field") -> bool:
+def _is_aos_struct_member(field: "Field | Ndarray") -> bool:
     """True when *field* is a member of a multi-member StructField with AOS layout.
 
     AOS struct members have interleaved memory (stride = sizeof(cell)), but the C++ DLPack export emits contiguous
@@ -173,6 +174,9 @@ def _is_aos_struct_member(field: "Field") -> bool:
     (num_ch == 1, each component in its own subtree -- DLPack strides are wrong) or AOS struct member (num_ch > n*m,
     interleaved with other struct members). Only num_ch == n*m (standalone AOS) is safe for zero-copy.
     """
+    if not isinstance(field, Field):
+        return False
+
     try:
         from quadrants.lang.matrix import MatrixField  # pylint: disable=C0415
 
@@ -184,7 +188,7 @@ def _is_aos_struct_member(field: "Field") -> bool:
         return False
 
 
-def _can_zerocopy_field(field: "Field", *, is_scalar: bool = False, is_ndarray: bool = False) -> bool:
+def _can_zerocopy_field(field: "Field | Ndarray", *, is_scalar: bool = False, is_ndarray: bool = False) -> bool:
     """Check whether zero-copy DLPack export is available for this field on the current backend."""
     dtype = field.dtype
     if dtype not in _DLPACK_SUPPORTED_DTYPES:
@@ -202,7 +206,9 @@ def _can_zerocopy_field(field: "Field", *, is_scalar: bool = False, is_ndarray: 
     return True
 
 
-def _try_zerocopy_torch(field: "Field", *, copy, device=None, is_scalar: bool = False, is_ndarray: bool = False):
+def _try_zerocopy_torch(
+    field: "Field | Ndarray", *, copy, device=None, is_scalar: bool = False, is_ndarray: bool = False
+):
     """Try to return a zero-copy torch tensor via DLPack.
 
     Returns the tensor on success. When ``copy is False``, raises ``ValueError`` if zero-copy is not available. When
@@ -263,7 +269,7 @@ class _DLPackV1Adapter:
         return (1, 0)  # kDLCPU = 1
 
 
-def _try_zerocopy_numpy(field: "Field", *, copy, is_scalar: bool = False, is_ndarray: bool = False):
+def _try_zerocopy_numpy(field: "Field | Ndarray", *, copy, is_scalar: bool = False, is_ndarray: bool = False):
     """Try to return a zero-copy numpy array via DLPack.
 
     Returns the array on success, or ``None`` when zero-copy is unsupported and ``copy`` is not ``False``. Raises
@@ -311,6 +317,8 @@ class Field:
         vars (List[Expr]): Field members.
     """
 
+    _qd_layout: tuple[int, ...]
+
     def __init__(self, _vars):
         assert all(_vars)
         self.vars = _vars
@@ -320,6 +328,27 @@ class Field:
         self._shape: tuple[int, ...] | None = None
         self._dtype: DataTypeCxx | None = None
         self.__name: str | None = None
+        # Program generation this field was created under (see PyQuadrants.generation).
+        self._qd_generation = impl.get_runtime().generation
+        impl.get_runtime().fields_alive += 1
+
+    def _check_not_stale(self) -> None:
+        """Raise if this field belongs to a finalized program (a re-``qd.init`` happened).
+
+        A field's C++ SNode/storage live inside the Program that created it. After
+        ``qd.reset()`` that Program is finalized and its host memory pool reset, so the
+        surviving Python object's pointers are dangling; using it is use-after-free. This is the
+        ``Field`` counterpart of ``Ndarray._reset``.
+        """
+        gen = getattr(self, "_qd_generation", None)
+        if gen is not None and gen != impl.get_runtime().generation:
+            raise QuadrantsRuntimeError(
+                "This qd.Field was created under a program that has been finalized by a "
+                "subsequent qd.init()/qd.reset() call. Python fields cannot outlive their "
+                "program; re-create the field (and its owning object) after re-init. "
+                f"(field generation {gen}, current program generation "
+                f"{impl.get_runtime().generation})"
+            )
 
     # TODO: why do we have snode and _snode, that return the same thing?
     @property
@@ -517,6 +546,8 @@ class Field:
         """
         if not isinstance(other, Field):
             raise TypeError("Cannot copy from a non-field object")
+        self._check_not_stale()
+        other._check_not_stale()
         if self.shape != other.shape:
             raise ValueError(f"qd.field shape {self.shape} does not match" f" the source field shape {other.shape}")
         from quadrants._kernels import tensor_to_tensor  # pylint: disable=C0415
@@ -619,6 +650,7 @@ class ScalarField(Field):
 
     def fill(self, val):
         """Fills this scalar field with a specified value."""
+        self._check_not_stale()
         self._require_placed()
         if in_python_scope():
             from quadrants._kernels import fill_field  # pylint: disable=C0415
@@ -640,6 +672,7 @@ class ScalarField(Field):
             copy: ``True`` (default) returns an independent copy, ``False`` requires zero-copy or raises,
                 ``None`` uses zero-copy when available and falls back to a copy otherwise.
         """
+        self._check_not_stale()
         self._require_placed()
         if copy is not True:
             arr = _try_zerocopy_numpy(self, copy=copy, is_scalar=True)
@@ -674,6 +707,7 @@ class ScalarField(Field):
             copy: ``True`` (default) returns an independent copy, ``False`` requires zero-copy or raises,
                 ``None`` uses zero-copy when available and falls back to a copy otherwise.
         """
+        self._check_not_stale()
         self._require_placed()
         if copy is not True:
             result = _try_zerocopy_torch(self, copy=copy, device=device, is_scalar=True)
@@ -706,6 +740,7 @@ class ScalarField(Field):
     @python_scope
     def from_numpy(self, arr):
         """Copies the data from a `numpy.ndarray` into this field."""
+        self._check_not_stale()
         self._require_placed()
         if not arr.flags.c_contiguous:
             import numpy as np  # pylint: disable=C0415
@@ -715,12 +750,14 @@ class ScalarField(Field):
 
     @python_scope
     def __setitem__(self, key, value):
+        self._check_not_stale()
         self._require_placed()
         self._initialize_host_accessors()
         self.host_accessors[0].setter(value, *self._pad_key(key))  # type: ignore
 
     @python_scope
     def __getitem__(self, key):
+        self._check_not_stale()
         self._require_placed()
         self._initialize_host_accessors()
         # Check for potential slicing behaviour

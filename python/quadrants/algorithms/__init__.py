@@ -21,6 +21,10 @@ from ._scan import (
     exclusive_scan_min,
     exclusive_scan_scratch_slots,
 )
+from ._segmented import (
+    sort_segmented,
+    sort_segmented_scratch_slots,
+)
 from ._select import select, select_scratch_slots
 
 __all__ = [
@@ -40,4 +44,6 @@ __all__ = [
     "select_scratch_slots",
     "sort",
     "sort_scratch_slots",
+    "sort_segmented",
+    "sort_segmented_scratch_slots",
 ]

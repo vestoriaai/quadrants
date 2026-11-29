@@ -4,8 +4,10 @@
 #include "quadrants/rhi/impl_support.h"
 #include "quadrants/rhi/metal/metal_api.h"
 #include <memory>
+#include <mutex>
 #include <regex>
 #include <unordered_set>
+#include <atomic>
 
 // clang-format off
 #if defined(__APPLE__) && defined(__OBJC__)
@@ -37,6 +39,7 @@ DEFINE_METAL_ID_TYPE(MTLComputeCommandEncoder);
 DEFINE_METAL_ID_TYPE(MTLRenderCommandEncoder);
 DEFINE_METAL_ID_TYPE(CAMetalDrawable);
 DEFINE_METAL_ID_TYPE(MTLDepthStencilState);
+DEFINE_METAL_ID_TYPE(MTLHeap);
 DEFINE_OBJC_TYPE(CAMetalLayer);
 DEFINE_OBJC_TYPE(MTLVertexDescriptor);
 DEFINE_OBJC_TYPE(MTLRenderPassDescriptor);
@@ -85,6 +88,11 @@ struct MetalMemory : public rhi_impl::NonAssignable {
   MTLBuffer_id mtl_buffer() const;
   size_t size() const;
   RhiResult mapped_ptr(void **mapped_ptr) const;
+  // Whether this allocation lives in host-visible memory (this RHI maps `can_map` to
+  // `MTLStorageModeShared`; see `MetalDevice::allocate_memory`). Readbacks source-side
+  // gate on this: a can_map buffer can be memcpy'd out directly once the stream drains,
+  // no staging blit needed.
+  bool can_map() const { return can_map_; }
 
  private:
   MTLBuffer_id mtl_buffer_;
@@ -382,6 +390,13 @@ class MetalCommandList final : public CommandList {
                   const ImageCopyParams &params) override;
   void set_line_width(float width) override;
 
+  // A72: per-task kernel profiling via the command-buffer GPUStartTime/GPUEndTime
+  // span (the MTLCounterSampleBuffer sampled path reads all-zero on Apple GPUs).
+  // GfxRuntime opens one scope per task and flushes per task in profiler mode, so
+  // each submitted command buffer carries exactly one kernel.
+  void begin_profiler_scope(const std::string &kernel_name) override;
+  void end_profiler_scope() override;
+
   MTLCommandBuffer_id finalize();
   // If noclear is false, ignore whatever is set in details
   // This may be used to "resume" the current renderpass
@@ -413,6 +428,11 @@ class MetalCommandList final : public CommandList {
   // Buffers accessed via physical storage buffer pointers in the next dispatch.
   // Needed for Metal hazard tracking since these are not explicitly bound.
   std::vector<DeviceAllocation> tracked_physical_buffers_;
+
+  // A72 profiler scope: name carried to MetalStream::submit, which consumes it
+  // and attaches the completion handler that attributes this buffer's GPU time
+  // span to it.
+  std::string profiler_scope_name_;
 
   // For renderpass resuming, track whether a renderpass has been started
   // Used to override LoadAction, to prevent uninteded clearing when resuming
@@ -461,6 +481,7 @@ class MetalStream final : public Stream {
   const MetalDevice *device_;
   MTLCommandQueue_id mtl_command_queue_;
   std::vector<MTLCommandBuffer_id> pending_cmdbufs_;
+  uint64_t gpu_time_seq_ = 0;  // QD_GPU_TIME debug sequence counter
   bool owns_queue_{true};
   bool is_destroyed_{false};
 };
@@ -521,6 +542,16 @@ class MetalDevice final : public GraphicsDevice {
     return mtl_device_;
   }
 
+  // A72 metal kernel profiler: attribution source is each scoped command buffer's
+  // GPUStartTime/GPUEndTime span, pushed by the completion handler into the device
+  // sink; GfxRuntime::synchronize drains it via profiler_flush_sampled_time.
+  void profiler_sync() override;
+  size_t profiler_get_sampler_count() override {
+    return 0;
+  }
+  std::vector<std::pair<std::string, double>> profiler_flush_sampled_time() override;
+  void profiler_record(std::string kernel_name, double gpu_ms);
+
   static MetalDevice *create();
   static MetalDevice *create_with_external_queue(uint64_t external_queue_ptr);
   void destroy();
@@ -530,6 +561,12 @@ class MetalDevice final : public GraphicsDevice {
   RhiResult allocate_memory(const AllocParams &params, DeviceAllocation *out_devalloc) override;
   DeviceAllocation import_mtl_buffer(MTLBuffer_id buffer);
   void dealloc_memory(DeviceAllocation handle) override;
+
+  // P2 (perf/flush-revival) A1 挂账③: resident-class VA 预留占位。从 QD_METAL_VA_RESERVE 门下的
+  // 设备生命期专用 MTLHeap 放置一块 buffer; 堆 VA 与常规 newBufferWithLength 分配永不交叠, 使常驻类
+  // gpuAddress 免于短命 args/metadata buffer 的 VA 复用(§五十二 stale PSB 指针路由通道的 VA 侧封死)。
+  // 堆满/创建失败返回 nil, 调用方回退常规分配(零硬失败面)。实现见 metal_device.mm。
+  MTLBuffer_id place_va_reserve_buffer(size_t size);
 
   uint64_t get_memory_physical_pointer(DeviceAllocation handle) override;
 
@@ -547,6 +584,12 @@ class MetalDevice final : public GraphicsDevice {
   RhiResult map(DeviceAllocation alloc, void **mapped_ptr) override;
   void unmap(DevicePtr ptr) override;
   void unmap(DeviceAllocation ptr) override;
+
+  RhiResult readback_data(DevicePtr *device_ptr,
+                          void **data,
+                          size_t *size,
+                          int num_alloc = 1,
+                          const std::vector<StreamSemaphore> &wait_sema = {}) noexcept override;
 
   RhiResult create_pipeline(Pipeline **out_pipeline,
                             const PipelineSourceDesc &src,
@@ -575,15 +618,48 @@ class MetalDevice final : public GraphicsDevice {
   MTLFunction_id get_mtl_function(MTLLibrary_id mtl_lib, const std::string &func_name) const;
   MTLLibrary_id get_mtl_library(const std::string &source) const;
 
+  // A69: Metal shader-compiler math mode. `fast_math` is a Program-level
+  // CompileConfig flag that the LLVM backends already honour; MSL compilation
+  // used to leave MTLCompileOptions at Metal's default (fast math ON), so a
+  // user setting `fast_math=False` still got FMA contraction / reassociation
+  // on metal and could not reach CPU bit-parity. Default true == old behaviour.
+  void set_fast_math(bool enabled) {
+    fast_math_ = enabled;
+  }
+  bool fast_math() const {
+    return fast_math_;
+  }
+
  private:
+  friend class MetalStream;
+  friend class MetalCommandList;
+
   MTLDevice_id mtl_device_;
   rhi_impl::SyncedPtrStableObjectList<MetalMemory> memory_allocs_;
+  // H4: 延迟释放。qd kernel 经参数结构体里的裸 gpuAddress 访问 ndarray, 命令缓冲
+  // 不持有这类间接引用; 立即释放会让在途 kernel 写已回收显存(BIF0 page fault)。
+  // dealloc 先入队, 由下一个提交的命令缓冲完成回调真正释放(FIFO 队列保证之前工作
+  // 均已完成)。
+  std::mutex deferred_free_mu_;
+  std::vector<MetalMemory *> deferred_frees_;
+  // P2 (perf/flush-revival): resident-class 专用 VA 预留堆(QD_METAL_VA_RESERVE, 默认开)。
+  // 设备生命期持有一个小 MTLHeap; 堆 VA 一次性预留, 常规分配永不进入该区间。惰性创建。
+  std::mutex va_reserve_mu_;
+  MTLHeap_id va_reserve_heap_{nullptr};
   rhi_impl::SyncedPtrStableObjectList<MetalImage> image_allocs_;
   std::unique_ptr<MetalStream> compute_stream_;
   std::unique_ptr<MetalStream> graphics_stream_;
   std::unique_ptr<MetalSampler> default_sampler_;
 
   bool is_destroyed_{false};
+  bool fast_math_{true};
+
+  // A72 profiler sink: completion handlers run on Metal's internal queue, so the
+  // records list is mutex-guarded; profiler_pending_ counts scoped buffers
+  // submitted but not yet completed (drained by profiler_sync's bounded wait).
+  std::mutex profiler_mu_;
+  std::vector<std::pair<std::string, double>> profiler_records_;
+  std::atomic<size_t> profiler_pending_{0};
 };
 
 }  // namespace metal

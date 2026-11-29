@@ -102,3 +102,5 @@ stubs/
 CHANGELOG.md
 python/quadrants/_version.py
 env.sh
+wt-*/
+_backup_b731ee45b/

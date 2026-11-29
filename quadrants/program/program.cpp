@@ -1,5 +1,7 @@
 // Program, context for Quadrants program execution
 
+#include <iostream>
+#include <cstdio>
 #include "program.h"
 
 #include <mutex>
@@ -90,9 +92,6 @@ Program::Program(Arch desired_arch)
 #else
     QD_ERROR("This quadrants is not compiled with Vulkan")
 #endif
-  } else if (config.arch == Arch::python) {
-    program_impl_ = nullptr;  // Python backend doesn't have a ProgramImpl
-    return;
   } else {
     QD_NOT_IMPLEMENTED
   }
@@ -166,6 +165,21 @@ CompileResult Program::compile_kernel(const CompileConfig &compile_config,
   return compile_result;
 }
 
+void Program::launch_kernel_in_batch(const CompiledKernelData &compiled_kernel_data, LaunchContextBuilder &ctx) {
+  // [R5c] See program.h. Skips: eager diagnose capture (batch captures once), the
+  // per-launch overflow poll (batch polls once), and the LLVM debug runtime check.
+  num_offloaded_tasks_on_last_call_ = compiled_kernel_data.num_tasks();
+  // [P3③ QD_LAUNCH_REPLAY_FAST] Mark the replay channel for the gfx fast path.
+  ++batch_replay_depth_;
+  try {
+    program_impl_->get_kernel_launcher().launch_kernel(compiled_kernel_data, ctx);
+  } catch (...) {
+    --batch_replay_depth_;
+    throw;
+  }
+  --batch_replay_depth_;
+}
+
 void Program::launch_kernel(const CompiledKernelData &compiled_kernel_data, LaunchContextBuilder &ctx) {
   // Diagnose-snapshot capture strategy depends on when the overflow check fires relative to ctx lifetime:
   //   - SPIR-V backends poll the overflow flag at `synchronize()` time, by which point the launch ctx is
@@ -233,6 +247,11 @@ void Program::destroy_snode_tree(SNodeTree *snode_tree) {
   free_snode_tree_ids_.push(snode_tree->id());
   // The destroyed tree's `SNode *`s are about to be freed; cached entries pointing into them must go.
   snode_id_cache_.clear();
+  // C0-S: same invalidation contract as add_snode_tree -- cached artifacts
+  // referencing the destroyed tree must never be re-served (the python side
+  // clears its kernel caches in SNodeTree.destroy(); the artifact cache must
+  // not hand them back).
+  program_impl_->get_kernel_compilation_manager().bump_cache_epoch();
 }
 
 SNodeTree *Program::add_snode_tree(std::unique_ptr<SNode> root, bool compile_only) {
@@ -252,6 +271,14 @@ SNodeTree *Program::add_snode_tree(std::unique_ptr<SNode> root, bool compile_onl
   }
   // Wipe so any negative `nullptr` entry in the cache does not shadow an snode id newly satisfiable by this tree.
   snode_id_cache_.clear();
+  // C0-S: a second (or later) SNodeTree invalidates every compiled kernel's
+  // field bindings on the LLVM backend (they bake tree ids).  Segment the
+  // compilation cache so recompiles are forced; the python side clears its
+  // kernel caches on the same event (FieldsBuilder._finalize), mirroring
+  // SNodeTree.destroy().
+  if (id >= 1) {
+    program_impl_->get_kernel_compilation_manager().bump_cache_epoch();
+  }
   return snode_trees_[id].get();
 }
 
@@ -265,6 +292,13 @@ void Program::synchronize() {
 
 void Program::synchronize_and_assert() {
   program_impl_->synchronize_and_assert();
+  // A53: kernel printf goes to std::cout when the PythonPrintBuffer is
+  // disabled (no wrapped stdout) -- flush here so the documented
+  // "prints take effect at qd.sync()" lands in capfd at the sync point
+  // instead of whenever the C runtime buffer drains. The buffered path is
+  // flushed by PyQuadrants.sync() (Python side); this flush is a no-op there.
+  std::cout.flush();
+  std::fflush(stdout);
 }
 
 void Program::check_adstack_overflow_and_assert() {
@@ -276,14 +310,20 @@ StreamSemaphore Program::flush() {
 }
 
 int Program::subgroup_size() const {
-  // CUDA / AMDGPU / x64 have arch-fixed subgroup widths; ``subgroup_size(Arch)`` returns those constants directly so we
-  // don't need to consult the device caps.  Returns 0 for x64 (no subgroup model on CPU) which is fine for the cache
-  // key path; SIMT calls that try to lower e.g. ``group_size()`` on x64 would fail elsewhere first.
+  // CUDA / AMDGPU / CPU have arch-fixed subgroup widths; ``subgroup_size(Arch)`` returns those constants directly so we
+  // don't need to consult the device caps.
   if (compile_config_.arch == Arch::cuda) {
     return kCudaWarpSize;
   }
   if (compile_config_.arch == Arch::amdgpu) {
     return kAmdgpuWaveSize;
+  }
+  if (arch_is_cpu(compile_config_.arch)) {
+    // CPU backend: every thread is its own subgroup (the "virtual subgroup" model documented in
+    // ``qd.simt.subgroup``'s user guide) - all subgroup collectives degenerate to identities and
+    // ``log2_group_size()`` (used as the ``log2_size`` template argument by the full-subgroup
+    // wrappers) is 0, which every shuffle-butterfly unrolls to a no-op.
+    return 1;
   }
   // Vulkan / Metal: read the value the device-creation path probed into ``DeviceCapability::spirv_subgroup_size``.
   // ``get_device_caps`` is a copy, but the call is cold (called from
@@ -396,13 +436,6 @@ void Program::finalize() {
     return;
   }
 
-  if (compile_config().arch == Arch::python) {
-    QD_TRACE("Python backend does not require finalization.");
-    finalized_ = true;
-    num_instances_ -= 1;
-    return;
-  }
-
   // Notify the backend that teardown has started before the two teardown syncs below. On LLVM this flips
   // `LlvmProgramImpl::finalizing_` so `check_adstack_overflow()` short-circuits: otherwise a pending overflow flag from
   // a kernel the user never synced explicitly would throw into the Program destructor path.
@@ -449,8 +482,9 @@ Ndarray *Program::create_ndarray(const DataType type,
                                  const std::vector<int> &shape,
                                  ExternalArrayLayout layout,
                                  bool zero_fill,
-                                 const DebugInfo &dbg_info) {
-  auto arr = std::make_unique<Ndarray>(this, type, shape, layout, dbg_info);
+                                 const DebugInfo &dbg_info,
+                                 bool host_visible) {
+  auto arr = std::make_unique<Ndarray>(this, type, shape, layout, dbg_info, host_visible);
   if (zero_fill) {
     Arch arch = compile_config().arch;
     if (arch_is_cpu(arch) || arch == Arch::cuda || arch == Arch::amdgpu) {
@@ -482,6 +516,93 @@ void Program::delete_ndarray(Ndarray *ndarray) {
   }
 }
 
+// R5 host-visible readback fast path. The ndarray was allocated host-mappable
+// (Metal: MTLStorageModeShared), so the bridge-kernel copy (ndarray_to_ext_arr /
+// ext_arr_to_ndarray) is unnecessary: drain the stream, then map + memcpy.
+// Visibility contract is the one MetalDevice::readback_data (R2) already relies
+// on: `contents` are valid after waitUntilCompleted; host writes made before a
+// command buffer is enqueued are visible to it.
+// [launch-batching] Epoch-gated drain for the R5 host-visible bridges. The unconditional
+// per-call `synchronize()` costs a full submit->drain round trip on Metal (~300µs measured
+// for one tiny in-flight kernel, ~2.6ms when the drain wakes an idle GPU); the reverse
+// chain's host units cross this bridge per `to_numpy`/`from_numpy` call, so the RTT recurs
+// ~100x per BPTT cycle and dominates the adj wall's host gap.
+//
+// Epoch invariant (GfxRuntime): `ndarrays_in_use_` accumulates the DeviceAllocationId of
+// every ndarray + grad allocation each launch binds (any_arrays / ext_array_grads - the
+// same set PSB address publishing derives from) and is cleared only inside
+// GfxRuntime::synchronize(), i.e. exactly after wait_idle completes. Therefore
+// "allocation not in the set" <=> no kernel submitted since the last completed drain
+// binds this allocation <=> no in-flight GPU work can be reading or writing its Shared
+// memory, and the host-side map+memcpy cannot race the device. Touched allocations keep
+// the full drain. `delete_ndarray` already defers erasure while `used_in_kernel`, so an
+// in-flight allocation can never be recycled into a fresh ndarray that would then pass
+// the epoch check unsoundly. Restrict the elision to the async-queue gfx backends that
+// implement the epoch (metal/vulkan); CUDA/AMDGPU/CPU keep the unconditional drain.
+// QD_BRIDGE_DRAIN_ELIDE=0 restores the per-call drain bit-for-bit.
+namespace {
+bool bridge_drain_elide_enabled(const Arch arch) {
+  static const bool env_on = [] {
+    const char *v = std::getenv("QD_BRIDGE_DRAIN_ELIDE");
+    return !(v != nullptr && std::string(v) == "0");
+  }();
+  return env_on && (arch == Arch::metal || arch == Arch::vulkan);
+}
+}  // namespace
+
+void Program::ndarray_copy_to_host(const Ndarray *ndarray, void *dst, std::size_t dst_bytes) {
+  const std::size_t nbytes = ndarray->get_element_size() * ndarray->get_nelement();
+  if (dst == nullptr || dst_bytes != nbytes) {
+    throw QuadrantsRuntimeError("ndarray_copy_to_host: dst_bytes=" + std::to_string(dst_bytes) +
+                                " != ndarray size " + std::to_string(nbytes) + " bytes");
+  }
+  if (!ndarray->is_host_visible()) {
+    throw QuadrantsRuntimeError(
+        "ndarray_copy_to_host requires an ndarray created with host_visible=True (default ndarrays are "
+        "GPU-private on Metal and need the bridge-kernel readback)");
+  }
+  const DeviceAllocation alloc = ndarray->get_device_allocation();
+  if (!bridge_drain_elide_enabled(compile_config().arch) ||
+      program_impl_->used_in_kernel(alloc.alloc_id)) {
+    synchronize();
+  }
+  void *mapped{nullptr};
+  RhiResult res = alloc.device->map_range(alloc.get_ptr(0), nbytes, &mapped);
+  if (res != RhiResult::success || mapped == nullptr) {
+    throw QuadrantsRuntimeError("ndarray_copy_to_host: failed to map host-visible ndarray buffer");
+  }
+  memcpy(dst, mapped, nbytes);
+  alloc.device->unmap(alloc);
+}
+
+void Program::ndarray_copy_from_host(Ndarray *ndarray, const void *src, std::size_t src_bytes) {
+  const std::size_t nbytes = ndarray->get_element_size() * ndarray->get_nelement();
+  if (src == nullptr || src_bytes != nbytes) {
+    throw QuadrantsRuntimeError("ndarray_copy_from_host: src_bytes=" + std::to_string(src_bytes) +
+                                " != ndarray size " + std::to_string(nbytes) + " bytes");
+  }
+  if (!ndarray->is_host_visible()) {
+    throw QuadrantsRuntimeError(
+        "ndarray_copy_from_host requires an ndarray created with host_visible=True (default ndarrays are "
+        "GPU-private on Metal and need the bridge-kernel upload)");
+  }
+  // Drain only when an in-flight kernel can race the host write into this buffer
+  // ([launch-batching] epoch gate - see ndarray_copy_to_host above); the subsequent
+  // map+memcpy lands in Shared memory that every later-recorded kernel observes.
+  const DeviceAllocation alloc = ndarray->get_device_allocation();
+  if (!bridge_drain_elide_enabled(compile_config().arch) ||
+      program_impl_->used_in_kernel(alloc.alloc_id)) {
+    synchronize();
+  }
+  void *mapped{nullptr};
+  RhiResult res = alloc.device->map_range(alloc.get_ptr(0), nbytes, &mapped);
+  if (res != RhiResult::success || mapped == nullptr) {
+    throw QuadrantsRuntimeError("ndarray_copy_from_host: failed to map host-visible ndarray buffer");
+  }
+  memcpy(mapped, src, nbytes);
+  alloc.device->unmap(alloc);
+}
+
 intptr_t Program::get_ndarray_data_ptr_as_int(const Ndarray *ndarray) {
   uint64_t *data_ptr{nullptr};
   if (arch_is_cpu(compile_config().arch) || compile_config().arch == Arch::cuda ||
@@ -501,6 +622,36 @@ void Program::fill_ndarray_fast_u32(Ndarray *ndarray, uint32_t val) {
   // `bump_writes_for_kernel_*` will not cover it. Bump explicitly using the same `&ndarray_alloc_` key the
   // kernel launchers use, so any cached adstack-sizer metadata depending on this ndarray is evicted.
   adstack_cache_->bump_ndarray_data_gen(&ndarray->ndarray_alloc_);
+}
+
+void Program::zero_fill_ndarray_batch(const std::vector<Ndarray *> &ndarrays) {
+  if (ndarrays.empty()) {
+    return;
+  }
+  Arch arch = compile_config().arch;
+  if (arch_is_cpu(arch) || arch == Arch::cuda || arch == Arch::amdgpu) {
+    // Same fast path (and same all-zero bytes) as one `.fill(0)` per array on the
+    // LLVM backends; also bumps the adstack-sizer data generation per array exactly
+    // like fill_ndarray_fast_u32.
+    for (Ndarray *arr : ndarrays) {
+      fill_ndarray_fast_u32(arr, /*val=*/0);  // NOLINT
+    }
+    return;
+  }
+  Stream *stream = program_impl_->get_compute_device()->get_compute_stream();
+  auto [cmdlist, res] = stream->new_command_list_unique();
+  QD_ASSERT(res == RhiResult::success);
+  for (Ndarray *arr : ndarrays) {
+    cmdlist->buffer_fill(arr->ndarray_alloc_.get_ptr(0), arr->get_element_size() * arr->get_nelement(),
+                         /*data=*/0);
+    // Mirror fill_ndarray_fast_u32's sizer-cache eviction for host-issued fills.
+    adstack_cache_->bump_ndarray_data_gen(&arr->ndarray_alloc_);
+  }
+  // Async submit: the fills are ordered on the compute stream after everything
+  // previously submitted (e.g. the SNode clear_gradients kernel) and before any
+  // later launches, matching the per-array `fill_ndarray` kernel ordering. No
+  // sync is introduced at the wipe point; the buffers stay alive in `ndarrays_`.
+  stream->submit(cmdlist.get());
 }
 
 std::pair<const StructType *, size_t> Program::get_struct_type_with_data_layout(const StructType *old_ty,

@@ -3,7 +3,10 @@
 #include "quadrants/program/adstack_size_expr_eval.h"
 #include "quadrants/program/ndarray.h"
 #include "quadrants/program/program.h"
+#include "quadrants/rhi/alloc_log_hook.h"  // A1 移交① 'C'/'X' holder 生命周期事件
 #include "fp16.h"
+
+#include <cstdlib>
 
 #ifdef QD_WITH_LLVM
 #include "quadrants/runtime/llvm/llvm_context.h"
@@ -21,36 +24,82 @@ size_t flatten_index(const std::vector<int> &shapes, const std::vector<int> &ind
   }
   return ind;
 }
+
+// A1 移交①(perf/flush-island): Ndarray 持有者生命周期事件。
+//   'C' = holder 创建(ctor 尾): a=alloc_id, b=holder(&ndarray_alloc_, 即路由侧
+//         host_ctx.array_ptrs 存的指针), slot=(void*)nbytes, aux1=创建时探针
+//         (gen<<1)|live, aux2=owning(1=本 holder 负责 dealloc)。
+//   'X' = holder 释放(dtor, owning): a=alloc_id, b=holder, aux1=释放时探针。
+// 创建点 traceback 单独一行 [ndlife-tb](stderr; QD_ALLOC_LOG=stderr 时与事件流同序,
+// file sink 模式按 holder 值对账)。QD_PTR_LOG=1 门, 钩子未注册 = no-op。
+bool qd_ndlife_enabled() {
+  static const bool on = [] {
+    const char *v = std::getenv("QD_PTR_LOG");
+    return v != nullptr && std::string(v) == "1";
+  }();
+  return on;
+}
+
+void qd_ndlife_create(const Ndarray &arr, size_t nbytes, bool owning) {
+  if (!qd_ndlife_enabled()) return;
+  DeviceAllocation alloc = arr.get_device_allocation();
+  void *holder = (void *)(uintptr_t)arr.get_device_allocation_ptr_as_int();
+  unsigned long long probe = quadrants::lang::qd_alloc_probe(alloc.alloc_id);
+  quadrants::lang::qd_alloc_log_emit('C', alloc.alloc_id, (unsigned long long)(uintptr_t)holder,
+                                     (void *)(uintptr_t)nbytes, probe, owning ? 1 : 0);
+  const std::string &tb = arr.dbg_info.tb;
+  if (!tb.empty()) {
+    std::string one_line;
+    one_line.reserve(tb.size() < 4096 ? tb.size() : 4096);
+    for (char c : tb) {
+      if (one_line.size() >= 4096) break;
+      one_line.push_back(c == '\n' ? '|' : c);
+    }
+    std::fprintf(stderr, "[ndlife-tb] holder=%p owning=%d tb=%s\n", holder, owning ? 1 : 0, one_line.c_str());
+    std::fflush(stderr);
+  }
+}
+
+void qd_ndlife_free(DeviceAllocation &alloc, void *holder) {
+  if (!qd_ndlife_enabled()) return;
+  unsigned long long probe = quadrants::lang::qd_alloc_probe(alloc.alloc_id);
+  quadrants::lang::qd_alloc_log_emit('X', alloc.alloc_id, (unsigned long long)(uintptr_t)holder, nullptr, probe, 0);
+}
+
 }  // namespace
 
 Ndarray::Ndarray(Program *prog,
                  const DataType type,
                  const std::vector<int> &shape_,
                  ExternalArrayLayout layout_,
-                 const DebugInfo &dbg_info_)
+                 const DebugInfo &dbg_info_,
+                 bool host_visible)
     : dtype(type),
       shape(shape_),
       layout(layout_),
       dbg_info(dbg_info_),
       nelement_(std::accumulate(std::begin(shape_), std::end(shape_), 1, std::multiplies<>())),
       element_size_(data_type_size(dtype)),
+      host_visible_(host_visible),
       prog_(prog) {
   // Now that we have two shapes which may be concatenated differently
-  // depending on layout, total_shape_ comes handy.
-  total_shape_ = shape;
+  // depending on layout, total_physical_shape_ comes handy.
+  total_physical_shape_ = shape;
   auto element_shape = data_type_shape(dtype);
   if (layout == ExternalArrayLayout::kAOS) {
-    total_shape_.insert(total_shape_.end(), element_shape.begin(), element_shape.end());
+    total_physical_shape_.insert(total_physical_shape_.end(), element_shape.begin(), element_shape.end());
   } else if (layout == ExternalArrayLayout::kSOA) {
-    total_shape_.insert(total_shape_.begin(), element_shape.begin(), element_shape.end());
+    total_physical_shape_.insert(total_physical_shape_.begin(), element_shape.begin(), element_shape.end());
   }
-  auto total_num_scalar = std::accumulate(std::begin(total_shape_), std::end(total_shape_), 1LL, std::multiplies<>());
+  auto total_num_scalar =
+      std::accumulate(std::begin(total_physical_shape_), std::end(total_physical_shape_), 1LL, std::multiplies<>());
   if (total_num_scalar > std::numeric_limits<int>::max()) {
     ErrorEmitter(QuadrantsIndexWarning(), &dbg_info,
                  "Ndarray index might be out of int32 boundary but int64 indexing is "
                  "not supported yet.");
   }
-  ndarray_alloc_ = prog->allocate_memory_on_device(nelement_ * element_size_, prog->result_buffer);
+  ndarray_alloc_ = prog->allocate_memory_on_device(nelement_ * element_size_, prog->result_buffer, host_visible);
+  qd_ndlife_create(*this, nelement_ * element_size_, /*owning=*/true);
 }
 
 Ndarray::Ndarray(DeviceAllocation &devalloc,
@@ -71,19 +120,21 @@ Ndarray::Ndarray(DeviceAllocation &devalloc,
     layout = ExternalArrayLayout::kAOS;
   }
   // Now that we have two shapes which may be concatenated differently
-  // depending on layout, total_shape_ comes handy.
-  total_shape_ = shape;
+  // depending on layout, total_physical_shape_ comes handy.
+  total_physical_shape_ = shape;
   if (layout == ExternalArrayLayout::kAOS) {
-    total_shape_.insert(total_shape_.end(), element_shape.begin(), element_shape.end());
+    total_physical_shape_.insert(total_physical_shape_.end(), element_shape.begin(), element_shape.end());
   } else if (layout == ExternalArrayLayout::kSOA) {
-    total_shape_.insert(total_shape_.begin(), element_shape.begin(), element_shape.end());
+    total_physical_shape_.insert(total_physical_shape_.begin(), element_shape.begin(), element_shape.end());
   }
-  auto total_num_scalar = std::accumulate(std::begin(total_shape_), std::end(total_shape_), 1LL, std::multiplies<>());
+  auto total_num_scalar =
+      std::accumulate(std::begin(total_physical_shape_), std::end(total_physical_shape_), 1LL, std::multiplies<>());
   if (total_num_scalar > std::numeric_limits<int>::max()) {
     ErrorEmitter(QuadrantsIndexWarning(), &dbg_info,
                  "Ndarray index might be out of int32 boundary but int64 indexing is "
                  "not supported yet.");
   }
+  qd_ndlife_create(*this, nelement_ * element_size_, /*owning=*/false);
 }
 
 Ndarray::Ndarray(DeviceAllocation &devalloc,
@@ -98,6 +149,7 @@ Ndarray::Ndarray(DeviceAllocation &devalloc,
 
 Ndarray::~Ndarray() {
   if (prog_) {
+    qd_ndlife_free(ndarray_alloc_, (void *)(uintptr_t)get_device_allocation_ptr_as_int());
     // Drop any cached `ndarray_data_gen` entry keyed by `&ndarray_alloc_` before the holder address can be reused
     // by a future Ndarray allocation. Without this, a new Ndarray that happens to occupy the same heap address
     // would pick up the destroyed ndarray's last generation counter and could falsely match a cache snapshot.
@@ -142,7 +194,7 @@ TypedConstant Ndarray::read(const std::vector<int> &I) const {
   // previous launch within one entry of the offending kernel even when the user never calls `qd.sync()`.
   prog_->check_adstack_overflow_and_assert();
   prog_->synchronize();
-  size_t index = flatten_index(total_shape_, I);
+  size_t index = flatten_index(total_physical_shape_, I);
   size_t size = data_type_size(get_element_data_type());
   quadrants::lang::Device::AllocParams alloc_params;
   alloc_params.host_write = false;
@@ -174,7 +226,7 @@ void Ndarray::write(const std::vector<int> &I, TypedConstant val) const {
     std::memcpy(&val.value_bits, &float16, 4);
   }
 
-  size_t index = flatten_index(total_shape_, I);
+  size_t index = flatten_index(total_physical_shape_, I);
   size_t size_ = data_type_size(get_element_data_type());
   quadrants::lang::Device::AllocParams alloc_params;
   alloc_params.host_write = true;
@@ -191,7 +243,7 @@ void Ndarray::write(const std::vector<int> &I, TypedConstant val) const {
   std::memcpy(device_arr_ptr, &val.value_bits, size_);
 
   staging_buf_->device->unmap(*staging_buf_);
-  staging_buf_->device->memcpy_internal(this->ndarray_alloc_.get_ptr(index * size_), staging_buf_->get_ptr(), size_);
+  prog_->buffer_copy(this->ndarray_alloc_.get_ptr(index * size_), staging_buf_->get_ptr(), size_);
 
   prog_->synchronize();
   // Host-side mutation of the ndarray contents: bump the per-DeviceAllocation generation so any cached
@@ -202,6 +254,25 @@ void Ndarray::write(const std::vector<int> &I, TypedConstant val) const {
 
 int64 Ndarray::read_int(const std::vector<int> &i) {
   return read(i).val_int();
+}
+
+int64 Ndarray::read_int_nosync(const std::vector<int> &i) {
+  // [R5b] See ndarray.h. Host-visible storage (Metal: MTLStorageModeShared) is read
+  // in place; anything else (non-host-visible, CUDA device memory, ...) falls back to
+  // the sync path so non-metal/cpu archs are untouched.
+  if (!host_visible_) {
+    return read_int(i);
+  }
+  size_t index = flatten_index(total_physical_shape_, i);
+  size_t size = data_type_size(get_element_data_type());
+  char *ptr{nullptr};
+  QD_ASSERT(ndarray_alloc_.device->map(ndarray_alloc_, (void **)&ptr) == RhiResult::success);
+  TypedConstant data(get_element_data_type());
+  std::memcpy(&data.value_bits, ptr + index * size, size);
+  if (get_element_data_type()->is_primitive(PrimitiveTypeID::f16)) {
+    data.val_f32 = fp16_ieee_to_fp32_value(data.val_u16);
+  }
+  return data.val_int();
 }
 
 uint64 Ndarray::read_uint(const std::vector<int> &i) {

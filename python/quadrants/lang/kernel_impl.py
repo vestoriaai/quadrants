@@ -1,4 +1,4 @@
-import inspect
+import linecache
 import re
 import sys
 import typing
@@ -13,7 +13,7 @@ from quadrants.lang.exception import (
 )
 from quadrants.types.enums import AutodiffMode
 
-from .._test_tools import warnings_helper
+from .. import _warnings
 from ._quadrants_callable import BoundQuadrantsCallable, QuadrantsCallable
 from .func import Func
 from .kernel import Kernel
@@ -36,7 +36,7 @@ def func(fn: F, *, is_real_function: bool = ..., requires_top_level: bool = ...)
 def func(fn: None = ..., *, is_real_function: bool = ..., requires_top_level: bool = ...) -> Callable[[F], F]: ...
 
 
-def func(fn=None, *, is_real_function=False, requires_top_level=False):
+def func(fn=None, *, is_real_function=False, requires_top_level=False, early_return=False):
     """Marks a function as callable in Quadrants-scope.
 
     This decorator transforms a Python function into a Quadrants one. Quadrants
@@ -78,7 +78,7 @@ def func(fn=None, *, is_real_function=False, requires_top_level=False):
         level = (4 if _bare else 3) + is_real_function
         is_classfunc = _inside_class(level_of_class_stackframe=level)
 
-        fun = Func(fn, _classfunc=is_classfunc, is_real_function=is_real_function)
+        fun = Func(fn, _classfunc=is_classfunc, is_real_function=is_real_function, early_return=early_return)
         quadrants_callable = QuadrantsCallable(fn, fun)
         quadrants_callable._is_quadrants_function = True
         quadrants_callable._is_real_function = is_real_function
@@ -141,16 +141,18 @@ _KERNEL_CLASS_STACKFRAME_STMT_RES = [
 def _inside_class(level_of_class_stackframe: int) -> bool:
     try:
         maybe_class_frame = sys._getframe(level_of_class_stackframe)
-        statement_list = inspect.getframeinfo(maybe_class_frame)[3]
-        if statement_list is None:
-            return False
-        first_statment = statement_list[0].strip()
-        for pat in _KERNEL_CLASS_STACKFRAME_STMT_RES:
-            if pat.match(first_statment):
-                return True
-    except:
-        pass
-    return False
+    except ValueError:
+        # sys._getframe raises ValueError when the requested depth exceeds the available call stack.
+        return False
+    # Read the source directly to avoid inspect's module lookup. Check for file changes to support module reloads,
+    # and pass globals so loaders such as zipimport can supply the source.
+    filename = maybe_class_frame.f_code.co_filename
+    # Drop cached lines if the file's size or modification time changed; getline then reads fresh source.
+    linecache.checkcache(filename)
+    # Use cached source if available. Otherwise, read the file or ask the module's loader for source, using
+    # module_globals (the frame's f_globals here) to find that loader.
+    first_statement = linecache.getline(filename, maybe_class_frame.f_lineno, maybe_class_frame.f_globals).strip()
+    return any(pat.match(first_statement) for pat in _KERNEL_CLASS_STACKFRAME_STMT_RES)
 
 
 def _kernel_impl(
@@ -159,6 +161,7 @@ def _kernel_impl(
     verbose: bool = False,
     graph: bool = False,
     checkpoints: bool = False,
+    early_return: bool = False,
 ) -> QuadrantsCallable:
     # Can decorators determine if a function is being defined inside a class?
     # https://stackoverflow.com/a/8793684/12003165
@@ -170,6 +173,7 @@ def _kernel_impl(
     adjoint = Kernel(_func, autodiff_mode=_REVERSE, _is_classkernel=is_classkernel)
     primal.use_graph = graph
     primal.use_checkpoints = checkpoints
+    primal.use_early_return = early_return
     adjoint.use_checkpoints = checkpoints
     # Having |primal| contains |grad| makes the tape work.
     primal.grad = adjoint
@@ -234,6 +238,7 @@ def kernel(
     fastcache: bool = False,
     graph: bool = False,
     checkpoints: bool = False,
+    early_return: bool = False,
 ):
     """
     Marks a function as a Quadrants kernel.
@@ -278,10 +283,10 @@ def kernel(
                 f"@qd.kernel({fn.__name__!r}, checkpoints=True) requires graph=True; "
                 "the checkpoint resume model is only meaningful for graph kernels."
             )
-        wrapped = _kernel_impl(fn, level_of_class_stackframe=level, graph=graph, checkpoints=checkpoints)
+        wrapped = _kernel_impl(fn, level_of_class_stackframe=level, graph=graph, checkpoints=checkpoints, early_return=early_return)
         wrapped.is_pure = pure is not None and pure or fastcache
         if pure is not None:
-            warnings_helper.warn_once(
+            _warnings.warn_once(
                 "@qd.kernel parameter `pure` is deprecated. Please use parameter `fastcache`. "
                 "`pure` parameter is intended to be removed in 4.0.0"
             )

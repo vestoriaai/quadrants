@@ -2,9 +2,8 @@
 """Device-wide exclusive-scan primitives.
 
 Provides the graph-composable ``qd.algorithms.exclusive_scan_{add,min,max}`` on top of the block-tier
-``block.exclusive_scan`` primitive, plus :func:`exclusive_scan_scratch_slots` for sizing the caller-owned scratch. See
-the design doc at ``perso_hugh/doc/qipc/qipc_device_algos_design.md`` (Blelloch 1990 / Harris-Sengupta-Owens 2007,
-three-pass formulation).
+``block.exclusive_scan`` primitive, plus :func:`exclusive_scan_scratch_slots` for sizing the caller-owned scratch.
+Uses the Blelloch 1990 / Harris-Sengupta-Owens 2007 three-pass formulation.
 
 Each ``exclusive_scan_{add,min,max}`` is a fixed-depth three-pass staircase of ``@qd.func`` phases - pass 1 tile-reduce
 (:func:`_reduce_phase`), pass 2 in-place scan of the partials (:func:`_emit_scan_inplace`), pass 3 per-tile downsweep
@@ -19,9 +18,15 @@ reuses the private ``u32`` / add staircase (:func:`_emit_exclusive_scan_add`, at
 digit-histogram scan.
 """
 
-from quadrants.lang.impl import static
+from quadrants.algorithms._cpu_paths import (
+    _cpu_exclusive_scan_add,
+    _cpu_exclusive_scan_minmax,
+)
+from quadrants.algorithms._reduce import _MAX_IDENTITY_BY_DTYPE, _MIN_IDENTITY_BY_DTYPE
+from quadrants.lang.impl import current_cfg, static
 from quadrants.lang.kernel_impl import func as _func
 from quadrants.lang.kernel_impl import kernel
+from quadrants.lang.misc import cpu as _arch_cpu
 from quadrants.lang.misc import loop_config
 from quadrants.lang.ops import bit_cast
 from quadrants.lang.simt import block as _block
@@ -195,8 +200,8 @@ def _scan_total_scratch_slots(n, partials_cursor):
     Mirrors the level-by-level allocation that the recursion does internally: at each level we bump ``partials_cursor``
     by ``B = ceil(n / BLOCK_DIM)`` and recurse on ``B``, until ``B <= BLOCK_DIM`` (base case, no further partials).
     Callers (e.g. ``sort``) should use this helper for their *up-front* scratch check so they refuse the call before any
-    in-place mutation runs (see PR 693 review: a single-level estimate misses deeper recursion levels and lets
-    ``_twiddle_pass`` corrupt the user's keys before the recursive ``RuntimeError`` fires).
+    in-place mutation runs: a single-level estimate misses deeper recursion levels and lets ``_twiddle_pass`` corrupt
+    the user's keys before the recursive ``RuntimeError`` fires.
 
     Delegates to :func:`_level_partials_slots`, so it is host- **and** kernel-callable (branch-free arithmetic over
     an unrolled fixed loop); ``n`` / ``partials_cursor`` may be Python ``int`` s or device-read ``Expr`` s. The check
@@ -353,8 +358,7 @@ def exclusive_scan_scratch_slots(n, log256_max_n: int = None) -> int:
 # phases. ``exclusive_scan_{add,min,max}`` are the graph-composable entries: call them at the **top level** of your
 # own ``@qd.kernel`` with a device-resident count ``n`` (i32 Expr) and a compile-time ``log256_max_n``, so one captured
 # graph replays for any count ``<= BLOCK_DIM ** log256_max_n``. The scan is out-of-place (``arr`` -> ``out``);
-# ``scratch`` stages the per-tile partials staircase (``bit_cast`` through ``u32`` / ``u64``). See
-# ``perso_hugh/doc/qipc/qipc_device_algos_design.md``.
+# ``scratch`` stages the per-tile partials staircase (``bit_cast`` through ``u32`` / ``u64``).
 
 
 def _scan_identity(dtype, op):
@@ -499,35 +503,43 @@ def exclusive_scan_add(
 ):
     """Graph-composable ``out[i] = sum(arr[0:i])`` (exclusive prefix sum).
 
-    **Experimental** - this API is new and may change in a future release.
-
     Call at the **top level** of your own ``@qd.kernel`` (e.g. a qipc ``graph=True`` parent); never nest it in ordinary
     runtime ``for`` / ``if`` / ``while`` control flow. ``n`` is a device ``Expr`` (the live count); ``dtype`` is the
     element dtype (pass it explicitly - an ndarray kernel arg has no in-kernel ``.dtype``); ``log256_max_n`` is the
     compile-time phase count - the scan handles any count ``<= BLOCK_DIM ** log256_max_n``. ``out`` must be distinct
     from ``arr``; size ``scratch`` via :func:`exclusive_scan_scratch_slots` ``(capacity_n, log256_max_n)``."""
-    wide = _scratch_dtype_for_width(_dtype_width_bytes(dtype))  # compile-time (from the dtype template)
-    _emit_scan(arr, out, scratch, n, log256_max_n, dtype, wide, _OP_ADD)
+    if static(current_cfg().arch == _arch_cpu):
+        # C5 (mujocoqd/compiler-line): CPU backend has no block/subgroup model — serial path.
+        _cpu_exclusive_scan_add(arr, out, n)
+    else:
+        wide = _scratch_dtype_for_width(_dtype_width_bytes(dtype))  # compile-time (from the dtype template)
+        _emit_scan(arr, out, scratch, n, log256_max_n, dtype, wide, _OP_ADD)
 
 
 @_func(requires_top_level=True)
 def exclusive_scan_min(
     arr: template(), out: template(), scratch: template(), n: i32, dtype: template(), log256_max_n: template()
 ):
-    """Graph-composable ``out[i] = min(arr[0:i])`` (identity ``+extremum`` from ``dtype``). **Experimental** (new API,
-    may change). See :func:`exclusive_scan_add` for the top-level-call contract and arg semantics."""
-    wide = _scratch_dtype_for_width(_dtype_width_bytes(dtype))
-    _emit_scan(arr, out, scratch, n, log256_max_n, dtype, wide, _OP_MIN)
+    """Graph-composable ``out[i] = min(arr[0:i])`` (identity ``+extremum`` from ``dtype``). See
+    :func:`exclusive_scan_add` for the top-level-call contract and arg semantics."""
+    if static(current_cfg().arch == _arch_cpu):
+        _cpu_exclusive_scan_minmax(arr, out, n, _MIN_IDENTITY_BY_DTYPE[dtype], True)
+    else:
+        wide = _scratch_dtype_for_width(_dtype_width_bytes(dtype))
+        _emit_scan(arr, out, scratch, n, log256_max_n, dtype, wide, _OP_MIN)
 
 
 @_func(requires_top_level=True)
 def exclusive_scan_max(
     arr: template(), out: template(), scratch: template(), n: i32, dtype: template(), log256_max_n: template()
 ):
-    """Graph-composable ``out[i] = max(arr[0:i])`` (identity ``-extremum`` from ``dtype``). **Experimental** (new API,
-    may change). See :func:`exclusive_scan_add` for the top-level-call contract and arg semantics."""
-    wide = _scratch_dtype_for_width(_dtype_width_bytes(dtype))
-    _emit_scan(arr, out, scratch, n, log256_max_n, dtype, wide, _OP_MAX)
+    """Graph-composable ``out[i] = max(arr[0:i])`` (identity ``-extremum`` from ``dtype``). See
+    :func:`exclusive_scan_add` for the top-level-call contract and arg semantics."""
+    if static(current_cfg().arch == _arch_cpu):
+        _cpu_exclusive_scan_minmax(arr, out, n, _MAX_IDENTITY_BY_DTYPE[dtype], False)
+    else:
+        wide = _scratch_dtype_for_width(_dtype_width_bytes(dtype))
+        _emit_scan(arr, out, scratch, n, log256_max_n, dtype, wide, _OP_MAX)
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -538,7 +550,7 @@ def exclusive_scan_max(
 # scan: a fixed-depth staircase of ``@qd.func`` phases (in place) emitted at kernel-compile time, so ``n`` flows as a
 # device ``Expr`` while the recursion depth is a compile-time Python int (constant launch topology). Kept separate from
 # the generic typed staircase above (``_emit_scan``) because the histogram scan is always ``u32`` / add and operates in
-# place. See ``perso_hugh/doc/qipc/qipc_device_algos_design.md``.
+# place.
 
 
 @_func

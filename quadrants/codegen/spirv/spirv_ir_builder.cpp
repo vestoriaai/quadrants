@@ -1,5 +1,6 @@
 #include "quadrants/codegen/spirv/spirv_ir_builder.h"
 #include "fp16.h"
+#include "spirv/unified1/GLSL.std.450.h"
 #include <cstdint>
 #include <iterator>
 
@@ -201,10 +202,7 @@ void IRBuilder::init_header() {
     // from `VK_SUBGROUP_FEATURE_BASIC_BIT`, and the spec permits a conformant device to advertise
     // BASIC without SHUFFLE. A strict validator on such a device would reject every Quadrants
     // SPIR-V module here — even kernels that do not actually use shuffle — because the declared
-    // capability is unsupported. No such device has been observed in the wild (the codepath this
-    // change broadens was already exposed pre-PR for any kernel emitting
-    // `OpGroupNonUniformShuffle*`), so this PR does not make it worse, but it does extend the
-    // surface. Fix: introduce `spirv_has_subgroup_shuffle{,_relative}` device caps in
+    // capability is unsupported. Fix: introduce `spirv_has_subgroup_shuffle{,_relative}` device caps in
     // `rhi/rhi_constants.inc.h`, populate them from the two Vulkan bits in
     // `vulkan_device_creator.cpp::populate_subgroup_caps`, and gate the two
     // `CapabilityGroupNonUniformShuffle{,Relative}` emissions on those caps individually.
@@ -376,6 +374,18 @@ void IRBuilder::init_pre_defs() {
   t_v3_fp32_.id = id_counter_++;
   ib_.begin(spv::OpTypeVector).add(t_v3_fp32_).add_seq(t_fp32_, 3).commit(&global_);
 
+  // perf/spirv-vector: seed the pre-declared f32 vector types into the memo table behind
+  // `get_vector_type` with full metadata (component dt + lane count) so later calls return the exact
+  // same ids instead of emitting duplicate OpTypeVector declarations. The C2 inner-loop helpers keep
+  // working: they only compare `stype.id`, which is unchanged.
+  for (auto [t, n] : {std::pair{&t_v2_fp32_, 2u}, {&t_v3_fp32_, 3u}, {&t_v4_fp32_, 4u}}) {
+    t->flag = TypeKind::kVector;
+    t->dt = get_data_type<float32>();
+    t->vector_width = n;
+    t->element_type_id = t_fp32_.id;
+    vector_type_tbl_[{t_fp32_.id, n}] = *t;
+  }
+
   // pre-defined constants
   const_i32_zero_ = int_immediate_number(t_int32_, 0);
   const_i32_one_ = int_immediate_number(t_int32_, 1);
@@ -480,6 +490,55 @@ SType IRBuilder::get_primitive_type(const DataType &dt) const {
   } else {
     QD_ERROR("Type {} not supported.", dt->to_string());
   }
+}
+
+SType IRBuilder::get_vector_type(const SType &elem_type, uint32_t width) {
+  QD_ASSERT(elem_type.flag == TypeKind::kPrimitive);
+  auto key = std::make_pair(elem_type.id, width);
+  auto it = vector_type_tbl_.find(key);
+  if (it != vector_type_tbl_.end()) {
+    return it->second;
+  }
+  SType t;
+  t.id = id_counter_++;
+  t.flag = TypeKind::kVector;
+  t.dt = elem_type.dt;  // component primitive; see the header comment for why.
+  t.vector_width = width;
+  t.element_type_id = elem_type.id;
+  ib_.begin(spv::OpTypeVector).add(t).add_seq(elem_type, width).commit(&global_);
+  vector_type_tbl_[key] = t;
+  return t;
+}
+
+SType IRBuilder::get_chunked_vector_struct_type(const std::vector<SType> &members) {
+  std::vector<uint32_t> key;
+  key.reserve(members.size());
+  for (const auto &m : members) {
+    QD_ASSERT(m.flag == TypeKind::kVector);
+    key.push_back(m.id);
+  }
+  auto it = chunked_struct_type_tbl_.find(key);
+  if (it != chunked_struct_type_tbl_.end()) {
+    return it->second;
+  }
+  SType t;
+  t.id = id_counter_++;
+  t.flag = TypeKind::kStruct;
+  t.dt = members.front().dt;  // component primitive of the FIRST chunk (see header note)
+  t.vector_width = 0;
+  auto &builder = ib_.begin(spv::OpTypeStruct).add(t);
+  for (const auto &m : members) {
+    builder.add_seq(m);
+  }
+  builder.commit(&global_);
+  chunked_struct_type_tbl_[key] = t;
+  return t;
+}
+
+Value IRBuilder::get_composite_zero(const SType &type) {
+  Value ret = new_value(type, ValueKind::kConstant);
+  ib_.begin(spv::OpConstantNull).add_seq(type, ret).commit(&global_);
+  return ret;
 }
 
 SType IRBuilder::from_quadrants_type(const DataType &dt, bool has_buffer_ptr) {
@@ -617,7 +676,20 @@ SType IRBuilder::get_array_type(const SType &_value_type, uint32_t num_elems) {
   }
 
   uint32_t nbytes;
-  if (value_type.flag == TypeKind::kPrimitive) {
+  if (value_type.flag == TypeKind::kVector) {
+    // perf/spirv-vector: arrays of OpTypeVector (e.g. the vec4 view of the AdStack float heap) must
+    // carry the FULL vector byte size as ArrayStride, not the component size. MSL packs float3/float4
+    // buffer members at their natural vector alignment (a float3 element occupies 16B on Metal, not
+    // 12), so round the lane count up to a power of two before scaling - matching std430 vector
+    // layout. A component-sized stride corrupts every element past index 0 under SPIRV-Cross.
+    const auto nbits = data_type_bits(value_type.dt);
+    uint32_t lanes = value_type.vector_width;
+    uint32_t pow2 = 1;
+    while (pow2 < lanes) {
+      pow2 <<= 1;
+    }
+    nbytes = (static_cast<uint32_t>(nbits) / 8) * pow2;
+  } else if (value_type.flag == TypeKind::kPrimitive) {
     const auto nbits = data_type_bits(value_type.dt);
     nbytes = static_cast<uint32_t>(nbits) / 8;
   } else if (value_type.flag == TypeKind::kSNodeStruct) {
@@ -756,7 +828,9 @@ Value IRBuilder::buffer_argument(const SType &value_type,
 
 Value IRBuilder::struct_array_access(const SType &res_type, Value buffer, Value index) {
   QD_ASSERT(buffer.flag == ValueKind::kStructArrayPtr);
-  QD_ASSERT(res_type.flag == TypeKind::kPrimitive);
+  // perf/spirv-vector: kVector (OpTypeVector) element types are valid SSBO elements; the vec4 view of
+  // the AdStack float heap indexes the same runtime array with a vector result type.
+  QD_ASSERT(res_type.flag == TypeKind::kPrimitive || res_type.flag == TypeKind::kVector);
 
   const auto storage_class = spv::StorageClassStorageBuffer;
 
@@ -887,6 +961,107 @@ void IRBuilder::store_variable(Value pointer, Value value) {
   QD_ASSERT(value.stype.id == pointer.stype.element_type_id);
   if (pointer.flag == ValueKind::kPhysicalPtr) {
     uint32_t alignment = uint32_t(get_primitive_type_size(value.stype.dt));
+    ib_.begin(spv::OpStore).add_seq(pointer, value, spv::MemoryAccessAlignedMask, alignment).commit(&function_);
+  } else {
+    ib_.begin(spv::OpStore).add_seq(pointer, value).commit(&function_);
+  }
+}
+
+// ---- C2 SPIR-V inner-loop vectorization helpers ----
+
+Value IRBuilder::splat_f32(Value scalar) {
+  QD_ASSERT(scalar.stype.id == t_fp32_.id);
+  Value ret = new_value(t_v4_fp32_, ValueKind::kNormal);
+  ib_.begin(spv::OpCompositeConstruct)
+      .add_seq(t_v4_fp32_, ret, scalar, scalar, scalar, scalar)
+      .commit(&function_);
+  return ret;
+}
+
+Value IRBuilder::extract_lane_f32(Value vec, uint32_t lane) {
+  QD_ASSERT(vec.stype.id == t_v4_fp32_.id);
+  Value ret = new_value(t_fp32_, ValueKind::kNormal);
+  ib_.begin(spv::OpCompositeExtract).add_seq(t_fp32_, ret, vec, lane).commit(&function_);
+  return ret;
+}
+
+Value IRBuilder::vec_f32_bin_op(spv::Op op, Value a, Value b) {
+  QD_ASSERT(a.stype.id == t_v4_fp32_.id && b.stype.id == t_v4_fp32_.id);
+  QD_ASSERT(op == spv::OpFAdd || op == spv::OpFSub || op == spv::OpFMul || op == spv::OpFDiv);
+  return make_value(op, t_v4_fp32_, a, b);
+}
+
+Value IRBuilder::vec_f32_neg(Value a) {
+  QD_ASSERT(a.stype.id == t_v4_fp32_.id);
+  return make_value(spv::OpFNegate, t_v4_fp32_, a);
+}
+
+Value IRBuilder::vector_shuffle(const SType &res_type, Value a, Value b, const std::vector<uint32_t> &lanes) {
+  QD_ASSERT(a.stype.id == b.stype.id);
+  QD_ASSERT(res_type.vector_width == lanes.size());
+  Value ret = new_value(res_type, ValueKind::kNormal);
+  ib_.begin(spv::OpVectorShuffle).add_seq(res_type, ret, a, b).add(lanes).commit(&function_);
+  return ret;
+}
+
+Value IRBuilder::composite_construct(const SType &res_type, const std::vector<Value> &components) {
+  // perf/metal-slotw: also accepts a chunked-struct result assembled from its vector chunks
+  // (OpCompositeConstruct on structs is core SPIR-V); the vector path keeps its lane-count check.
+  QD_ASSERT(res_type.flag == TypeKind::kVector || res_type.flag == TypeKind::kStruct);
+  if (res_type.flag == TypeKind::kVector) {
+    QD_ASSERT(res_type.vector_width == components.size());
+  }
+  Value ret = new_value(res_type, ValueKind::kNormal);
+  auto &b = ib_.begin(spv::OpCompositeConstruct).add_seq(res_type, ret);
+  for (const auto &c : components) {
+    b.add(c);
+  }
+  b.commit(&function_);
+  return ret;
+}
+
+Value IRBuilder::vec_f32_abs(Value a) {
+  QD_ASSERT(a.stype.id == t_v4_fp32_.id);
+  return call_glsl450(t_v4_fp32_, GLSLstd450FAbs, a);
+}
+
+Value IRBuilder::physical_vec4_ptr(Value base_u64, Value elem_idx4) {
+  SType ptr_type = get_pointer_type(t_v4_fp32_, spv::StorageClassPhysicalStorageBuffer);
+  Value ret = make_value(spv::OpConvertUToPtr, ptr_type, base_u64);
+  ret.flag = ValueKind::kPhysicalPtr;
+  Value chained = make_value(spv::OpPtrAccessChain, ptr_type, ret, elem_idx4);
+  chained.flag = ValueKind::kPhysicalPtr;
+  return chained;
+}
+
+Value IRBuilder::load_variable_aligned(Value pointer, const SType &res_type, uint32_t alignment, bool is_volatile) {
+  QD_ASSERT(pointer.flag == ValueKind::kPhysicalPtr || pointer.flag == ValueKind::kVariablePtr);
+  Value ret = new_value(res_type, ValueKind::kNormal);
+  if (pointer.flag == ValueKind::kPhysicalPtr) {
+    // Physical pointers require the Aligned mask; OR in Volatile when asked
+    // (same encoding as the scalar `load_variable` physical path).
+    if (is_volatile) {
+      ib_.begin(spv::OpLoad)
+          .add_seq(res_type, ret, pointer, spv::MemoryAccessAlignedMask | spv::MemoryAccessVolatileMask, alignment)
+          .commit(&function_);
+    } else {
+      ib_.begin(spv::OpLoad)
+          .add_seq(res_type, ret, pointer, spv::MemoryAccessAlignedMask, alignment)
+          .commit(&function_);
+    }
+  } else {
+    if (is_volatile) {
+      ib_.begin(spv::OpLoad).add_seq(res_type, ret, pointer, spv::MemoryAccessVolatileMask).commit(&function_);
+    } else {
+      ib_.begin(spv::OpLoad).add_seq(res_type, ret, pointer).commit(&function_);
+    }
+  }
+  return ret;
+}
+
+void IRBuilder::store_variable_aligned(Value pointer, Value value, uint32_t alignment) {
+  QD_ASSERT(pointer.flag == ValueKind::kPhysicalPtr || pointer.flag == ValueKind::kVariablePtr);
+  if (pointer.flag == ValueKind::kPhysicalPtr) {
     ib_.begin(spv::OpStore).add_seq(pointer, value, spv::MemoryAccessAlignedMask, alignment).commit(&function_);
   } else {
     ib_.begin(spv::OpStore).add_seq(pointer, value).commit(&function_);

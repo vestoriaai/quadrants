@@ -172,6 +172,145 @@ class QD_DLL_EXPORT GfxRuntime {
   void ensure_current_cmdlist();
   void submit_current_cmdlist_if_timeout();
 
+  // =====================================================================
+  // [P3③ QD_LAUNCH_REPLAY_FAST] gfx 重放发射快路径(perf/p3-launchdisp-replay).
+  //
+  // 动机(mujoqo §一百二十一 A0 派发解剖, hum64 fwd 重放 340 裸发射/cycle):
+  // 每发 GfxRuntime::launch_kernel ≈4.8µs, 其中 args/ret 池取 0.6 + 参数扫描与
+  // h2d 编组 1.3 + adstack publish/group_x 重算 1.0 + dispatch 编码 1.8。对"已验
+  // 证重放"(同一 LaunchContextBuilder 对象按录制态原样重发, plan/plan-AD 的预绑
+  // 定闭包语义), 前三类是纯冗余: 输入逐位不变 ⇒ 设备侧 args 字节逐位不变。
+  //
+  // 契约(逐位安全论证):
+  //   1. 键 = (launch_id, &host_ctx)。命中校验每发执行:
+  //      a) memcmp(host_ctx.arg_bytes(), entry.snapshot) —— 覆盖全部标量/形状/
+  //         数组尺寸/指针槽位。快照取自 entry 创建发射之后(此时 blitter 的 PSB 代
+  //         地址替换已落盘), 替换是纯函数且对稳定分配幂等, 故"本次发射前字节 ==
+  //         快照" ⇔ "重编码产物 == 已停驻缓冲内容"。
+  //      b) array_ptrs / device_allocation_type 映射全等(键集 + 值指针) —— 捕捉
+  //         memcmp 盲区: 同形 ndarray 换绑(set_arg_ndarray 只写映射与形状, 形状
+  //         相同则字节不变, 但 DeviceAllocation* 句柄不同 ⇒ 校验失败回全路径)。
+  //      c) resume_from_checkpoint == -1 且无 graph_do_while(结构位比较)。
+  //   2. 适用域(创建时一次性结构判定, 保守拒绝): 任一 task 带 adstack allocas 或
+  //      adstack 系 buffer bind / checkpoint / listgen / graph_do_while / rets /
+  //      外部宿主数组(kNone)参数 —— 这些通道有逐发设备副作用(元数据上传、行计数
+  //      清零、门控 shader、ret 读回、镜像 blit)或引用可增长重分配的堆缓冲, 不入
+  //      快路径。
+  //   3. 停驻 args 缓冲从 ctx_buffers_/args_pending_ids_ 摘除(不进 R3b 池、不在
+  //      drain 点释放), 内容只读共享给在飞 cmdlist —— 同 (kernel,ctx) 的并发重发
+  //      (solver 迭代段)读相同字节, 无写竞争。失效(校验失配/键漂移)时推迟释放
+  //      (回 ctx_buffers_)。
+  //   4. 快路径保留: bump_writes_for_kernel_spirv(adstack 写集记账, 反向 sizer 的
+  //      全局状态)、ndarrays_in_use_ 插入(分配器安全)、每 task resource set 创建
+  //      与 bind_pipeline/dispatch/memory_barrier 编码、submit cadence —— 与慢路径
+  //      设备侧效果逐位同。
+  //   5. 悬挂指针视野: entry 持 array_ptrs 快照的句柄指针值; ndarray 死亡后 ctx 的
+  //      原始指针本就悬空(慢路径同款风险, 调用方(plan.keep)负责钉住)。
+  //
+  // 门: QD_LAUNCH_REPLAY_FAST(默认 1; "0" 回退全路径)。进程内运行时缓存, 不落盘,
+  // 不进编译缓存键(无代码生成差异)。QD_LAUNCH_REPLAY_DEBUG=1 每 2000 发打一次
+  // 命中/失配/结构拒绝账。QD_ARGS_FORENSIC=1 时跳过 forensics(该通道要求逐发
+  // 编码快照; 取证时须关快路径)。
+  //
+  // [P3④ QD_LAUNCH_REPLAY_ADSTACK] adstack 安全子集扩展(§一百二十五 定向③):
+  // 反向 grad 核几乎全部带 ad_stack allocas, P3③ 的保守拒绝使重放快路径对反向
+  // 不生效。本扩展把"任一 task 带 adstack allocas / adstack 系 bind 即拒"收窄为
+  // 只拒**数据依赖逐发变化**的通道, 允许纯 allocas + 稳定 bind 族:
+  //   拒(不变): rets / checkpoint / listgen / graph_do_while / bound_expr(lazy
+  //   行数 reducer 逐发读设备数据定堆行数)/ max_reducer_specs(同类)/ 非零外
+  //   部宿主数组(kNone)。AdStackBoundRowCapacity bind 防御性拒。
+  //   允(新): ad_stack.allocas(size_expr 任意)+ AdStack{Overflow,RowCounter,
+  //   TaskRegistryId,HeapFloat,HeapInt,Metadata} binds。逐位论证:
+  //   - metadata 字节 = SizeExpr 求值产物。命中校验每发调 replay_adstack_metadata_
+  //     matches(): host-resolvable 树重走 host 求值, ExternalTensorRead 树走
+  //     AdStackCache::try_per_task_ad_stack_cache_hit(代数计数器复核, 漂移即失配
+  //     回全路径 —— 与全路径自身的缓存判定同一判据), 产物与停驻快照 memcmp。
+  //   - 重放期 adstack 堆容量/布局不变: heap/row-counter/registry/overflow 为
+  //     runtime 常驻成员, 命中校验做指针+尺寸同一性(被增长 → 失配回全路径重捕)。
+  //     §一百二十四 的容量自动抬升发生在编译期, 重放期不变成立。
+  //   - RowCounter 清零 / TaskRegistryId 重写是逐发设备/宿主副作用: 快路径在
+  //     dispatch 时原样重发(buffer_fill+barrier / map+写 slots), 字节级对齐全路径。
+  // 门: QD_LAUNCH_REPLAY_ADSTACK(默认 1; "0" 回退 P3③ 保守拒绝)。进程内运行时
+  // 缓存, 不进编译缓存键(无代码生成差异)。
+  // =====================================================================
+  struct ReplayAdStackState {
+    // Per-task parked metadata device buffers (parallel to tasks; null where the task has
+    // no AdStackMetadata bind). Contents are frozen at capture; byte-identity with the
+    // live publish decision is re-proved on every replay via replay_adstack_metadata_matches.
+    std::vector<DeviceAllocationUnique> per_task_metadata_bufs;
+    // Runtime-resident buffer identity at capture; any drift (grow-on-demand realloc by
+    // another launch) invalidates the entry.
+    DeviceAllocation heap_float{};
+    size_t heap_float_size{0};
+    DeviceAllocation heap_int{};
+    size_t heap_int_size{0};
+    DeviceAllocation row_counter{};
+    size_t row_counter_size{0};
+    DeviceAllocation task_registry_id{};
+    size_t task_registry_id_size{0};
+    DeviceAllocation overflow{};
+    bool needs_row_counter_clear{false};
+    // 0 = kernel has no adstack tasks; 1 = all size-exprs host-resolvable at capture;
+    // 2 = device-sizer / per-task cache path (structural, codegen-immutable).
+    int publish_mode{0};
+  };
+
+  struct ReplayLaunchEntry {
+    int launch_id{-1};
+    size_t args_size{0};                              // parked device args buffer size (0 = no args buffer)
+    std::vector<char> args_snapshot;                 // post-encode host arg bytes (may be empty)
+    DeviceAllocationUnique args_buf{nullptr};        // parked device args buffer (null if args_size == 0)
+    std::unordered_map<int, DeviceAllocation> any_arrays;
+    std::unordered_map<int, DeviceAllocation> ext_array_grads;
+    std::vector<int> per_task_group_x;
+    std::vector<PerTaskAdStackRuntime> per_task_ad_stack;
+    // Populated once at capture by the same bind walk the full path performs (for
+    // eligible kernels: Root/GlobalTmps/ListGen via get_buffer_bind, ExtArr via the
+    // cached any_arrays/ext_array_grads maps, Args via the parked args buffer).
+    // Reuse is safe because every RHI backend copies the set at bind time (Metal:
+    // `bind_shader_resources` clones the object) and the referenced allocations are
+    // stable across replays (ndarrays pinned by the caller; root/tmps program-lifetime).
+    std::vector<std::unique_ptr<ShaderResourceSet>> per_task_bindings;
+    std::unordered_map<ArgArrayPtrKey, void *, ArgArrayPtrKeyHasher> array_ptrs_snapshot;
+    std::unordered_map<int, LaunchContextBuilder::DevAllocType> dev_alloc_type_snapshot;
+    // [P3④] non-null only for adstack-subset kernels (QD_LAUNCH_REPLAY_ADSTACK).
+    ReplayAdStackState ad_stack;
+  };
+
+  static bool replay_launch_fast_enabled();
+  static bool replay_launch_debug_enabled();
+  static bool replay_launch_adstack_enabled();
+  static bool replay_launch_kernel_eligible(const CompiledQuadrantsKernel *kernel);
+  bool replay_launch_validate(const ReplayLaunchEntry &entry, int launch_id,
+                              const LaunchContextBuilder &host_ctx);
+  void replay_launch_dispatch(const ReplayLaunchEntry &entry, int launch_id, LaunchContextBuilder &host_ctx,
+                              CompiledQuadrantsKernel *kernel);
+  bool replay_launch_capture(int launch_id, LaunchContextBuilder &host_ctx,
+                             CompiledQuadrantsKernel *kernel,
+                             std::unique_ptr<DeviceAllocationGuard> &args_buffer,
+                             const std::unordered_map<int, DeviceAllocation> &any_arrays,
+                             const std::unordered_map<int, DeviceAllocation> &ext_array_grads,
+                             const std::vector<int> &per_task_group_x,
+                             const std::vector<PerTaskAdStackRuntime> &per_task_ad_stack,
+                             std::vector<DeviceAllocationUnique> &&pending_metadata_bufs);
+  void replay_launch_drop(const LaunchContextBuilder *ctx);
+
+  // [P3④ QD_LAUNCH_REPLAY_ADSTACK] True iff a full-path `publish_adstack_metadata_spirv`
+  // call with the CURRENT global state (arg bytes already memcmp-validated by the caller,
+  // generation counters as tracked by AdStackCache) would produce metadata identical to
+  // the entry's parked snapshot for every adstack-bearing task. Mirrors the publish
+  // decision tree's cheap branches (host-resolvable host-eval / per-task cache hit);
+  // any drift returns false so the caller falls back to the full path. Implementation
+  // lives next to the sizer in adstack_sizer_launch.cpp.
+  bool replay_adstack_metadata_matches(const ReplayLaunchEntry &entry, LaunchContextBuilder &host_ctx,
+                                       const std::vector<quadrants::lang::spirv::TaskAttributes> &task_attribs,
+                                       int publish_mode);
+
+  std::unordered_map<const LaunchContextBuilder *, ReplayLaunchEntry> replay_launch_cache_;
+  size_t replay_launch_parked_bytes_{0};
+  uint64_t replay_fast_hits_{0}, replay_fast_misses_{0}, replay_ineligible_{0}, replay_cap_knone_{0};
+  uint64_t replay_adstack_hits_{0}, replay_adstack_md_miss_{0}, replay_adstack_buf_drift_{0};
+
   // Walks each task's `SerializedSizeExpr` trees, encodes them into device bytecode, dispatches the on-device
   // sizer compute shader once per adstack-bearing task, and reads back per-task `[stride_float, stride_int,
   // (offset, max_size)*]` metadata. See `quadrants/runtime/gfx/adstack_sizer_launch.cpp` for the full
@@ -233,19 +372,132 @@ class QD_DLL_EXPORT GfxRuntime {
   // Quadrants touches a Python-side observable (result fetch, `to_numpy()`, field readback, etc.) between
   // kernel launches and those paths trigger an implicit `synchronize()` that drains the queue.
   //
-  // A bounded-FIFO / semaphore-keyed retirement scheme was considered (see the `is_signaled()` discussion in
-  // the closed PR #538) and rejected as net-negative: the FIFO variant trades a theoretical growth path for
-  // a real, measurable blocking stall every N flushes, at an arbitrary threshold. The non-blocking polling
-  // variant is the one worth doing, but only if a real workload motivates it - that requires
+  // A bounded-FIFO / semaphore-keyed retirement scheme trades a theoretical growth path for a blocking stall every N
+  // flushes, at an arbitrary threshold. Non-blocking polling is worth doing if a workload motivates it. It requires
   // `bool is_signaled() const` on `StreamSemaphoreObject` and per-backend implementations (`vkGetFenceStatus`
   // on Vulkan, `MTLSharedEvent` on Metal, trivial on CPU), an RHI public-surface change that should stand
   // alone when it lands.
   std::vector<std::unique_ptr<DeviceAllocationGuard>> ctx_buffers_;
 
+  // [R3a] Persistent scratch pool for external-array mirror buffers (the per-launch
+  // `allocate_memory_unique` for host ndarray kernel args, e.g. every `to_numpy` /
+  // `from_numpy` bridge launch). Previously each launch allocated a fresh device buffer
+  // per external array arg and freed it at the next drain point; every readback paid a
+  // `newBufferWithLength` round trip on top of its fixed commit+wait cost.
+  //
+  // Mirrors are allocated `{host_write=true, host_read=false, Storage}` UNCONDITIONALLY
+  // -- including for args whose detected access is NONE (dead-arg mirrors are never
+  // blitted/read by their own kernel, but they drain into this pool and must stay
+  // host-visible: a non-host-visible (Metal: Private) entry here made every later
+  // first-fit fetch of it fail forever, since the cache is keyed BY SIZE ONLY -- the
+  // sticky h2d "Failed to map" regime, fixed 2026-10-11). Shared host-visible memory
+  // on Metal, hence one homogeneous buffer flavor and a size-only cache key. A mirror
+  // enters the pool only at the two points where the code already proves the stream
+  // drained (the post-readback `retire_ctx_buffers()` and `synchronize()`), so a
+  // pooled buffer is by construction GPU-idle and free of outstanding CPU maps when
+  // it is handed to the next launch; the record-time host memcpy into it cannot race
+  // a previous consumer.
+  //
+  // Capacity policy: total pooled bytes capped at `kExtMirrorCacheCapBytes`; on store,
+  // largest-first eviction until the new buffer fits, else the buffer is freed. Exact
+  // same launch threading model as `ctx_buffers_` / `current_cmdlist_` (single-threaded
+  // per GfxRuntime, Python GIL) -- no additional locking, matching the codebase
+  // convention for these members.
+  struct ExtMirrorCacheEntry {
+    std::unique_ptr<DeviceAllocationGuard> buf;
+    size_t size{0};
+  };
+  std::vector<ExtMirrorCacheEntry> ext_mirror_cache_;
+  size_t ext_mirror_cache_bytes_{0};
+  // Mirrors currently parked in `ctx_buffers_` (launch recorded, drain not yet reached),
+  // mapped alloc_id -> requested size. Lets `retire_ctx_buffers()` pick them out of the
+  // heterogeneous deferred-free vector without disturbing any other entry's lifetime.
+  std::unordered_map<DeviceAllocationId, size_t> ext_mirror_pending_ids_;
+  static constexpr size_t kExtMirrorCacheCapBytes = size_t{64} << 20;  // 64 MiB
+
+  // [R3b] Per-launch args/ret buffer pool. Every `GfxRuntime::launch_kernel` allocates a
+  // fresh Uniform|Storage args buffer (and a Storage ret buffer) via
+  // `allocate_memory_unique` -- a Metal `newBufferWithLength:` per launch (~10-50 us),
+  // measurable as the dominant per-launch host cost of the QD_PLAN replay loop at large
+  // batch (loop-own 19.5 ms/replay vs 7.1 ms GPU at humanoid/MicroDuck x4096). Same
+  // lifecycle as the R3a mirror pool: buffers enter the pool ONLY at the two drain
+  // points where the compute stream has already drained (`retire_ctx_buffers()` /
+  // `synchronize()`), so a pooled buffer is by construction GPU-idle when handed to the
+  // next launch. Separate from `ext_mirror_cache_` because args buffers carry
+  // `AllocUsage::Uniform | Storage` (Vulkan distinguishes usage bits; Metal does not --
+  // a separate pool keeps the mirror pool's homogeneous-flavor invariant intact).
+  // Capacity policy mirrors R3a: total bytes capped, largest-first eviction.
+  struct ArgsBufCacheEntry {
+    std::unique_ptr<DeviceAllocationGuard> buf;
+    size_t size{0};
+  };
+  std::vector<ArgsBufCacheEntry> args_buf_cache_;
+  size_t args_buf_cache_bytes_{0};
+  std::unordered_map<DeviceAllocationId, size_t> args_pending_ids_;
+  static constexpr size_t kArgsBufCacheCapBytes = size_t{16} << 20;  // 16 MiB
+
+  // [island-ctx-resident] QD_ARGS_FORENSIC=1: per-launch ctx args buffer integrity
+  // watch. args_forensic_ records the FNV hash of the first N bytes of each args buffer
+  // right after the last record-time write of its launch; the next pool fetch /
+  // drain-point harvest re-hashes and emits a 'G' event on mismatch. Nothing legitimately
+  // writes an args buffer between encode and drain, so a mismatch pins a foreign write
+  // inside the (encode, execution] window. key = gpuAddress, value = (hash, marker,
+  // alloc_id) -- alloc_id must also match so a VA recycled to a different buffer does not
+  // produce a false positive.
+  struct ArgsForensicEntry {
+    uint64_t hash{0};
+    uint64_t marker{0};
+    uint64_t alloc_id{0};
+  };
+  std::unordered_map<uint64_t, ArgsForensicEntry> args_forensic_;
+  uint64_t args_forensic_seq_{0};
+  // [island-ctx-resident] QD_ARGS_FORENSIC=1 helpers (see launch_kernel for the protocol).
+  uint64_t args_forensic_hash(DeviceAllocation *alloc, size_t size);
+  void args_forensic_verify(DeviceAllocation *alloc, size_t size, uint64_t launch_seq_marker, const char *where);
+
+  // Moves every parked mirror from `ctx_buffers_` into `ext_mirror_cache_` (subject to
+  // the capacity policy) and frees the rest. MUST only be called at points where the
+  // compute stream has drained -- that is the safety invariant that makes pooled buffers
+  // reusable at next-launch record time. Call sites: after a synchronized readback and
+  // `synchronize()`; both replaced plain `ctx_buffers_.clear()`.
+  void retire_ctx_buffers();
+
   // Single u32 SSBO written by kernels that overflow an adstack. Allocated lazily on the first launch that binds
   // BufferType::AdStackOverflow and then reused across launches; synchronize() reads it, raises if non-zero, and
   // zeros it for the next window.
   std::unique_ptr<DeviceAllocationGuard> adstack_overflow_buffer_;
+
+  // [P3④ QD_LAUNCH_REPLAY_ADSTACK] Publish branch `publish_adstack_metadata_spirv`
+  // took on its most recent call: 0 = no adstack tasks, 1 = all size-exprs host-
+  // resolvable (host eval), 2 = per-task cache hit / device sizer. Read by the replay
+  // fast-path capture (same launch, single-threaded host) to select the per-replay
+  // validation branch in `replay_adstack_metadata_matches`.
+  int last_adstack_publish_mode_{0};
+
+  // [P3⑤ QD_LAUNCH_TRACE sizer ledger] Per-launch publish outcome plus cumulative
+  // counters for the sizer / max-reducer / bound-reducer cache machinery. Pure
+  // accounting: no launch-path behavior depends on these. Outcome codes refine
+  // `last_adstack_publish_mode_`: 0 = no adstack tasks; 1 = host-resolvable publish
+  // (host eval, no GPU round-trip); 2 = per-task metadata cache hit (the on-device
+  // sizer AND its `flush()+wait_idle()` pair are elided); 3 = cache miss -> the
+  // on-device sizer dispatched (GPU stall pair + submit_synced readback). The
+  // cumulative counters exist so a trace consumer can audit, per process, how many
+  // sizer / max-reducer GPU round-trips actually fired versus how many launches were
+  // served from cache -- the P3⑤ A0 dissection found the giant reverse kernels take
+  // outcome 2 on every steady-state launch (one outcome-3 dispatch per kernel per
+  // process), while a ledger that smeared the cold-start outcome-3 launches into
+  // per-launch averages had previously been misread as a recurring per-launch cost.
+  int last_adstack_publish_outcome_{0};
+  uint32_t last_max_reducer_cache_hits_{0};
+  uint32_t last_max_reducer_gpu_dispatches_{0};
+  uint64_t sizer_publish_outcome_counts_[4]{0, 0, 0, 0};
+  uint64_t max_reducer_cache_hits_total_{0};
+  uint64_t max_reducer_gpu_dispatches_total_{0};
+  // Number of `flush(); device_->wait_idle();` GPU-host stall pairs executed inside
+  // the adstack sizing infrastructure (sizer miss path, per max-reducer dispatch
+  // level, bound-reducer prelude). Steady-state replayed workloads should hold this
+  // at (one-time cold start) + (genuine size-drift events).
+  uint64_t sizer_gpu_stall_pairs_total_{0};
 
   // Per-task atomic-counter array (`uint[num_tasks_in_kernel]`) that the SPIR-V codegen `OpAtomicIAdd`s into at the
   // LCA-block claim site, slot `task_id_in_kernel`. Allocated lazily on first bind, grown lazily when a kernel with

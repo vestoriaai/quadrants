@@ -14,13 +14,17 @@
 #endif
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <cmath>
 #include <cstdarg>
 #include <cstdlib>
 #include <algorithm>
+#include <mutex>
+#include <thread>
 #include <type_traits>
 #include <cstring>
+#include <vector>
 
 #include "quadrants/inc/constants.h"
 #include "quadrants/inc/cuda_kernel_utils.inc.h"
@@ -227,6 +231,7 @@ STRUCT_FIELD(RuntimeContext, cpu_assert_failed)
 STRUCT_FIELD(RuntimeContext, cpu_block_idx)
 STRUCT_FIELD(RuntimeContext, checkpoint_resume_point_ptr)
 STRUCT_FIELD(RuntimeContext, checkpoint_yield_signal_ptr)
+STRUCT_FIELD(RuntimeContext, block_barrier)
 
 #include "quadrants/runtime/llvm/runtime_module/atomic.h"
 
@@ -674,6 +679,41 @@ i32 quadrants_assert_format_ctx(RuntimeContext *context,
                                 const char *format,
                                 int num_arguments,
                                 uint64 *arguments) {
+#if !ARCH_cuda && !ARCH_amdgpu
+  // QD_OOB_SOFT=1 (probe; §一百一十九 foldfix): log-and-continue mode for CPU bounds-check
+  // failures. Each distinct assert site (deduped by format-string identity, fixed-size table -
+  // no STL containers here: this TU is JIT-linked as bitcode and unresolved C++ symbols break
+  // every kernel that references the assert path) reports once via the runtime's host_printf,
+  // then returns 0 so the checked access proceeds. Used to census every OOB site across a full
+  // scenario without aborting at the first failure; fatal behavior unchanged when env unset.
+  static const bool oob_soft = [] {
+    const char *env = std::getenv("QD_OOB_SOFT");
+    return env != nullptr && env[0] == '1' && env[1] == 0;
+  }();
+  if (oob_soft && test == 0) {
+    static const char *seen[1024];
+    static int seen_n = 0;
+    bool first = true;
+    for (int i = 0; i < seen_n; i++) {
+      if (seen[i] == format) {
+        first = false;
+        break;
+      }
+    }
+    if (first && seen_n < 1024) {
+      seen[seen_n++] = format;
+    }
+    if (first) {
+      context->runtime->host_printf(
+          "[QD_OOB_SOFT] OOB continuing: fmt=%s idx=%d,%d,%d,%d,%d,%d,%d,%d\n", format,
+          num_arguments > 0 ? (int)arguments[0] : 0, num_arguments > 1 ? (int)arguments[1] : 0,
+          num_arguments > 2 ? (int)arguments[2] : 0, num_arguments > 3 ? (int)arguments[3] : 0,
+          num_arguments > 4 ? (int)arguments[4] : 0, num_arguments > 5 ? (int)arguments[5] : 0,
+          num_arguments > 6 ? (int)arguments[6] : 0, num_arguments > 7 ? (int)arguments[7] : 0);
+    }
+    return 0;
+  }
+#endif
   quadrants_assert_format(context->runtime, test, format, num_arguments, arguments);
 #if !ARCH_cuda && !ARCH_amdgpu
   if (enable_assert && test == 0) {
@@ -948,6 +988,26 @@ void runtime_initialize_snodes(LLVMRuntime *runtime,
 void LLVMRuntime_initialize_thread_pool(LLVMRuntime *runtime, void *thread_pool, void *parallel_for) {
   runtime->thread_pool = (Ptr)thread_pool;
   runtime->parallel_for = (parallel_for_type)parallel_for;
+  // C1.5: env-tunable inline threshold for small range-fors (default 64 tasks).
+  // LLVMRuntime is raw-allocated in runtime_initialize (host_allocator, no
+  // constructor runs), so the header's `int serial_range_threshold = 64`
+  // default member initializer never executes and the field reads malloc
+  // garbage (observed: 0 on fresh pages) — the serial-inline branch then
+  // never engages and every range-for pays the full pool wake barrier
+  // (~11-14us/launch). Set the default explicitly before the env overrides.
+  // CPU-2: threshold now means ITERATIONS (see cpu_parallel_range_for): ranges
+  // <= 650 iterations run inline (single-thread work < pool wake barrier
+  // ~13us); larger ranges take the pool. Default 64 -> 650 per the humanoid
+  // x{4096,64,1} sweep (all three optimal at 650).
+  runtime->serial_range_threshold = 650;
+  if (const char *env = std::getenv("QD_AUTO_SERIAL")) {
+    if (std::strcmp(env, "0") == 0)
+      runtime->serial_range_threshold = 0;
+  }
+  if (const char *env = std::getenv("QD_AUTO_SERIAL_THRESHOLD")) {
+    runtime->serial_range_threshold = std::atoi(env);
+  }
+
 }
 
 void runtime_NodeAllocator_initialize(LLVMRuntime *runtime, int snode_id, std::size_t node_size) {
@@ -1031,14 +1091,9 @@ i32 amdgpu_ds_bpermute(i32 byte_index, i32 value) {
   return 0;
 }
 
-// Exchanges a 32-bit value between lanes ``i`` and ``i ^ 32`` in a single instruction. The native instruction
-// ``v_permlane64_b32`` is RDNA-only -- it exists on gfx11 (RDNA3) and gfx12 (RDNA4), but on NO CDNA part (the AMD
-// assembler rejects it on gfx908/gfx90a/gfx940/gfx941/gfx942/gfx950). ``llvm_context.cpp`` detects the target at JIT
-// time and patches this stub to either the ``llvm.amdgcn.permlane64`` intrinsic (on gfx11+/gfx12 only) or an
-// LDS-roundtrip software emulation (on every CDNA part and on gfx10.x RDNA1/2). The emulation has higher latency (LDS
-// store + ``s_waitcnt`` + LDS load -- roughly tens of cycles per call vs. a few for the native swap), but produces
-// correct cross-half results on wave64 hardware. Used by ``amdgpu_cross_half_shuffle_i32`` below to repair the
-// cross-half story for ``ds_bpermute``, which is SIMD32-scoped on RDNA.
+// Exchanges values between lanes i and i ^ 32 for the two-half shuffle implementation. The module loader supplies
+// the native instruction on gfx11 or the LDS emulation on gfx10. Full-wave shuffles never call this function;
+// their unused two-half implementation and this stub are removed before compiling GPU instructions.
 i32 amdgpu_permlane64(i32 value) {
   __builtin_trap();
   return 0;
@@ -1076,88 +1131,51 @@ i32 amdgpu_lane_id() {
   return amdgpu_mbcnt_hi(-1, amdgpu_mbcnt_lo(-1, 0));
 }
 
-// Lane-index mask applied to ``ds_bpermute``'s target in ``amdgpu_cross_half_shuffle_i32``. ``ds_bpermute``'s reach
-// differs by ISA, so ``llvm_context.cpp`` patches this at JIT load time: 63 on GCN/CDNA (gfx9xx), where
-// ``ds_bpermute`` addresses the full wave64 directly, and 31 on RDNA (gfx10/11/12), where it is SIMD32-scoped and the
-// top half is reached via the ``permlane64`` swap instead. Defaults to 31 so an unpatched build stays correct on
-// RDNA. (runtime.cpp is compiled at -O0 to bitcode, so this stays a real call until the JIT patches + inlines it.)
-i32 amdgpu_ds_bpermute_lane_mask() {
-  return 31;
-}
-
-// Wave64-aware "read ``value`` from lane ``target_lane``" gather for AMDGPU. Shared by every i32 shuffle variant
-// (``shuffle`` / ``shuffle_down`` / ``shuffle_up``); the f32 / i64 / f64 wrappers below decompose into i32 calls and
-// therefore inherit the wave64 fix for free.
-//
-// Why this isn't just ``ds_bpermute``:
-//
-// The AMDGCN ``ds_bpermute_b32`` instruction takes a 5-bit lane index (bits 2-6 of the byte argument), so it can
-// only directly address lanes 0-31 -- regardless of which lane is issuing the read and regardless of wavefront
-// size. Concretely: on wave64, ``ds_bpermute(target_lane * 4, value)`` returns ``value[target_lane & 31]`` for
-// every lane, never reaching the top half of the wavefront for ``target_lane >= 32``.
-//
-// To repair the top-half case we pair ``ds_bpermute`` with ``llvm.amdgcn.permlane64``, a single-instruction swap
-// between lanes ``i`` and ``i ^ 32``. ``permlane64(value)`` exposes the top-half payload at bottom-half lane indices,
-// so ``ds_bpermute(byte, permlane64(value))`` effectively reads from lanes 32-63. We always compute both reads and
-// select between them branchlessly based on the high bit of ``target_lane``: bit 5 picks the half.
-//
-// The lane-index mask (``amdgpu_ds_bpermute_lane_mask()``) and ``permlane64`` are both JIT-patched per architecture
-// (see ``llvm_context.cpp``), because ``ds_bpermute``'s reach differs by ISA:
-//   * GCN / CDNA (gfx9xx, incl. gfx940/gfx942/gfx950): ``ds_bpermute`` addresses the full wave64, so the mask is 63
-//     and a single ``ds_bpermute((target_lane & 63) * 4, value)`` already returns lane ``target_lane`` for the whole
-//     wave. ``permlane64`` is patched to the identity there -- ``v_permlane64_b32`` does not exist on CDNA and
-//     emitting it crashes the backend (genesis-world #2962) -- so ``from_other_half`` equals ``from_self_half`` and
-//     the select below is a true no-op.
-//   * RDNA (gfx10/11/12): ``ds_bpermute`` is SIMD32-scoped, so the mask is 31 and ``ds_bpermute`` only reaches the
-//     issuing lane's own 32-lane half. The top half is supplied by the ``permlane64`` swap -- a single
-//     ``v_permlane64_b32`` on gfx11/gfx12, or an LDS-roundtrip emulation on gfx10.x.
-//
-// OOR target lanes (``target_lane < 0`` or ``target_lane >= 64``): we mask to ``target_lane & 31`` for the byte and
-// ``& 32`` for the half-bit. The behaviour for OOR targets is implementation-defined on every backend (CUDA's
-// ``__shfl_sync`` also wraps), and the upstream subgroup ops never rely on it -- ``shuffle_up`` / ``shuffle_down``
-// have a ``lane_in_group`` predicate at the call site, ``shuffle_xor`` is always in-range for the mask range we
-// support, etc. We just need OOR not to crash or corrupt in-range lanes.
-i32 amdgpu_cross_half_shuffle_i32(i32 target_lane, i32 value) {
-  // Two parallel reads, then a per-lane select. ``permlane64`` is convergent and must execute uniformly across the
-  // wave -- lifting it above the select keeps the AMDGPU backend happy and lets it issue exactly one
-  // ``v_permlane64_b32``. ``ds_bpermute`` on RDNA wave64 is SIMD32-scoped with a 5-bit address (top half of the wave
-  // is unreachable directly), so ``from_self_half`` handles the same-SIMD case and ``from_other_half`` handles the
-  // cross-SIMD case via the ``swapped`` payload. On CDNA the lane mask is 63 (``ds_bpermute`` is wave64-wide) and
-  // ``permlane64`` is patched to the identity, so ``swapped == value``, both reads return lane ``target_lane``, and
-  // the select is a true no-op; we don't optimize that out because the dead read is cheap (LLVM CSE may fold it).
-  i32 self_lane = amdgpu_lane_id();
-  i32 swapped = amdgpu_permlane64(value);
-  i32 byte = (target_lane & amdgpu_ds_bpermute_lane_mask()) * 4;
-  // ``llvm.amdgcn.ds.bpermute`` is the real hardware ``ds_bpermute_b32`` -- but if LLVM's uniformity analysis decides
-  // ``byte`` is uniform across the wave (e.g. ``target_lane`` is a compile-time constant), it sometimes lowers to a
-  // ``v_readlane_b32``-style instruction that addresses lanes 0..31 wave-globally rather than SIMD32-locally. On
-  // RDNA wave64 that gives the wrong answer for top-half lanes in cross-half reads (lane 32+ would always read from
-  // the bottom half of its SIMD instead of swapping in the other SIMD's payload via ``permlane64``). The empty
-  // ``+v`` inline asm marks ``byte`` as a VGPR with an opaque write, forcing LLVM to treat it as per-lane and emit a
-  // genuine ``ds_bpermute_b32`` -- which on RDNA does SIMD-local addressing, exactly what we need to pair with the
-  // ``permlane64`` swap for cross-half traffic. On CDNA the cost is zero (the instruction is the same shape) and on
-  // RDNA the cost is also zero (we'd already be issuing a real ``ds_bpermute`` for the per-lane case; this just
-  // makes the constant-target case behave the same way).
+// Convert a lane index to a byte index for ds_bpermute.
+i32 amdgpu_shuffle_byte_index(i32 target_lane, i32 lane_mask) {
+  i32 byte = (target_lane & lane_mask) * 4;
+  // LLVM 22 may replace ds_bpermute with readlane when every lane uses the same index.
+  // readlane reads one absolute lane into a scalar register shared by the wave.
   //
-  // The ``+v`` constraint names the AMDGPU VGPR register class. clang accepts ``v`` as a constraint name on x86
-  // (where it historically means an SSE register) and on amdgcn, but rejects it outright on AArch64 -- the asm is
-  // parsed against the host's clang target even though the resulting bitcode is later re-targeted to amdgcn at JIT
-  // time (see ``llvm_context.cpp`` setting the module triple to ``amdgcn-amd-amdhsa``). The constraint string is
-  // preserved verbatim into the IR, so any host whose front-end accepts ``v`` produces bitcode that the AMDGPU
-  // backend later reads correctly. Gate on both ``ARCH_amdgpu`` (the runtime is built once per backend, see
-  // ``runtime_module/CMakeLists.txt``) and a host-arch allowlist; on AArch64 manylinux builds we drop the fence,
-  // which loses the constant-``target_lane`` VGPR hint -- the per-lane case (the common one) still emits a real
-  // ``ds_bpermute_b32`` because uniformity analysis sees per-lane inputs.
+  // On gfx10/11 in wave64 mode, ds_bpermute reads within the caller's 32-lane half: position 8 reads lane 8 in
+  // the lower half and lane 40 in the upper half. readlane at index 8 reads lane 8 for the whole wave64 wave,
+  // so this replacement can read the wrong half.
+  //
+  // The empty assembly below prevents that replacement. It does nothing at runtime, so byte keeps its value.
+  // But "+v" tells LLVM that it reads and writes byte in a vector register. LLVM cannot see through that write,
+  // which hides the constant index from it, and prevents the optimization.
+  //
+  // AArch64 host compilers reject the "v" constraint, so builds on those hosts omit this workaround.
+  // FIXME: Provide equivalent protection on AArch64 hosts. Without it, LLVM's replacement can produce incorrect
+  // reads on gfx10/11 in wave64 mode.
 #if defined(ARCH_amdgpu) && (defined(__x86_64__) || defined(__i386__) || defined(__amdgcn__))
   __asm__ volatile("" : "+v"(byte));
 #endif
+  return byte;
+}
+
+// Shuffle directly across all 64 lanes. Do not rely on results for out-of-range indices.
+i32 amdgpu_shuffle_wave64_i32(i32 target_lane, i32 value) {
+  i32 byte = amdgpu_shuffle_byte_index(target_lane, 63);
+  return amdgpu_ds_bpermute(byte, value);
+}
+
+// Support wave64 shuffles when ds_bpermute only reaches the caller's 32-lane half.
+// All participating lanes must execute the half swap and both reads.
+i32 amdgpu_shuffle_two_halves_i32(i32 target_lane, i32 value) {
+  i32 self_lane = amdgpu_lane_id();
+  i32 swapped = amdgpu_permlane64(value);
+  i32 byte = amdgpu_shuffle_byte_index(target_lane, 31);
   i32 from_self_half = amdgpu_ds_bpermute(byte, value);
   i32 from_other_half = amdgpu_ds_bpermute(byte, swapped);
   return ((target_lane ^ self_lane) & 32) ? from_other_half : from_self_half;
 }
 
-i32 amdgpu_shuffle_i32(i32 index, i32 value) {
-  return amdgpu_cross_half_shuffle_i32(index, value);
+// Shared helper for every shuffle type and direction. The module loader replaces this stub with the selected C++
+// implementation above. The choice is made once at module load, with no architecture check inside the GPU function.
+i32 amdgpu_shuffle_i32(i32 target_lane, i32 value) {
+  __builtin_trap();
+  return 0;
 }
 
 f32 amdgpu_shuffle_f32(i32 index, f32 value) {
@@ -1192,7 +1210,7 @@ f64 amdgpu_shuffle_f64(i32 index, f64 value) {
 // latency). Should be upgraded to use DPP ROW_SHR instructions (~4-12 cycles) for reduction-pattern offsets (1, 2, 4,
 // 8, 16); the cross-half case (offset >= 32) still needs the helper.
 i32 amdgpu_shuffle_down_i32(i32 offset, i32 value) {
-  return amdgpu_cross_half_shuffle_i32(amdgpu_lane_id() + offset, value);
+  return amdgpu_shuffle_i32(amdgpu_lane_id() + offset, value);
 }
 
 f32 amdgpu_shuffle_down_f32(i32 offset, f32 value) {
@@ -1226,7 +1244,7 @@ f64 amdgpu_shuffle_down_f64(i32 offset, f64 value) {
 // Mirrors `amdgpu_shuffle_down`: the cross-half helper is a generic gather, so `shuffle_up` is just `shuffle_down`
 // with the source lane index decremented instead of incremented. The same DPP fast-path FIXME applies here too.
 i32 amdgpu_shuffle_up_i32(i32 offset, i32 value) {
-  return amdgpu_cross_half_shuffle_i32(amdgpu_lane_id() - offset, value);
+  return amdgpu_shuffle_i32(amdgpu_lane_id() - offset, value);
 }
 
 f32 amdgpu_shuffle_up_f32(i32 offset, f32 value) {
@@ -1804,8 +1822,220 @@ void cpu_parallel_range_for(RuntimeContext *context,
   }
   range_task_context.body_loop_size = block_dim;
   auto runtime = context->runtime;
-  runtime->parallel_for(runtime->thread_pool, (end - begin + block_dim - 1) / block_dim, num_threads,
+  const int ntasks = (end - begin + block_dim - 1) / block_dim;
+  // A86 追踪五十一: 调度层观测(QD_LAUNCH_TRACE=1 门控)—— 首跑 launch 的
+  // body 是否被调度执行(range 是否退化)。
+  static const bool a86_trace = [] {
+    const char *env = std::getenv("QD_LAUNCH_TRACE");
+    return env != nullptr && std::string(env) == "1";
+  }();
+  if (a86_trace) {
+    std::printf("  [cpp] range_for body=%lx begin=%d end=%d step=%d ntasks=%d\n",
+                (unsigned long)(uintptr_t)body, begin, end, step, ntasks);
+    std::fflush(stdout);
+  }
+  // C1.5 (QD_AUTO_SERIAL): small pure range-fors run inline on the submitting
+  // thread - the pool's wake-all barrier (~13us) dwarfs small loop bodies.
+  // Scoped here (not in the pool) so only plain range-fors take the fallback;
+  // graph do-while and other task shapes keep pool semantics. Each task is
+  // self-contained (stack TLS, per-task xlogue), so thread-0 replay is
+  // order-only different. Threshold 64 tasks by default, env-tunable.
+  // CPU-2 (mujoqo §12.2): the inline gate must measure TOTAL ITERATIONS, not
+  // task count. make_cpu_multithreaded_range_for rewrites plain range-fors into
+  // an outer [0, cpu_max_num_threads) loop (task count == num_threads, always
+  // <= the 64-task threshold) wrapping serial per-thread chunks — gating on
+  // ntasks alone therefore ran EVERY CPU kernel single-threaded (humanoid
+  // x4096: 147ms serial vs 44ms pooled). Gating on the total iteration count
+  // restores pool execution for real workloads while keeping C1.5's cheap
+  // inline for genuinely tiny loops.
+  // CPU-2 (mujoqo §12.2): no serial-inline fallback here. Every range-for that
+  // reaches this function has already been rewritten by
+  // make_cpu_multithreaded_range_for into an outer [0, cpu_max_num_threads)
+  // loop with serial per-thread chunks — the former ntasks <= 64 inline branch
+  // matched that shape and silently ran EVERY CPU kernel on one thread
+  // (humanoid x4096: 147ms serial vs 44ms pooled; ps: 100% single core).
+  // The pool wake barrier (~13us) is amortized by the chunked bodies.
+  runtime->parallel_for(runtime->thread_pool, ntasks, num_threads,
                         &range_task_context, cpu_parallel_range_for_task);
+}
+
+// --- CPU block-tier ("virtual block") support ------------------------------------------
+//
+// GPU block semantics realized literally at the CPU thread level. A loop annotated with
+// `qd.loop_config(block_dim=N)` whose body uses `qd.simt.block.SharedArray` / `block.sync()` /
+// block collectives is executed one block at a time, with the block's `block_dim` virtual
+// threads running CONCURRENTLY - one std::thread each, virtual thread `vt` observes
+// `qd.simt.block.thread_idx() == vt` (via `cpu_thread_id`) and runs iteration `base + step*vt`.
+// `qd.simt.block.sync()` waits on a per-block generation barrier published in
+// `RuntimeContext::block_barrier`; the mutex/condvar sync provides both convergence and the
+// memory happens-before edge, matching the GPU contract "after the barrier every thread sees
+// every other thread's pre-barrier writes". Blocks are joined before the next block starts, so
+// the addrspace(0) globals `TaskCodeGenLLVM::visit(AllocaStmt)` emits for shared allocas are
+// concurrently live only within one block - exactly the GPU's per-block shared-memory window
+// (GPU leaves shared memory uninitialized across blocks; CPU keeps the zero-initialized values,
+// strictly more defined, and indistinguishable for barrier-separated produce/consume kernels).
+//
+// Why real threads instead of the thread pool: the pool cannot host an intra-job barrier (a job
+// waiting at a barrier would deadlock the worker while pending sibling jobs sit in the queue),
+// and sequential per-iteration execution cannot realize the contract at all - a thread at the
+// barrier would need values from later iterations that have not run yet, i.e. silent wrong
+// values. CPU-side performance is explicitly not the goal here; honest semantics are (one
+// thread spawn per virtual thread per block).
+//
+// Contract guards live at codegen time (codegen_cpu.cpp): only range-for tasks, block_dim in
+// [1, 1024], no `qd.rand` in the body (rand states are indexed by cpu_thread_id).
+
+struct CpuBlockBarrier {
+  std::mutex mu;
+  std::condition_variable cv;
+  int count{0};
+  int arrived{0};
+  uint32_t generation{0};
+  // The launcher's shared context: its `cpu_assert_failed` flag lets barrier waiters retire
+  // when a sibling virtual thread aborted early (codegen emits an early return after each
+  // failed runtime assert), so a failing thread can never deadlock the survivors at a barrier
+  // it will no longer reach.
+  RuntimeContext *root_context{nullptr};
+};
+
+struct CpuBlockTaskContext {
+  RuntimeContext *context;
+  range_for_xlogue prologue{nullptr};
+  RangeForBodyFn *body{nullptr};
+  range_for_xlogue epilogue{nullptr};
+  std::size_t tls_size{1};
+  CpuBlockBarrier *barrier{nullptr};
+  // First iteration index of the current block under `step` (step==1: ascending base;
+  // step==-1: descending base). Virtual thread `vt` runs iteration `iter_base + step * vt`.
+  int iter_base{0};
+  int step{1};
+};
+
+void cpu_block_virtual_thread_main(CpuBlockTaskContext *tc, int vt) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wvla-cxx-extension"
+  alignas(8) char tls_buffer[tc->tls_size];
+#pragma clang diagnostic pop
+  auto *tls_ptr = &tls_buffer[0];
+
+  RuntimeContext this_thread_context = *tc->context;
+  // Virtual thread index, observed by `qd.simt.block.thread_idx()` (== `linear_thread_idx`).
+  // The adstack slot space is sized for `block_dim` rows by codegen_cpu.cpp, so slot `vt` is
+  // in bounds; `rand_states[cpu_thread_id]` indexing is guarded by the codegen-time no-rand
+  // rule for block-tier tasks.
+  this_thread_context.cpu_thread_id = vt;
+  this_thread_context.cpu_assert_failed = 0;
+
+  const int iter = tc->iter_base + tc->step * vt;
+  if (tc->prologue) {
+    tc->prologue(&this_thread_context, tls_ptr);
+    if (this_thread_context.cpu_assert_failed) {
+      tc->context->cpu_assert_failed = 1;
+      return;
+    }
+  }
+  tc->body(&this_thread_context, tls_ptr, iter);
+  if (this_thread_context.cpu_assert_failed) {
+    tc->context->cpu_assert_failed = 1;
+    return;
+  }
+  if (tc->epilogue) {
+    tc->epilogue(&this_thread_context, tls_ptr);
+    if (this_thread_context.cpu_assert_failed) {
+      tc->context->cpu_assert_failed = 1;
+    }
+  }
+}
+
+void cpu_block_parallel_for(RuntimeContext *context,
+                            int begin,
+                            int end,
+                            int step,
+                            int block_dim,
+                            range_for_xlogue prologue,
+                            RangeForBodyFn *body,
+                            range_for_xlogue epilogue,
+                            std::size_t tls_size) {
+  if (step != 1 && step != -1) {
+    quadrants_printf(context->runtime, "step must not be %d\n", step);
+    exit(-1);
+  }
+  if (block_dim <= 0) {
+    quadrants_assert_runtime(context->runtime, false,
+                             "cpu_block_parallel_for: block_dim must be positive; annotate the loop with "
+                             "qd.loop_config(block_dim=N)");
+    return;
+  }
+  CpuBlockTaskContext tc;
+  tc.context = context;
+  tc.prologue = prologue;
+  tc.body = body;
+  tc.epilogue = epilogue;
+  tc.tls_size = tls_size;
+  tc.step = step;
+
+  const int total = end - begin;
+  if (total <= 0) {
+    context->block_barrier = nullptr;
+    return;
+  }
+  const int num_blocks = (total + block_dim - 1) / block_dim;
+  for (int b = 0; b < num_blocks; b++) {
+    const int base = (step == 1) ? (begin + b * block_dim) : (end - 1 - b * block_dim);
+    const int n_live = std::min(block_dim, (step == 1) ? (end - base) : (base - begin + 1));
+    CpuBlockBarrier bar;
+    bar.count = n_live;
+    bar.root_context = context;
+    tc.barrier = &bar;
+    tc.iter_base = base;
+    context->block_barrier = &bar;
+    if (n_live == 1) {
+      // Single-virtual-thread block: run inline, no thread spawn (the barrier degenerates to a
+      // no-op - count == 1 arrivals immediately).
+      cpu_block_virtual_thread_main(&tc, 0);
+    } else {
+      std::vector<std::thread> threads;
+      threads.reserve(n_live - 1);
+      for (int vt = 1; vt < n_live; vt++) {
+        threads.emplace_back([&tc, vt] { cpu_block_virtual_thread_main(&tc, vt); });
+      }
+      cpu_block_virtual_thread_main(&tc, 0);
+      for (auto &t : threads) {
+        t.join();
+      }
+    }
+  }
+  context->block_barrier = nullptr;
+}
+
+// `qd.simt.block.sync()` on CPU: arrive at (and wait for) the current block's barrier.
+void cpu_block_barrier(RuntimeContext *context) {
+  auto *bar = (CpuBlockBarrier *)context->block_barrier;
+  quadrants_assert_runtime(context->runtime, bar != nullptr,
+                           "cpu_block_barrier: no live block barrier (block.sync outside a CPU block-tier dispatch)");
+  if (bar == nullptr || context->cpu_assert_failed) {
+    // A sibling virtual thread hit a runtime assert and returned early: retire immediately so
+    // the barrier cannot deadlock on the missing arrivals.
+    return;
+  }
+  std::unique_lock<std::mutex> lock(bar->mu);
+  const uint32_t my_generation = bar->generation;
+  if (++bar->arrived == bar->count) {
+    bar->arrived = 0;
+    ++bar->generation;
+    lock.unlock();
+    bar->cv.notify_all();
+  } else {
+    bar->cv.wait(lock, [&] { return bar->generation != my_generation || bar->root_context->cpu_assert_failed; });
+  }
+}
+
+// `qd.simt.block.mem_fence()` (and `subgroup.mem_fence()`) on CPU: a full compiler + hardware
+// fence. Over-strict for the subgroup-scope ask (one virtual thread) but correct - same
+// reasoning as the CUDA / AMDGPU workgroup-scope lowering in the subgroup docs.
+void cpu_block_mem_fence(RuntimeContext *context) {
+  (void)context;
+  std::atomic_thread_fence(std::memory_order_seq_cst);
 }
 
 void gpu_parallel_range_for(RuntimeContext *context,

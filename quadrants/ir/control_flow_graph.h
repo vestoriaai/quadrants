@@ -1,6 +1,7 @@
 #pragma once
 
 #include <optional>
+#include <unordered_map>
 #include <unordered_set>
 
 #include "quadrants/ir/ir.h"
@@ -174,8 +175,21 @@ class ControlFlowGraph {
    * route them to a symbolic `SizeExpr` via the structural bounded-loop pre-pass in
    * `irpass::determine_ad_stack_size`. There is no compile-time size fallback: any alloca the
    * grammar cannot resolve is a hard compile error, surfaced from the caller.
+   *
+   * §一百二十三 sizer2: when `fixed_results` is non-null, fixed-capacity stacks
+   * (`max_size > 0`, compiled with `ad_stack_size = N`) ALSO participate in the DP; their results
+   * are written to the map instead of mutating `max_size`, so the caller can raise the configured
+   * capacity only where a provable bound exceeds it (balanced stacks resolve to a tight constant -
+   * a compile-time-only raise with zero per-launch cost; positive-loop / cross-offload-deferred
+   * stacks are the deep class that needs the symbolic per-launch publication).
    */
-  void determine_ad_stack_size();
+  struct FixedStackDPResult {
+    int max_size{0};
+    bool has_positive_loop{false};
+    bool deferred_cross_offload{false};
+    bool active{false};
+  };
+  void determine_ad_stack_size(std::unordered_map<AdStackAllocaStmt *, FixedStackDPResult> *fixed_results = nullptr);
 };
 
 }  // namespace quadrants::lang

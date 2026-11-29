@@ -76,7 +76,12 @@ class SizeExpr {
     MaxOverRange,         // `max_{var = operands[0] .. operands[1]-1} operands[2]`; `var_id` names the iterated
     BoundVariable,        // resolves to the current value of loop variable `var_id` in an enclosing MaxOverRange
     ExternalTensorShape,  // ndarray-argument shape along `arg_shape_axis`, resolved from the launch context
-    ExternalTensorRead    // ndarray-argument scalar read: `arg[indices...]`; indices share `FieldLoad` encoding
+    ExternalTensorRead,  // ndarray-argument scalar read: `arg[indices...]`; indices share `FieldLoad` encoding
+    ArgScalar  // scalar i32 / i64 kernel argument (`argload[...]`), resolved from the launch context. §一百二十三
+               // sizer2: reverse-mode trip counts like `for e in range(__n1)` (mujoqo `__n0` / `__n1` walker / pair
+               // counts, incl. the `__n0 * __n1` product form the SAP broadphase lowers) previously fell out of the
+               // grammar and hard-errored under adaptive sizing. `const_value` carries the `PrimitiveTypeID` (i32 /
+               // i64) so evaluators read the typed launch-context slot with the right width.
   };
 
   Kind kind{Kind::Const};
@@ -156,6 +161,18 @@ class SizeExpr {
     e->kind = Kind::ExternalTensorShape;
     e->arg_id_path = std::move(arg_id_path);
     e->arg_shape_axis = axis;
+    return e;
+  }
+
+  // Scalar integer kernel argument read. `arg_element_dt` is serialised as `const_value` (same convention as
+  // `make_external_tensor_read`) and carries i32 / i64 so the host evaluator picks the matching
+  // `LaunchContextBuilder::get_struct_arg_host<T>` width — scalar int slots are typed in the launch args struct,
+  // and reading an i64 arg as int32 would truncate the trip count.
+  static std::unique_ptr<SizeExpr> make_arg_scalar(std::vector<int32_t> arg_id_path, int64_t arg_element_dt) {
+    auto e = std::make_unique<SizeExpr>();
+    e->kind = Kind::ArgScalar;
+    e->arg_id_path = std::move(arg_id_path);
+    e->const_value = arg_element_dt;
     return e;
   }
 

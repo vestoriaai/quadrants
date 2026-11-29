@@ -40,6 +40,14 @@ enum class TypeKind {
   kStruct,
   kPtr,
   kFunc,
+  // SPIR-V OpTypeVector (perf/spirv-vector): a vector VALUE type for the
+  // scalarize vec-exempt class (1-D TensorType[3|4] x f32 reaching codegen
+  // un-split). `dt` carries the COMPONENT primitive (f32 / u1) so the
+  // is_real/is_integral dispatch inside the scalar arithmetic helpers keeps
+  // working on vector operands (OpFAdd etc. are component-wise and legal with
+  // a vector result type), `vector_width` the lane count, and
+  // `element_type_id` the component type id.
+  kVector,
 };
 
 // Represent the SPIRV Type
@@ -56,8 +64,11 @@ struct SType {
   TypeKind flag{TypeKind::kPrimitive};
 
   // Content type id if it is a pointer/struct-array class
-  // TODO: SNODE need a vector to store their childrens' element type id
+  // TODO: SNODE need a vector to store their childrens' type id
   uint32_t element_type_id{0};
+
+  // Lane count when `flag == TypeKind::kVector` (OpTypeVector), 0 otherwise.
+  uint32_t vector_width{0};
 
   // The storage class, if it is a pointer
   spv::StorageClass storage_class{spv::StorageClassMax};
@@ -334,6 +345,35 @@ class IRBuilder {
   SType get_null_type();
   // Get the spirv type for a given Quadrants primitive data type
   SType get_primitive_type(const DataType &dt) const;
+  // Get (or create) an `OpTypeVector<elem_type, width>` SType (perf/spirv-vector).
+  // Memoized on (component type id, width); the pre-declared t_v{2,3,4}_fp32_
+  // types are seeded into the memo table in `init_pre_defs` so no duplicate
+  // identical OpTypeVector declaration is ever emitted. The returned SType
+  // carries `flag == TypeKind::kVector`, `dt` = the component primitive and
+  // `vector_width` = the lane count. Note `dt` is deliberately the COMPONENT
+  // type (not a TensorType): the scalar arithmetic helpers (add/sub/mul/...)
+  // dispatch on `stype.dt` via is_real/is_integral, and with the component
+  // primitive there they emit OpFAdd/OpIAdd with a vector result type, which
+  // SPIR-V defines as component-wise.
+  SType get_vector_type(const SType &elem_type, uint32_t width);
+  // Get (or create) an OpTypeStruct whose members are the given vector types
+  // (perf/metal-slotw): the >4-lane representation of the vec-exempt class.
+  // Vulkan forbids the Vector16 capability, so OpTypeVector widths beyond 4
+  // cannot appear in a Vulkan SPIR-V module at all (spirv-val: "Having N
+  // components for TypeVector requires the Vector16 capability", and that
+  // capability is not allowed by any Vulkan environment). Wide exempt values
+  // are therefore carried as a struct of <=4-lane vector chunks; arithmetic is
+  // unrolled per chunk at the codegen call sites. Unlike `create_struct_type`
+  // (buffer layouts), this emits NO Offset/Block member decorations - the
+  // struct is a pure SSA value carrier and Offset decorations on a
+  // non-interface struct would be spurious. Memoized on the member type-id
+  // tuple so equal chunk layouts share one type id (stype-id equality checks
+  // at select / warning sites keep working).
+  SType get_chunked_vector_struct_type(const std::vector<SType> &members);
+  // OpConstantNull zero of an arbitrary (incl. vector) SType. The primitive
+  // `get_zero` routes through int/uint/float immediate numbers which cannot
+  // build composites.
+  Value get_composite_zero(const SType &type);
   // Get the spirv type for a given Quadrants data type
   SType from_quadrants_type(const DataType &dt, bool has_buffer_ptr);
   // Get the size in bytes of a given Quadrants data type
@@ -439,6 +479,18 @@ class IRBuilder {
   Value query_value(std::string name) const;
   // Check whether a value has been evaluated
   bool check_value_existence(const std::string &name) const;
+  // Save / restore the whole name -> value table. Used by the C2 SPIR-V
+  // inner-loop vectorizer, which emits the same CHI loop body up to three
+  // times (scalar prologue / vector main / scalar remainder) and must not
+  // trip register_value's duplicate-registration guard across copies.
+  void push_value_scope() {
+    value_name_scope_.push_back(value_name_tbl_);
+  }
+  void pop_value_scope() {
+    QD_ASSERT(!value_name_scope_.empty());
+    value_name_tbl_ = value_name_scope_.back();
+    value_name_scope_.pop_back();
+  }
   // Create a new SSA value
   Value new_value(const SType &type, ValueKind flag) {
     Value val;
@@ -477,6 +529,40 @@ class IRBuilder {
   SType v4_u32_type() const {
     return t_v4_uint_;
   }
+  // C2 vectorization: <4 x float> type (declared in init_pre_defs).
+  SType v4_f32_type() const {
+    return t_v4_fp32_;
+  }
+
+  // ---- C2 SPIR-V inner-loop vectorization helpers (SIMD-within-thread) ----
+  // All of these operate on plain SSA values; vector SType carries no DataType,
+  // so nothing in the scalar helpers may consume them.
+  // Broadcast a scalar f32 to a <4 x float> (OpCompositeConstruct).
+  Value splat_f32(Value scalar);
+  // Extract one lane of a <4 x float> as f32 (OpCompositeExtract).
+  Value extract_lane_f32(Value vec, uint32_t lane);
+  // Lane-wise float binary op on <4 x float> (OpFAdd / OpFSub / OpFMul / OpFDiv).
+  Value vec_f32_bin_op(spv::Op op, Value a, Value b);
+  // Lane-wise negate / abs on <4 x float>.
+  Value vec_f32_neg(Value a);
+  Value vec_f32_abs(Value a);
+  // OpVectorShuffle on two equal-typed vectors with literal lane selectors
+  // (0xffffffff selects an undefined component). Used by the vector-adstack
+  // heap slot pad/narrow (vec3 <-> padded vec4 slot).
+  Value vector_shuffle(const SType &res_type, Value a, Value b, const std::vector<uint32_t> &lanes);
+  // OpCompositeConstruct of a vector from its N scalar components.
+  Value composite_construct(const SType &res_type, const std::vector<Value> &components);
+  // Create a PhysicalStorageBuffer pointer to a <4 x float> element from the
+  // u64 base address of the ndarray and a vec4-granular element index
+  // (byte_offset >> 4). Mirrors the scalar `base + OpPtrAccessChain` shape the
+  // backend already uses to sidestep the Apple per-element-reinterpret_cast
+  // miscompile.
+  Value physical_vec4_ptr(Value base_u64, Value elem_idx4);
+  // OpLoad/OpStore with explicit Aligned (+optional Volatile) memory operands.
+  // Required for vector widths: the generic helpers derive alignment from the
+  // (scalar) element size.
+  Value load_variable_aligned(Value pointer, const SType &res_type, uint32_t alignment, bool is_volatile);
+  void store_variable_aligned(Value pointer, Value value, uint32_t alignment);
 
   SType i16_type() const {
     return t_int16_;
@@ -567,11 +653,18 @@ class IRBuilder {
   SType t_v2_fp32_;
   // map from value to its pointer type
   std::map<std::pair<uint32_t, spv::StorageClass>, SType> pointer_type_tbl_;
+  // (component type id, width) -> OpTypeVector SType, backing get_vector_type.
+  std::map<std::pair<uint32_t, uint32_t>, SType> vector_type_tbl_;
+  // (member type ids joined) -> chunked OpTypeStruct SType, backing
+  // get_chunked_vector_struct_type (perf/metal-slotw).
+  std::map<std::vector<uint32_t>, SType> chunked_struct_type_tbl_;
 
   // map from constant int to its value
   std::map<std::pair<uint32_t, uint64_t>, Value> const_tbl_;
   // map from raw_name(string) to Value
   std::unordered_map<std::string, Value> value_name_tbl_;
+  // scope stack for push_value_scope / pop_value_scope
+  std::vector<std::unordered_map<std::string, Value>> value_name_scope_;
 
   std::vector<Value> entry_point_inputs_;
 

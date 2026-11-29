@@ -45,6 +45,15 @@ struct RuntimeContext {
 
   // Use runtime accessors in LLVM code generation; Clang can insert explicit padding between these fields.
   int32_t cpu_block_idx{0};
+
+  // CPU block-tier ("virtual block") support: pointer to the barrier shared by the current
+  // block's virtual threads. `cpu_block_parallel_for` (runtime.cpp) allocates one barrier per
+  // block on its own stack, publishes it here before spawning the block's threads, and clears
+  // it after the block joins; the codegen-emitted `qd.simt.block.sync()` lowers to a call to
+  // `cpu_block_barrier(RuntimeContext *)` which waits on it. Null outside block-tier dispatch
+  // (a barrier call reaching the runtime without a live block is a codegen-contract bug and
+  // fires a runtime assert). Never touched on GPU backends.
+  void *block_barrier{nullptr};
 };
 
 #if defined(QD_RUNTIME_HOST)

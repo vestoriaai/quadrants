@@ -137,8 +137,6 @@ vulkan = _qd_core.vulkan
 """
 # ----------------------
 
-"""The python backend"""
-python = _qd_core.python
 
 gpu = [cuda, metal, vulkan, amdgpu]
 """A list of GPU backends supported on the current system.
@@ -196,7 +194,7 @@ def reset():
     Example::
 
         >>> a = qd.field(qd.i32, shape=())
-        >>> a[None] = 1
+        >>> a[()] = 1
         >>> print("before reset: ", a)
         before rest: 1
         >>>
@@ -248,6 +246,7 @@ class _SpecialConfig:
         self.short_circuit_operators = True
         self.print_full_traceback = False
         self.unrolling_limit = 32
+        self.container_alias_cache_size = impl.DEFAULT_CONTAINER_ALIAS_CACHE_SIZE
 
 
 def prepare_sandbox():
@@ -301,30 +300,6 @@ def check_require_version(require_version):
         raise Exception(
             f"Quadrants version mismatch. Required version >= {major}.{minor}.{patch}, installed version = {_qd_core.get_version_string()}."
         )
-
-
-_FLOAT_DTYPES = frozenset({f32, f64})
-
-
-_dtype_call_installed = False
-
-
-def _install_python_backend_dtype_call():
-    """Make DataType callable for the python backend (e.g. qd.f32(0.0) → 0.0)."""
-    global _dtype_call_installed
-    if _dtype_call_installed:
-        return
-    _dtype_call_installed = True
-
-    DataTypeCxx = type(f32)
-    _original = DataTypeCxx.__call__
-
-    def _dtype_call(self, value):
-        if impl.is_python_backend():
-            return float(value) if self in _FLOAT_DTYPES else int(value)
-        return _original(self, value)
-
-    DataTypeCxx.__call__ = _dtype_call  # type: ignore[assignment]
 
 
 def _check_ir_load_envs_against_caching(cfg, src_ll_cache: bool) -> None:
@@ -455,6 +430,7 @@ def init(
     env_spec.configure("short_circuit_operators")
     env_spec.configure("print_full_traceback")
     env_spec.configure("unrolling_limit")
+    env_spec.configure("container_alias_cache_size")
 
     normalize_deprecated_cpu_scheduling_aliases(env_comp)
 
@@ -470,6 +446,9 @@ def init(
     if len(unexpected_keys):
         raise KeyError(f'Unrecognized keyword argument(s) for qd.init: {", ".join(unexpected_keys)}')
 
+    if type(spec_cfg.container_alias_cache_size) is not int or spec_cfg.container_alias_cache_size < 1:
+        raise ValueError("container_alias_cache_size must be a positive integer")
+
     if (cfg.print_ir or os.getenv("QD_DUMP_IR") == "1") and cfg.offline_cache:
         util.warning(
             "Even with print_ir/QD_DUMP_IR enabled, already cached kernels won't get their IRs shown. "
@@ -484,6 +463,7 @@ def init(
         runtime.short_circuit_operators = spec_cfg.short_circuit_operators
         runtime.print_full_traceback = spec_cfg.print_full_traceback
         runtime.unrolling_limit = spec_cfg.unrolling_limit
+        runtime.container_alias_cache_size = spec_cfg.container_alias_cache_size
         runtime.src_ll_cache = src_ll_cache
         runtime.print_non_pure = print_non_pure
         _logging.set_logging_level(spec_cfg.log_level.lower())
@@ -499,6 +479,22 @@ def init(
     cfg.arch = adaptive_arch_select(arch, enable_fallback)
     print(f"[Quadrants] Starting on arch={_qd_core.arch_name(cfg.arch)}")
 
+    # M6 (mujocoqd/compiler-line): loudly surface options that are silently inert on this backend.
+    if cfg.arch in (_qd_core.metal, _qd_core.vulkan):
+        inert = []
+        if cfg.debug:
+            inert.append("debug=True")
+        if getattr(cfg, "check_out_of_bound", False):
+            inert.append("check_out_of_bound=True")
+        if inert:
+            _qd_core.warn(
+                f"{', '.join(inert)} requested but has NO effect on arch="
+                f"{_qd_core.arch_name(cfg.arch)}: this backend has no in-kernel assertion "
+                "mechanism, so bounds/debug checks are silently disabled. Validate numerics on "
+                "the cpu backend instead (docs/source/user_guide/init_options.md). "
+                "[warning_code=INERT_DEBUG_OPTS]"
+            )
+
     if cfg.arch == _qd_core.amdgpu and get_os_name() == "win":
         _logging.warn("AMDGPU support on Windows is experimental and may not work as expected.")
 
@@ -509,20 +505,15 @@ def init(
 
     get_default_kernel_profiler().set_kernel_profiler_mode(cfg.kernel_profiler)
 
-    impl.get_runtime()._arch = cfg.arch
+    # Create a new program:
+    impl.get_runtime().create_program()
+    _logging.trace("Materializing runtime...")
+    impl.get_runtime().prog.materialize_runtime()
 
-    # create a new program (skip for python backend — no C++ runtime needed):
-    if cfg.arch != _qd_core.python:
-        impl.get_runtime().create_program()
-        _logging.trace("Materializing runtime...")
-        impl.get_runtime().prog.materialize_runtime()
+    impl._root_fb = _snode.FieldsBuilder()
 
-        impl._root_fb = _snode.FieldsBuilder()
-
-        if cfg.debug:
-            impl.get_runtime()._register_signal_handlers()
-    else:
-        _install_python_backend_dtype_call()
+    if cfg.debug:
+        impl.get_runtime()._register_signal_handlers()
 
     # Recover the current working directory (https://github.com/taichi-dev/taichi/issues/4811)
     os.chdir(current_dir)
@@ -721,8 +712,6 @@ def loop_config(
             for i, j in x:
                 y[i, j] = x[i, j]
     """
-    if impl.is_python_backend():
-        return
 
     if block_dim is not None:
         _block_dim(block_dim)
@@ -826,7 +815,6 @@ def is_arch_supported(arch):
         metal: _qd_core.with_metal,
         vulkan: _qd_core.with_vulkan,
         cpu: lambda: True,
-        python: util.has_pytorch,
     }
     with_arch = arch_table.get(arch, lambda: False)
     try:
@@ -910,7 +898,6 @@ __all__ = [
     "amdgpu",
     "gpu",
     "metal",
-    "python",
     "vulkan",
     "extension",
     "GraphStatus",

@@ -617,6 +617,12 @@ class RHI_DLL_EXPORT Device {
     // vkAllocateMemory instead. On Darwin this is set for gtmp/listgen to avoid a MoltenVK GPU hang from VMA's pooled
     // path for those two DEVICE_LOCAL sizes.
     bool bypass_pooled_allocator{false};
+    // A1 挂账③ (perf/flush-revival P2): 常驻类 buffer 标记(launch 间跨窗口存活的引擎内部对象:
+    // adstack overflow 旗/row counter/bound row capacity/root buffer)。Metal 在 QD_METAL_VA_RESERVE 门下
+    // 把这类分配放进设备生命期独占 VA 的 MTLHeap(见 metal_device.mm), 使其 gpuAddress 永不与短命
+    // args/metadata buffer 的 VA 复用池交叠 —— 陈旧 PSB 指针值(指向已死 args buffer)不可能再路由到
+    // 常驻对象上(§五十二 ABA 通道的 VA 侧硬化)。其余后端忽略此位(默认 false = 生产行为不变)。
+    bool resident_class{false};
   };
 
   virtual RhiResult allocate_memory(const AllocParams &params, DeviceAllocation *out_devalloc) = 0;

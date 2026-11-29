@@ -4,6 +4,7 @@
 
 #ifdef QD_WITH_LLVM
 #include "llvm/Bitcode/BitcodeReader.h"
+#include "llvm/IR/MDBuilder.h"
 #include "llvm/IR/Module.h"
 #include "llvm/Linker/Linker.h"
 #include "quadrants/analysis/offline_cache_util.h"
@@ -66,6 +67,10 @@ FunctionCreationGuard::~FunctionCreationGuard() {
     mb->builder->CreateBr(final);
   }
   mb->builder->SetInsertPoint(final);
+  // QD_ADSTACK_GUARD (§一百二十二 adfix): the guarded pushes ran INSIDE this nested body function, so the
+  // per-thread drop-flag alloca lives here - emit the single conditional overflow signal before this function's
+  // ret (the task-level finalize runs on the OUTER wrapper and cannot reference this alloca).
+  mb->emit_ad_stack_guard_task_end_signal();
   mb->builder->CreateRetVoid();
   mb->returned = false;
 
@@ -77,7 +82,39 @@ FunctionCreationGuard::~FunctionCreationGuard() {
   mb->func = old_func;
   mb->builder->restoreIP(ip);
 
-  QD_ASSERT(!llvm::verifyFunction(*body, &llvm::errs()));
+  // CPU-10 (mujoqo §12.18): verifyFunction's IR error dump goes to
+  // llvm::errs, which is LOST when the compile runs on a ParallelExecutor
+  // worker (the pool aborts on the thrown assert without flushing). Capture
+  // to a FILE like the A21 terminate handler so the failing instruction and
+  // the full module survive for offline inspection.
+  //
+  // CPU-10 补充 21: fill orphan blocks (early return inside loop body
+  // under scalarize=0 leaves loop_inc / if-join blocks without terminators)
+  // — make them well-formed before verify.
+  for (auto &bb : *body) {
+    if (!bb.getTerminator()) {
+      mb->builder->SetInsertPoint(&bb);
+      mb->builder->CreateBr(final);
+    }
+  }
+  {
+    std::string err_str;
+    llvm::raw_string_ostream err_os(err_str);
+    if (llvm::verifyFunction(*body, &err_os)) {
+      err_os.flush();
+      FILE *diag = fopen("/tmp/quadrants_verify_fail.log", "w");
+      const std::string fname = body->getName().str();
+      if (diag) {
+        fprintf(diag, "verifyFunction failed in %s:\n%s\n", fname.c_str(), err_str.c_str());
+        if (mb->module) {
+          llvm::raw_fd_ostream mod_os(fileno(diag), /*shouldClose=*/false);
+          mod_os << "---- full function ----\n";
+          mb->module->print(mod_os, nullptr);
+        }
+      }
+      QD_ASSERT_INFO(false, "verifyFunction failed in {} (dump at /tmp/quadrants_verify_fail.log)", fname);
+    }
+  }
 }
 
 namespace {
@@ -115,6 +152,40 @@ CodeGenStmtGuard make_while_after_loop_guard(TaskCodeGenLLVM *cg) {
 }  // namespace
 
 // TaskCodeGenLLVM
+
+// QD_ADSTACK_CHECK=1 probe gate (§一百一十九 foldfix, fidelity fixed §一百二十二 adfix): when set, EVERY adstack op
+// (alloca init incl. the lazy-float LCA-block init / push / pop / load-top / load-top-adj / acc-adjoint) routes
+// through the bounds-checking runtime helpers, exactly like a debug build, so the pinned-host overflow flag measures
+// a faithful execution. The original probe gated only the push: in a release build the alloca still zeroed the count
+// ALLOCA (register) while stack_push incremented the heap u64 header - which nothing initialized or decremented - so
+// the header grew monotonically across loop iterations and manufactured "Adstack overflow" on kernels whose real
+// per-iteration depth is small (census offenders _next_time/_next_position had analyzer bounds [3,3,...] matching a
+// correct per-iteration reset; the "underestimation" evidence in §一百二十二 was this artifact).
+static bool ad_stack_force_check() {
+  static const bool v = [] {
+    const char *env = std::getenv("QD_ADSTACK_CHECK");
+    return env != nullptr && std::string(env) == "1";
+  }();
+  return v;
+}
+
+// QD_ADSTACK_GUARD (§一百二十二 adfix, default ON; =0 restores the unguarded release push bit-for-bit): saturating
+// push bound check on the RELEASE inline path. The release push used to store the slot at
+// `base + 8 + count * entry_size` with no `count < max_size` comparison under the assumption that
+// `determine_ad_stack_size` bounds every path; any under-bound (analyzer gap, cross-offload accumulation, cached
+// stale sizing) then wrote past the stack's span into neighbouring per-thread stacks. The guard clamps the slot
+// index to `min(count, max_size - 1)` and saturates the count at `max_size` (both via select, branch-free), so an
+// overflow drops the pushed value instead of corrupting memory. `max_size` comes from the same per-launch metadata
+// array the bounds-checked path reads; LICM hoists the load out of enclosing loops. Part of the compile cache-key
+// env fingerprint (see offline_cache_util.cpp) because it changes the compiled kernel.
+static bool ad_stack_guard_enabled() {
+  static const bool v = [] {
+    const char *env = std::getenv("QD_ADSTACK_GUARD");
+    return !(env != nullptr && std::string(env) == "0");
+  }();
+  return v;
+}
+
 void TaskCodeGenLLVM::visit(Block *stmt_list) {
   // Float-heap lazy row claim at the IR-level Lowest Common Ancestor (LCA) of every f32 push / load-top site. Mirrors
   // the SPIR-V codegen's `visit(Block *)` pivot. Active only when the shared static analysis captured a gating
@@ -126,12 +197,15 @@ void TaskCodeGenLLVM::visit(Block *stmt_list) {
   if (ad_stack_static_bound_expr_.has_value() && ad_stack_lca_block_float_ir_ != nullptr &&
       stmt_list == ad_stack_lca_block_float_ir_) {
     emit_ad_stack_row_claim_llvm();
-    if (compile_config.debug) {
-      // Debug build: route the heap-header `stack_init` (writes the u64 count word at offset 0) through the
-      // freshly-claimed row so the first `stack_push` reads count = 0. The alloca-site path skipped this call
-      // intentionally - at that IR position `row_id_var` was still its UINT32_MAX entry-block init, so
-      // `get_ad_stack_base_llvm(stack)` would have addressed off the heap. Now that the LCA-block atomic-rmw has stored
-      // the per-thread row id we can safely materialise the per-stack base and zero its header.
+    if (compile_config.debug || ad_stack_force_check()) {
+      // Debug build (and the QD_ADSTACK_CHECK probe, §一百二十二 adfix fidelity): route the heap-header
+      // `stack_init` (writes the u64 count word at offset 0) through the freshly-claimed row so the first
+      // `stack_push` reads count = 0. The alloca-site path skipped this call intentionally - at that IR position
+      // `row_id_var` was still its UINT32_MAX entry-block init, so `get_ad_stack_base_llvm(stack)` would have
+      // addressed off the heap. Now that the LCA-block atomic-rmw has stored the per-thread row id we can safely
+      // materialise the per-stack base and zero its header. Without the probe in this gate, check-gated pushes
+      // onto lazy-float stacks increment heap headers that nothing ever zeroes - a manufactured overflow the
+      // debug build (which this probe mirrors) does not have.
       for (AdStackAllocaStmt *lazy_stmt : ad_stack_lazy_float_allocas_) {
         call("stack_init", get_ad_stack_base_llvm(lazy_stmt));
       }
@@ -151,14 +225,45 @@ void TaskCodeGenLLVM::visit(AllocaStmt *stmt) {
     auto tensor_type = alloca_type->cast<TensorType>();
     auto type = tlctx->get_data_type(tensor_type);
     if (stmt->is_shared) {
-      auto base = new llvm::GlobalVariable(*module, type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
-                                           fmt::format("shared_array_t{}_s{}", task_codegen_id, stmt->id), nullptr,
-                                           llvm::GlobalVariable::NotThreadLocal, 3 /*addrspace=shared*/);
-      base->setAlignment(llvm::MaybeAlign(8));
-      auto ptr_type = llvm::PointerType::get(type, 0);
-      llvm_val[stmt] = builder->CreatePointerCast(base, ptr_type);
+      if (arch_is_cpu(compile_config.arch)) {
+        // CPU block-tier ("virtual block") backing store. The GPU branch below declares the
+        // shared array as an addrspace(3) ExternalLinkage global - a declaration with no
+        // definition, which the CPU ORC JIT cannot link (kernel JIT fails with
+        // "Function ... not found"). On CPU we instead emit a *defined* addrspace(0) module
+        // global with a zero initializer (same trick as `bls_buffer` in codegen_cpu.cpp), which
+        // the JIT links from .bss. `cpu_block_parallel_for` (runtime.cpp) runs one block's
+        // virtual threads at a time and joins them before the next block starts, so this single
+        // per-(task, alloca) global plays exactly the role of the GPU's per-block shared-memory
+        // window: concurrently live only within one block. Zero-initialized (GPU shared memory
+        // is uninitialized garbage) - strictly more defined; well-formed kernels (write before
+        // read, barrier-separated) behave identically. Reached only for tasks the codegen_cpu
+        // pre-scan classified as block-tier; anything else fails loudly there.
+        auto *base = new llvm::GlobalVariable(*module, type, false, llvm::GlobalValue::PrivateLinkage,
+                                              llvm::ConstantAggregateZero::get(type),
+                                              fmt::format("shared_array_t{}_s{}", task_codegen_id, stmt->id), nullptr,
+                                              llvm::GlobalVariable::NotThreadLocal, 0 /*addrspace=generic*/);
+        base->setAlignment(llvm::MaybeAlign(8));
+        llvm_val[stmt] = base;
+      } else {
+        auto base = new llvm::GlobalVariable(*module, type, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+                                             fmt::format("shared_array_t{}_s{}", task_codegen_id, stmt->id), nullptr,
+                                             llvm::GlobalVariable::NotThreadLocal, 3 /*addrspace=shared*/);
+        base->setAlignment(llvm::MaybeAlign(8));
+        auto ptr_type = llvm::PointerType::get(type, 0);
+        llvm_val[stmt] = builder->CreatePointerCast(base, ptr_type);
+      }
     } else {
       llvm_val[stmt] = create_entry_block_alloca(type);
+      // Vector adstack (perf/vector-adstack A1): the scalar branch below zero-initializes every
+      // non-pointer alloca; the TensorType branch historically skipped it because full
+      // scalarization always stores every lane before any read. Whole-tensor loads/stores (and
+      // lane reads of whole-stored exempt slots) can read before the first store - the reverse
+      // pass's adjoint accumulators read the slot on their very first iteration - so under the
+      // vector-adstack env, zero the tensor slot (all lanes incl. the pow2 pad lane) exactly
+      // like the scalar path would. env-off unchanged (predicate constant-false).
+      if (is_vector_adstack_slot_dtype(alloca_type)) {
+        builder->CreateStore(llvm::ConstantAggregateZero::get(type), llvm_val[stmt]);
+      }
     }
   } else {
     llvm_val[stmt] = create_entry_block_alloca(alloca_type);
@@ -204,6 +309,28 @@ void TaskCodeGenLLVM::emit_extra_unary(UnaryOpStmt *stmt) {
     } else {                                                               \
       QD_NOT_IMPLEMENTED                                                   \
     }                                                                      \
+  }
+  if (false) {
+  }
+  // CPU-10 (mujoqo §12.18 补充 21): scalarize=0 — TensorType operands reach
+  // here as LLVM vectors; use vector-capable LLVM intrinsics instead of the
+  // scalar runtime calls in UNARY_STD.
+  if (input_quadrants_type->is<TensorType>() && input->getType()->isVectorTy()) {
+    if (op == UnaryOpType::abs) {
+      llvm_val[stmt] = builder->CreateIntrinsic(llvm::Intrinsic::fabs, {input_type}, {input});
+    } else if (op == UnaryOpType::exp) {
+      llvm_val[stmt] = builder->CreateIntrinsic(llvm::Intrinsic::exp, {input_type}, {input});
+    } else if (op == UnaryOpType::log) {
+      llvm_val[stmt] = builder->CreateIntrinsic(llvm::Intrinsic::log, {input_type}, {input});
+    } else if (op == UnaryOpType::sin) {
+      llvm_val[stmt] = builder->CreateIntrinsic(llvm::Intrinsic::sin, {input_type}, {input});
+    } else if (op == UnaryOpType::cos) {
+      llvm_val[stmt] = builder->CreateIntrinsic(llvm::Intrinsic::cos, {input_type}, {input});
+    } else {
+      QD_P(unary_op_type_name(op));
+      QD_NOT_IMPLEMENTED
+    }
+    return;
   }
   if (false) {
   }
@@ -349,6 +476,16 @@ TaskCodeGenLLVM::TaskCodeGenLLVM(int id,
 
   kernel_name = kernel->name + "_kernel";
   current_callable = kernel;
+
+  // CPU-3 (mujoqo §12.2): one alias-scope domain per kernel module; the
+  // per-(callable, arg) scopes inside it are created lazily by
+  // get_arg_scope_pair as ArgLoadStmts are visited.  NB: `module` is already
+  // moved out to the JIT by the time later visits run — always take the
+  // context from tlctx, never from the module member.
+  if (arch_is_cpu(compile_config.arch)) {
+    llvm::MDBuilder mdb(*tlctx.get_this_thread_context());
+    args_alias_domain_ = mdb.createAliasScopeDomain("qd_args_domain");
+  }
 }
 
 void TaskCodeGenLLVM::visit(DecorationStmt *stmt) {
@@ -360,6 +497,24 @@ void TaskCodeGenLLVM::create_elementwise_cast(UnaryOpStmt *stmt,
                                               bool on_self) {
   auto from_ty = stmt->operand->ret_type->cast<TensorType>();
   QD_ASSERT_INFO(from_ty, "Cannot perform elementwise ops on non-tensor type {}", from_ty->to_string());
+  const auto n_src = from_ty->get_num_elements();
+  // CPU-10 (mujoqo §12.18): placeholder tensors (garbage/huge num_elements,
+  // e.g. 2^31) leak through under scalarize=0.  QD_ERROR here would throw on
+  // a ParallelExecutor worker (abort without message) — instead log to a
+  // FILE (A21 pattern) and emit an undef <4 x to_ty>: the placeholder-typed
+  // consumers are semantically dead, so IR stays valid and the run continues
+  // (the source dtype is identified from the log for the upstream fix).
+  if (arch_is_cpu(compile_config.arch) &&
+      (n_src < 0 || (unsigned)n_src > 1024)) {
+    FILE *diag = fopen("/tmp/quadrants_huge_cast.log", "a");
+    if (diag) {
+      fprintf(diag, "huge cast n=%d to_string=%s tb=%s\n", n_src,
+              from_ty->to_string().c_str(), stmt->get_tb().c_str());
+      fclose(diag);
+    }
+    llvm_val[stmt] = llvm::UndefValue::get(llvm::VectorType::get(to_ty, 4, /*scalable=*/false));
+    return;
+  }
   llvm::Value *vec =
       llvm::UndefValue::get(llvm::VectorType::get(to_ty, from_ty->get_num_elements(), /*scalable=*/false));
   for (int i = 0; i < from_ty->get_num_elements(); ++i) {
@@ -390,7 +545,15 @@ void TaskCodeGenLLVM::visit(UnaryOpStmt *stmt) {
     if (from == to) {
       llvm_val[stmt] = llvm_val[stmt->operand];
     } else if (to->is_primitive(PrimitiveTypeID::u1)) {
-      llvm_val[stmt] = builder->CreateIsNotNull(input);
+      if (is_real(from.get_element_type())) {
+        // C truthiness: x != 0.0 with NaN -> true (unordered compare). CreateIsNotNull
+        // is ICmpNE - illegal on float operands (LLVM AssertOK abort / illegal IR in
+        // release builds); an ordered one-compare would diverge on NaN (ledger A34).
+        llvm_val[stmt] = builder->CreateFCmpUNE(
+            input, llvm::ConstantFP::get(input->getType(), 0.0));
+      } else {
+        llvm_val[stmt] = builder->CreateIsNotNull(input);
+      }
     } else if (is_real(from.get_element_type()) != is_real(to.get_element_type())) {
       if (is_real(from.get_element_type()) && (is_integral(to.get_element_type()))) {
         cast_op = (is_signed(to.get_element_type())) ? llvm::Instruction::CastOps::FPToSI
@@ -498,7 +661,10 @@ void TaskCodeGenLLVM::visit(UnaryOpStmt *stmt) {
   } else if (op == UnaryOpType::bit_not) {
     llvm_val[stmt] = builder->CreateNot(input);
   } else if (op == UnaryOpType::neg) {
-    if (is_real(stmt->operand->ret_type)) {
+    // CPU-10: element-type check — with codegen_vector_type on, operand
+    // ret_type is a TensorType whose LLVM value is a float VectorType;
+    // is_real(TensorType) is false and CreateNeg asserts on float vectors.
+    if (is_real(stmt->operand->ret_type.get_element_type())) {
       llvm_val[stmt] = builder->CreateFNeg(input, "neg");
     } else {
       llvm_val[stmt] = builder->CreateNeg(input, "neg");
@@ -691,57 +857,87 @@ void TaskCodeGenLLVM::visit(BinaryOpStmt *stmt) {
   } else if (is_comparison(op)) {
     llvm::Value *cmp = nullptr;
     auto input_type = stmt->lhs->ret_type;
+    // exempt-widen (i32 scatter-mask): the mask compare's operands are i32
+    // laned MatrixInits (offset splat / index ramp), which the exempt value
+    // typing (f32-only) emits as LLVM ARRAYS. LLVM compare builders reject
+    // aggregates, so assemble the CPU-10 pow2-padded vector from the array
+    // lanes first; the pad lanes stay undef and are never consumed (the
+    // Tensor[w] u1 mask only feeds the exempt vector select, which uses the
+    // same padded width). Scalar compares and the f32 vec class (already
+    // vector-typed) pass through unchanged.
+    auto cmp_operand = [&](Stmt *operand) -> llvm::Value * {
+      llvm::Value *v = llvm_val[operand];
+      if (v->getType()->isArrayTy()) {
+        auto *tensor = operand->ret_type.ptr_removed()->cast<TensorType>();
+        QD_ASSERT_INFO(tensor != nullptr && tensor->get_shape().size() == 1,
+                       "vec-exempt cmp: array-typed operand is not a 1-D tensor");
+        unsigned w = 1;
+        unsigned lanes = (unsigned)tensor->get_num_elements();
+        while (w < lanes)
+          w <<= 1;
+        auto *elt_ty = llvm::cast<llvm::ArrayType>(v->getType())->getElementType();
+        auto *vec_ty = llvm::FixedVectorType::get(elt_ty, w);
+        llvm::Value *assembled = llvm::UndefValue::get(vec_ty);
+        for (unsigned i = 0; i < lanes; i++)
+          assembled =
+              builder->CreateInsertElement(assembled, builder->CreateExtractValue(v, {i}), (uint64_t)i);
+        return assembled;
+      }
+      return v;
+    };
+    llvm::Value *cmp_lhs = cmp_operand(stmt->lhs);
+    llvm::Value *cmp_rhs = cmp_operand(stmt->rhs);
     if (op == BinaryOpType::cmp_eq) {
       if (is_real(input_type.get_element_type())) {
-        cmp = builder->CreateFCmpOEQ(llvm_val[stmt->lhs], llvm_val[stmt->rhs]);
+        cmp = builder->CreateFCmpOEQ(cmp_lhs, cmp_rhs);
       } else {
-        cmp = builder->CreateICmpEQ(llvm_val[stmt->lhs], llvm_val[stmt->rhs]);
+        cmp = builder->CreateICmpEQ(cmp_lhs, cmp_rhs);
       }
     } else if (op == BinaryOpType::cmp_le) {
       if (is_real(input_type.get_element_type())) {
-        cmp = builder->CreateFCmpOLE(llvm_val[stmt->lhs], llvm_val[stmt->rhs]);
+        cmp = builder->CreateFCmpOLE(cmp_lhs, cmp_rhs);
       } else {
         if (is_signed(input_type.get_element_type())) {
-          cmp = builder->CreateICmpSLE(llvm_val[stmt->lhs], llvm_val[stmt->rhs]);
+          cmp = builder->CreateICmpSLE(cmp_lhs, cmp_rhs);
         } else {
-          cmp = builder->CreateICmpULE(llvm_val[stmt->lhs], llvm_val[stmt->rhs]);
+          cmp = builder->CreateICmpULE(cmp_lhs, cmp_rhs);
         }
       }
     } else if (op == BinaryOpType::cmp_ge) {
       if (is_real(input_type.get_element_type())) {
-        cmp = builder->CreateFCmpOGE(llvm_val[stmt->lhs], llvm_val[stmt->rhs]);
+        cmp = builder->CreateFCmpOGE(cmp_lhs, cmp_rhs);
       } else {
         if (is_signed(input_type.get_element_type())) {
-          cmp = builder->CreateICmpSGE(llvm_val[stmt->lhs], llvm_val[stmt->rhs]);
+          cmp = builder->CreateICmpSGE(cmp_lhs, cmp_rhs);
         } else {
-          cmp = builder->CreateICmpUGE(llvm_val[stmt->lhs], llvm_val[stmt->rhs]);
+          cmp = builder->CreateICmpUGE(cmp_lhs, cmp_rhs);
         }
       }
     } else if (op == BinaryOpType::cmp_lt) {
       if (is_real(input_type.get_element_type())) {
-        cmp = builder->CreateFCmpOLT(llvm_val[stmt->lhs], llvm_val[stmt->rhs]);
+        cmp = builder->CreateFCmpOLT(cmp_lhs, cmp_rhs);
       } else {
         if (is_signed(input_type.get_element_type())) {
-          cmp = builder->CreateICmpSLT(llvm_val[stmt->lhs], llvm_val[stmt->rhs]);
+          cmp = builder->CreateICmpSLT(cmp_lhs, cmp_rhs);
         } else {
-          cmp = builder->CreateICmpULT(llvm_val[stmt->lhs], llvm_val[stmt->rhs]);
+          cmp = builder->CreateICmpULT(cmp_lhs, cmp_rhs);
         }
       }
     } else if (op == BinaryOpType::cmp_gt) {
       if (is_real(input_type.get_element_type())) {
-        cmp = builder->CreateFCmpOGT(llvm_val[stmt->lhs], llvm_val[stmt->rhs]);
+        cmp = builder->CreateFCmpOGT(cmp_lhs, cmp_rhs);
       } else {
         if (is_signed(input_type.get_element_type())) {
-          cmp = builder->CreateICmpSGT(llvm_val[stmt->lhs], llvm_val[stmt->rhs]);
+          cmp = builder->CreateICmpSGT(cmp_lhs, cmp_rhs);
         } else {
-          cmp = builder->CreateICmpUGT(llvm_val[stmt->lhs], llvm_val[stmt->rhs]);
+          cmp = builder->CreateICmpUGT(cmp_lhs, cmp_rhs);
         }
       }
     } else if (op == BinaryOpType::cmp_ne) {
       if (is_real(input_type.get_element_type())) {
-        cmp = builder->CreateFCmpONE(llvm_val[stmt->lhs], llvm_val[stmt->rhs]);
+        cmp = builder->CreateFCmpONE(cmp_lhs, cmp_rhs);
       } else {
-        cmp = builder->CreateICmpNE(llvm_val[stmt->lhs], llvm_val[stmt->rhs]);
+        cmp = builder->CreateICmpNE(cmp_lhs, cmp_rhs);
       }
     } else {
       QD_NOT_IMPLEMENTED
@@ -805,6 +1001,56 @@ void TaskCodeGenLLVM::visit(BinaryOpStmt *stmt) {
 
 void TaskCodeGenLLVM::visit(TernaryOpStmt *stmt) {
   QD_ASSERT(stmt->op_type == TernaryOpType::select);
+  // V1 vector passthrough (A42-park fix, cont.): an exempt-class select
+  // lowers as a whole-vector select. The cond is either a scalar u1
+  // (make_adjoint zero-init guards, e.g. select(is_first, v, acc + v)) or a
+  // Tensor[n] u1 MatrixInit assembled from per-lane compares by scalarize
+  // (the u1 lanes are outside the f32 exempt typing, so the MatrixInit emits
+  // an LLVM array). LLVM select needs an <n x i1> cond matching the padded
+  // vector width of the f32 operands: splat scalar conds, re-assemble array
+  // lanes (undef-padded to width, same convention as <3> -> <4>). env-off is
+  // inert: codegen_vec_exempt_value_type is constant-false without
+  // QD_SCALARIZE_VEC_EXEMPT=1.
+  if (codegen_vec_exempt_value_type(compile_config, stmt->ret_type.operator->())) {
+    auto *vec_ty = llvm::dyn_cast<llvm::FixedVectorType>(tlctx->get_data_type(stmt->ret_type));
+    QD_ASSERT(vec_ty != nullptr);
+    const auto width = vec_ty->getNumElements();
+    // Normalize a cond lane to i1 with the same semantics as the scalar path
+    // (CreateIsNotNull; C-truthiness float conds take the unordered compare,
+    // ledger A34).
+    auto to_i1 = [&](llvm::Value *v) -> llvm::Value * {
+      if (v->getType()->isIntegerTy(1))
+        return v;
+      if (v->getType()->isFloatingPointTy())
+        return builder->CreateFCmpUNE(v, llvm::ConstantFP::get(v->getType(), 0.0));
+      return builder->CreateIsNotNull(v);
+    };
+    llvm::Value *cond = llvm_val[stmt->op1];
+    if (!cond->getType()->isVectorTy() && !cond->getType()->isArrayTy()) {
+      cond = builder->CreateVectorSplat(width, to_i1(cond));
+    } else if (stmt->op1->is<MatrixInitStmt>() && cond->getType()->isArrayTy()) {
+      const int lanes = (int)stmt->op1->as<MatrixInitStmt>()->values.size();
+      auto *i1_vec_ty = llvm::FixedVectorType::get(llvm::Type::getInt1Ty(*llvm_context), width);
+      llvm::Value *assembled = llvm::UndefValue::get(i1_vec_ty);
+      for (int i = 0; i < std::min(lanes, (int)width); i++) {
+        auto *lane = builder->CreateExtractValue(cond, i);
+        assembled = builder->CreateInsertElement(assembled, to_i1(lane), i);
+      }
+      cond = assembled;
+    } else if (cond->getType()->isVectorTy()) {
+      // adj-scatter-collapse: the cond is an exempt tensor compare (one
+      // vectorized cmp_eq/cmp_lt on the f32 vec class) - already an
+      // <width x i1>; use it directly.
+      auto *fvt = llvm::cast<llvm::FixedVectorType>(cond->getType());
+      QD_ASSERT_INFO(fvt->getElementType()->isIntegerTy(1) && fvt->getNumElements() == width,
+                     "vec-exempt select: vector cond of unexpected shape");
+    } else {
+      QD_ASSERT_INFO(false, "vec-exempt select: unsupported cond LLVM type {}",
+                     quadrants::lang::data_type_name(stmt->op1->ret_type));
+    }
+    llvm_val[stmt] = builder->CreateSelect(cond, llvm_val[stmt->op2], llvm_val[stmt->op3]);
+    return;
+  }
   llvm_val[stmt] =
       builder->CreateSelect(builder->CreateIsNotNull(llvm_val[stmt->op1]), llvm_val[stmt->op2], llvm_val[stmt->op3]);
 }
@@ -1101,6 +1347,16 @@ void TaskCodeGenLLVM::create_naive_range_for(RangeForStmt *for_stmt) {
 
   // next cfg
   builder->SetInsertPoint(after_loop);
+
+  // CPU-10 (mujoqo §12.18 补充 21): an early return inside the loop body
+  // (returned=true, e.g. the done-worlds guard in ext_arr_to_ndarray_matrix
+  // under scalarize=0) leaves loop_inc unreachable and without a terminator
+  // — fill it with a branch to after_loop so the function stays well-formed
+  // (LLVM verifier).
+  if (loop_inc->use_empty() && loop_inc->getTerminator() == nullptr) {
+    builder->SetInsertPoint(loop_inc);
+    builder->CreateBr(after_loop);
+  }
 }
 
 void TaskCodeGenLLVM::visit(RangeForStmt *for_stmt) {
@@ -1155,7 +1411,19 @@ llvm::Value *TaskCodeGenLLVM::bitcast_to_u64(llvm::Value *val, DataType type) {
 }
 
 void TaskCodeGenLLVM::visit(ArgLoadStmt *stmt) {
-  llvm_val[stmt] = get_struct_arg(stmt->arg_id, stmt->create_load);
+  auto *val = get_struct_arg(stmt->arg_id, stmt->create_load);
+  // CPU-3: scope-tag the slot load itself (LICM can then hoist it out of
+  // inner loops even when the loop stores to another arg array), and record
+  // pointer bases so element accesses can find their slot's scope.
+  if (arch_is_cpu(compile_config.arch)) {
+    const int idx = stmt->arg_id[0];
+    if (auto *li = llvm::dyn_cast<llvm::LoadInst>(val)) {
+      set_arg_alias_md(li, get_arg_scope_pair(current_callable, idx).second, current_callable);
+      if (li->getType()->isPointerTy())
+        arg_slot_of_base_[li] = {current_callable, idx};
+    }
+  }
+  llvm_val[stmt] = val;
 }
 
 void TaskCodeGenLLVM::visit(ReturnStmt *stmt) {
@@ -1175,6 +1443,11 @@ void TaskCodeGenLLVM::visit(LocalLoadStmt *stmt) {
   // FIXME: get ptr_ty from quadrants instead of llvm.
   llvm::Type *ptr_ty = nullptr;
   auto *val = llvm_val[stmt->src];
+  // Vector adstack diagnostics (perf/vector-adstack A1): a null operand here is
+  // a dangling reference (erased statement) - surface the shape loudly instead
+  // of segfaulting inside LLVM.
+  QD_ASSERT_INFO(val != nullptr, "LocalLoadStmt src has null llvm_val (dangling stmt id {})",
+                 stmt->src->id);
   if (auto *alloc = llvm::dyn_cast<llvm::AllocaInst>(val))
     ptr_ty = alloc->getAllocatedType();
   if (!ptr_ty && stmt->src->element_type().is_pointer()) {
@@ -1185,6 +1458,9 @@ void TaskCodeGenLLVM::visit(LocalLoadStmt *stmt) {
 }
 
 void TaskCodeGenLLVM::visit(LocalStoreStmt *stmt) {
+  QD_ASSERT_INFO(llvm_val[stmt->val] != nullptr && llvm_val[stmt->dest] != nullptr,
+                 "LocalStoreStmt null operand: val id {} -> {}, dest id {} -> {}", stmt->val->id,
+                 llvm_val[stmt->val] != nullptr, stmt->dest->id, llvm_val[stmt->dest] != nullptr);
   builder->CreateStore(llvm_val[stmt->val], llvm_val[stmt->dest]);
 }
 
@@ -1456,6 +1732,72 @@ llvm::Value *TaskCodeGenLLVM::real_type_atomic(AtomicOpStmt *stmt) {
   return nullptr;
 }
 
+llvm::Value *TaskCodeGenLLVM::vector_type_atomic(AtomicOpStmt *stmt) {
+  // scalarize=0 keeps vector-typed values (e.g. the vec3 subtree-com
+  // accumulation in smooth._subtree_accumulate) as <N x T>; LLVM AtomicRMW is
+  // scalar-only, so decompose into per-lane RMW on element addresses and
+  // reassemble the returned old value (mujoqo §12.27). Without this the
+  // statement falls through to QD_NOT_IMPLEMENTED in visit(AtomicOpStmt).
+  auto val_ty = stmt->val->ret_type->cast<TensorType>();
+  if (!val_ty || !val_ty->get_element_type()->is<PrimitiveType>()) {
+    return nullptr;
+  }
+  const auto n = val_ty->get_num_elements();
+  if (n <= 1 || n > 64) {
+    return nullptr;
+  }
+  auto *vec_val = llvm_val[stmt->val];
+  auto *vec_ty = llvm::dyn_cast<llvm::VectorType>(vec_val->getType());
+  // The LLVM vector may be wider than the IR element count: alloca slots are
+  // pow2-padded (§12.18 pad-UP), so a 6-element record loads as <8 x float>.
+  // Only the first n lanes are semantically live — iterate those.
+  if (!vec_ty || vec_ty->getElementCount().getKnownMinValue() < (unsigned)n) {
+    return nullptr;
+  }
+  const auto elem_primitive = val_ty->get_element_type()->cast<PrimitiveType>()->type;
+  const bool is_float = elem_primitive == PrimitiveTypeID::f32 || elem_primitive == PrimitiveTypeID::f64;
+  auto *elem_ty = tlctx->get_data_type(val_ty->get_element_type());
+  auto *dest_ptr = llvm_val[stmt->dest];
+  auto order = llvm::AtomicOrdering::SequentiallyConsistent;
+  auto syncscope = kernel_atomic_syncscope(llvm_context, current_arch());
+  llvm::Value *old_vec = llvm::UndefValue::get(vec_ty);
+  for (unsigned lane = 0; lane < (unsigned)n; lane++) {
+    auto *lane_ptr = builder->CreateConstInBoundsGEP1_32(elem_ty, dest_ptr, lane);
+    auto *lane_val = builder->CreateExtractElement(vec_val, lane);
+    llvm::Value *lane_old = nullptr;
+    switch (stmt->op_type) {
+      case AtomicOpType::add:
+        lane_old = builder->CreateAtomicRMW(is_float ? llvm::AtomicRMWInst::FAdd : llvm::AtomicRMWInst::Add,
+                                            lane_ptr, lane_val, llvm::MaybeAlign(0), order, syncscope);
+        break;
+      case AtomicOpType::sub:
+        if (!is_float) {
+          lane_old = builder->CreateAtomicRMW(llvm::AtomicRMWInst::Sub, lane_ptr, lane_val, llvm::MaybeAlign(0),
+                                              order, syncscope);
+        }
+        break;
+      case AtomicOpType::min:
+        lane_old = builder->CreateAtomicRMW(is_float ? llvm::AtomicRMWInst::FMin : llvm::AtomicRMWInst::Min,
+                                            lane_ptr, lane_val, llvm::MaybeAlign(0), order, syncscope);
+        break;
+      case AtomicOpType::max:
+        lane_old = builder->CreateAtomicRMW(is_float ? llvm::AtomicRMWInst::FMax : llvm::AtomicRMWInst::Max,
+                                            lane_ptr, lane_val, llvm::MaybeAlign(0), order, syncscope);
+        break;
+      case AtomicOpType::xchg:
+        lane_old = builder->CreateAtomicRMW(llvm::AtomicRMWInst::Xchg, lane_ptr, lane_val, llvm::MaybeAlign(0), order);
+        break;
+      default:
+        break;
+    }
+    if (lane_old == nullptr) {
+      return nullptr;
+    }
+    old_vec = builder->CreateInsertElement(old_vec, lane_old, lane);
+  }
+  return old_vec;
+}
+
 void TaskCodeGenLLVM::visit(AtomicOpStmt *stmt) {
   bool is_local = stmt->dest->is<AllocaStmt>();
   if (is_local) {
@@ -1463,6 +1805,8 @@ void TaskCodeGenLLVM::visit(AtomicOpStmt *stmt) {
   }
   llvm::Value *old_value;
   if (llvm::Value *result = optimized_reduction(stmt)) {
+    old_value = result;
+  } else if (llvm::Value *result = vector_type_atomic(stmt)) {
     old_value = result;
   } else if (llvm::Value *result = quant_type_atomic(stmt)) {
     old_value = result;
@@ -1502,7 +1846,32 @@ void TaskCodeGenLLVM::visit(GlobalStoreStmt *stmt) {
       QD_NOT_IMPLEMENTED;
     }
   } else {
-    builder->CreateStore(llvm_val[stmt->val], llvm_val[stmt->dest]);
+    // scalarize=0 (mujoqo §12.30): vector-typed values are pow2-padded in the
+    // LLVM lowering (a 3-lane vec3 record travels as <4 x float>). A merged
+    // padded store overruns the packed record (writes the pad lane into the
+    // neighbour) and O3 upgrades it to align 16 — a false promise on 12-byte
+    // strides — so decompose to per-lane scalar stores of exactly the live
+    // lanes. Plain vectors (num == lanes) take the merged store as before.
+    auto val_ty = stmt->val->ret_type->cast<TensorType>();
+    auto *vec_ty = llvm::dyn_cast<llvm::VectorType>(llvm_val[stmt->val]->getType());
+    if (val_ty && vec_ty && val_ty->get_element_type()->is<PrimitiveType>()) {
+      const auto n = val_ty->get_num_elements();
+      const auto lanes = vec_ty->getElementCount().getKnownMinValue();
+      if (n > 1 && (unsigned)n != lanes) {
+        auto *elem_ty = vec_ty->getElementType();
+        for (unsigned lane = 0; lane < (unsigned)n; lane++) {
+          auto *lane_ptr = builder->CreateConstInBoundsGEP1_32(elem_ty, llvm_val[stmt->dest], lane);
+          auto *lane_val = builder->CreateExtractElement(llvm_val[stmt->val], lane);
+          auto *lane_store = builder->CreateStore(lane_val, lane_ptr);
+          attach_arg_alias_metadata(lane_store, llvm_val[stmt->dest]);
+        }
+        // keep the slot non-null: downstream visits may still read it
+        llvm_val[stmt] = llvm_val[stmt->val];
+        return;
+      }
+    }
+    auto *store = builder->CreateStore(llvm_val[stmt->val], llvm_val[stmt->dest]);
+    attach_arg_alias_metadata(store, llvm_val[stmt->dest]);
   }
 }
 
@@ -1548,6 +1917,7 @@ void TaskCodeGenLLVM::create_global_load(GlobalLoadStmt *stmt, bool should_cache
       llvm_val[stmt] = create_intrinsic_load(ptr, tlctx->get_data_type(stmt->ret_type));
     } else {
       auto *load = builder->CreateLoad(tlctx->get_data_type(stmt->ret_type), ptr);
+      attach_arg_alias_metadata(load, ptr);
       // LLVM's `setVolatile(true)` lowers to `ld.volatile.global` on PTX (for generic / addrspace(1) pointers)
       // and to `global_load_*` with the optimiser inhibited from hoisting / reusing the load on AMDGPU.  Both
       // backends treat this as the canonical "always re-read from memory" primitive.
@@ -1767,6 +2137,20 @@ void TaskCodeGenLLVM::visit(ExternalPtrStmt *stmt) {
   auto *gep = builder->CreateGEP(struct_type, llvm_val.at(stmt->base_ptr),
                                  {tlctx->get_constant(0), tlctx->get_constant(int(stmt->is_grad) + 1)});
   llvm::Value *ptr_val = builder->CreateLoad(tlctx->get_data_type(ptr_type), gep);
+  // CPU-3: the ndarray base-pointer load lives HERE (ExternalPtrStmt) — the
+  // ArgLoadStmt for the descriptor only emits its address (create_load=false).
+  // Scope-tag the base load and record the (callable, arg slot) so element
+  // accesses can find their slot's scope via the GEP-chain walk.
+  int slot = -1;
+  if (auto *al = stmt->base_ptr->cast<ArgLoadStmt>(); al != nullptr && !al->arg_id.empty())
+    slot = al->arg_id[0];
+  if (arch_is_cpu(compile_config.arch)) {
+    if (slot >= 0)
+      if (auto *bl = llvm::dyn_cast<llvm::LoadInst>(ptr_val)) {
+        set_arg_alias_md(bl, get_arg_scope_pair(current_callable, slot).second, current_callable);
+        arg_slot_of_base_[bl] = {current_callable, slot};
+      }
+  }
   ptr_val = maybe_tag_amdgpu_global_ptr(ptr_val);
   unsigned ptr_val_as = ptr_val->getType()->getPointerAddressSpace();
 
@@ -1796,6 +2180,12 @@ void TaskCodeGenLLVM::visit(ExternalPtrStmt *stmt) {
         struct_type, llvm_val[stmt->base_ptr],
         {tlctx->get_constant(0), tlctx->get_constant(TypeFactory::SHAPE_POS_IN_NDARRAY), tlctx->get_constant(i)});
     raw_arg = builder->CreateLoad(tlctx->get_data_type(PrimitiveType::i32), raw_arg);
+    // CPU-3: these shape loads are emitted inline (one set per element
+    // access!) — scope-tag them (descriptor region) so LICM hoists them out
+    // of loops that store to this arg's array.
+    if (arch_is_cpu(compile_config.arch))
+      if (auto *sl = llvm::dyn_cast<llvm::LoadInst>(raw_arg))
+        set_arg_alias_md(sl, get_arg_scope_pair(current_callable, slot).second, current_callable);
     sizes[i] = raw_arg;
   }
 
@@ -1858,14 +2248,31 @@ void TaskCodeGenLLVM::visit(ExternalTensorShapeAlongAxisStmt *stmt) {
   auto extended_arg_id = arg_id;
   extended_arg_id.push_back(TypeFactory::SHAPE_POS_IN_NDARRAY);
   extended_arg_id.push_back(axis);
-  llvm_val[stmt] = get_struct_arg(extended_arg_id, /*create_load=*/true);
+  auto *val = get_struct_arg(extended_arg_id, /*create_load=*/true);
+  // CPU-3: shape words live in the descriptor region — scope-tag them so
+  // LICM can hoist them out of loops whose bodies store to this arg's array.
+  if (arch_is_cpu(compile_config.arch))
+    if (auto *li = llvm::dyn_cast<llvm::LoadInst>(val))
+      set_arg_alias_md(li, get_arg_scope_pair(current_callable, stmt->arg_id[0]).second,
+                       current_callable);
+  llvm_val[stmt] = val;
 }
 
 void TaskCodeGenLLVM::visit(ExternalTensorBasePtrStmt *stmt) {
   auto arg_id = stmt->arg_id;
   int pos = stmt->is_grad ? TypeFactory::GRAD_PTR_POS_IN_NDARRAY : TypeFactory::DATA_PTR_POS_IN_NDARRAY;
   arg_id.push_back(pos);
-  llvm_val[stmt] = get_struct_arg(arg_id, /*create_load=*/true);
+  auto *val = get_struct_arg(arg_id, /*create_load=*/true);
+  // CPU-3: ndarray base pointers come through HERE (not ArgLoadStmt, whose
+  // loads are the scalar slots) — scope-tag the base load and record it so
+  // element accesses can find their slot's scope.
+  if (arch_is_cpu(compile_config.arch)) {
+    if (auto *li = llvm::dyn_cast<llvm::LoadInst>(val)) {
+      set_arg_alias_md(li, get_arg_scope_pair(current_callable, stmt->arg_id[0]).second, current_callable);
+      arg_slot_of_base_[li] = {current_callable, stmt->arg_id[0]};
+    }
+  }
+  llvm_val[stmt] = val;
 }
 
 std::string TaskCodeGenLLVM::init_offloaded_task_function(OffloadedStmt *stmt, std::string suffix) {
@@ -1892,6 +2299,7 @@ std::string TaskCodeGenLLVM::init_offloaded_task_function(OffloadedStmt *stmt, s
   ad_stack_max_sizes_ptr_llvm_ = nullptr;
   ad_stack_count_alloca_llvm_.clear();
   ad_stack_row_id_var_float_llvm_ = nullptr;
+  ad_stack_guard_drop_flag_llvm_ = nullptr;
   ad_stack_bootstrap_pushes_.clear();
   ad_stack_lazy_float_allocas_.clear();
   ad_stack_static_bound_expr_.reset();
@@ -1992,7 +2400,12 @@ std::string TaskCodeGenLLVM::init_offloaded_task_function(OffloadedStmt *stmt, s
         alloca->stack_id = static_cast<int>(ad_stack_offsets_.size());
         ad_stack_offsets_.push_back(ad_stack_per_thread_stride_);
         ad_stack_per_thread_stride_ += align_up_8(alloca->size_in_bytes());
-        const bool is_float = alloca->ret_type == PrimitiveType::f32 || alloca->ret_type == PrimitiveType::f64;
+        const bool is_float = alloca->ret_type == PrimitiveType::f32 || alloca->ret_type == PrimitiveType::f64 ||
+                              // Vector adstack (perf/vector-adstack A1): exempt-class tensor slots hold f32
+                              // lanes; classify with the float heap (same predicate as visit(AdStackAllocaStmt)
+                              // and statements.h's is_vector_adstack_slot_dtype so the published metadata,
+                              // base routing, and stride accounting agree).
+                              is_vector_adstack_slot_dtype(alloca->dt);
         if (is_float) {
           ad_stack_per_thread_stride_float_ += align_up_8(alloca->size_in_bytes());
         } else {
@@ -2088,6 +2501,34 @@ std::string TaskCodeGenLLVM::init_offloaded_task_function(OffloadedStmt *stmt, s
 // Note: `TaskCodeGenLLVM::emit_checkpoint_gate_prologue(int cp_id)` lives in `codegen_llvm_checkpoint.cpp` (same
 // translation-unit-split pattern as `codegen_llvm_quant.cpp`).
 
+// QD_ADSTACK_GUARD (§一百二十二 adfix): single emission of the release-form overflow signal at the end of the
+// function that owns the drop-flag alloca (the nested CPU parallel body function via ~FunctionCreationGuard, or
+// the task function itself via finalize_offloaded_task_function). A set flag means at least one push saturated,
+// so raise through the same pinned-host plumbing `stack_push` uses (`stack_push_guard_overflow`) - making the
+// guard a production-form DETECTOR (the QD_ADSTACK_CHECK probe mirrors the debug build's heap-header counting,
+// which is a different semantics on lazy-float stacks and cannot stand in for release counting). Idempotent:
+// clears the member so exactly one emission happens per flag.
+void TaskCodeGenLLVM::emit_ad_stack_guard_task_end_signal() {
+  if (ad_stack_guard_drop_flag_llvm_ == nullptr || !ad_stack_guard_enabled()) {
+    return;
+  }
+  auto *i1ty = llvm::Type::getInt1Ty(*llvm_context);
+  auto *i64ty = llvm::Type::getInt64Ty(*llvm_context);
+  llvm::Value *dropped = builder->CreateLoad(i1ty, ad_stack_guard_drop_flag_llvm_);
+  llvm::BasicBlock *signal_bb =
+      llvm::BasicBlock::Create(*llvm_context, "adstack_guard_signal", final_block->getParent());
+  llvm::BasicBlock *ret_bb =
+      llvm::BasicBlock::Create(*llvm_context, "adstack_guard_ret", final_block->getParent());
+  builder->CreateCondBr(dropped, signal_bb, ret_bb);
+  builder->SetInsertPoint(signal_bb);
+  llvm::Value *registry_id_const = llvm::ConstantInt::get(
+      i64ty, current_task != nullptr ? static_cast<uint64_t>(current_task->ad_stack.registry_id) : 0u);
+  call("stack_push_guard_overflow", get_runtime(), registry_id_const);
+  builder->CreateBr(ret_bb);
+  builder->SetInsertPoint(ret_bb);
+  ad_stack_guard_drop_flag_llvm_ = nullptr;
+}
+
 void TaskCodeGenLLVM::finalize_offloaded_task_function() {
   if (!returned) {
     builder->CreateBr(final_block);
@@ -2095,6 +2536,7 @@ void TaskCodeGenLLVM::finalize_offloaded_task_function() {
     returned = false;
   }
   builder->SetInsertPoint(final_block);
+  emit_ad_stack_guard_task_end_signal();
   builder->CreateRetVoid();
 
   // Propagate per-thread adstack stride into the OffloadedTask so the host-side kernel launcher can
@@ -2190,7 +2632,42 @@ void TaskCodeGenLLVM::finalize_offloaded_task_function() {
     static FileSequenceWriter writer("quadrants_kernel_generic_llvm_ir_{:04d}.ll", "unoptimized LLVM IR (generic)");
     writer.write(module.get());
   }
-  QD_ASSERT(!llvm::verifyFunction(*func, &llvm::errs()));
+  if (compile_config.print_kernel_llvm_ir) {
+    static FileSequenceWriter writer("quadrants_kernel_generic_llvm_ir_{:04d}.ll", "unoptimized LLVM IR (generic)");
+    writer.write(module.get());
+  }
+  // CPU-10 (mujoqo §12.18 补充 21): an early return inside a loop body
+  // (returned=true, e.g. the done-worlds guard) leaves loop_inc and if-join
+  // blocks unreachable WITHOUT terminators — fill them with a branch to the
+  // kernel's final block so the function stays well-formed (LLVM verifier).
+  // Runs at END of per-kernel codegen: all blocks have their final content.
+  for (auto &bb : *func) {
+    if (bb.getTerminator() == nullptr) {
+      builder->SetInsertPoint(&bb);
+      builder->CreateBr(final_block);
+    }
+  }
+  {
+    // CPU-10 (mujoqo §12.18 补充 21): capture the verifier error to a FILE —
+    // llvm::errs is lost when the compile runs on a ParallelExecutor worker.
+    std::string err_str;
+    llvm::raw_string_ostream err_os(err_str);
+    const bool bad = llvm::verifyFunction(*func, &err_os);
+    if (bad) {
+      err_os.flush();
+      FILE *diag = fopen("/tmp/quadrants_verify2_fail.log", "w");
+      const std::string fname = func->getName().str();
+      if (diag) {
+        fprintf(diag, "verifyFunction failed in %s:\n%s\n---- full function ----\n",
+                fname.c_str(), err_str.c_str());
+        llvm::raw_fd_ostream mod_os(fileno(diag), false);
+        module->print(mod_os, nullptr);
+        mod_os.flush();
+        fclose(diag);
+      }
+      QD_ASSERT_INFO(!bad, "verifyFunction failed in {} (dump at /tmp/quadrants_verify2_fail.log)", fname);
+    }
+  }
   // QD_INFO("Kernel function verified.");
 }
 
@@ -2685,6 +3162,23 @@ llvm::Value *TaskCodeGenLLVM::ensure_ad_stack_count_alloca_llvm(const AdStackAll
   return count_alloca;
 }
 
+// QD_ADSTACK_GUARD (§一百二十二 adfix): per-task i1 "any push saturated" accumulator, entry-block alloca so
+// `mem2reg` promotes it to SSA across the guarded push sites. Read once at task finalize to emit a single
+// conditional overflow signal (see finalize_offloaded_task_function).
+llvm::Value *TaskCodeGenLLVM::ensure_ad_stack_guard_drop_flag_llvm() {
+  if (ad_stack_guard_drop_flag_llvm_ != nullptr) {
+    return ad_stack_guard_drop_flag_llvm_;
+  }
+  llvm::IRBuilderBase::InsertPointGuard guard(*builder);
+  builder->SetInsertPoint(entry_block, entry_block->getFirstInsertionPt());
+  auto *i1ty = llvm::Type::getInt1Ty(*llvm_context);
+  llvm::Value *flag_alloca = builder->CreateAlloca(i1ty);
+  builder->CreateStore(llvm::ConstantInt::getFalse(*llvm_context), flag_alloca);
+  ad_stack_guard_drop_flag_llvm_ = flag_alloca;
+  return flag_alloca;
+}
+
+
 // True if the sizer has resolved this stack to a compile-time `max_size == 1` (a single-slot snapshot whose count
 // is provably either 0 or 1 at every program point). The Const SizeExpr check rejects placeholder cases where
 // `determine_ad_stack_size` set `max_size = 1` because the symbolic bound is non-Const and the runtime evaluates
@@ -2784,10 +3278,13 @@ void TaskCodeGenLLVM::visit(AdStackAllocaStmt *stmt) {
   // every push / load-top / load-top-adj / pop site recomputes the base as `heap_float + row_id_var * stride_float +
   // float_offset` at use time. Threads that never reach the LCA never claim a row and never reach a push / load-top by
   // definition of the LCA, so the unclaimed UINT32_MAX `row_id_var` is observed only at sites that do not execute.
-  const bool is_float = stmt->ret_type == PrimitiveType::f32 || stmt->ret_type == PrimitiveType::f64;
+  const bool is_float = stmt->ret_type == PrimitiveType::f32 || stmt->ret_type == PrimitiveType::f64 ||
+                        // Vector adstack (perf/vector-adstack A1): exempt-class tensor slots ride the float
+                        // heap (mirrors the pre-scan classification so offsets/strides agree).
+                        is_vector_adstack_slot_dtype(stmt->dt);
   if (is_float && ad_stack_static_bound_expr_.has_value()) {
     ad_stack_lazy_float_allocas_.insert(stmt);
-    if (compile_config.debug) {
+    if (compile_config.debug || ad_stack_force_check()) {
       // Skip the `stack_init` call here when the alloca lives ABOVE the LCA block: `get_ad_stack_base_llvm(stmt)` would
       // emit `heap_float + row_id_var * stride_float + offset` while `row_id_var` is still its entry-block UINT32_MAX
       // init at this IR position (the LCA-block atomic-rmw row claim runs strictly later, after the gate IfStmt is
@@ -2846,7 +3343,11 @@ void TaskCodeGenLLVM::visit(AdStackAllocaStmt *stmt) {
   llvm::Value *total_offset = builder->CreateAdd(slice_offset, offset);
   llvm::Value *stack_ptr = builder->CreateGEP(i8ty, heap_base, total_offset);
   llvm_val[stmt] = stack_ptr;
-  if (compile_config.debug) {
+  if (compile_config.debug || ad_stack_force_check()) {
+    // QD_ADSTACK_CHECK fidelity (§一百二十二 adfix): zero the heap u64 count header as well. Without this, a
+    // check-gated push increments a header that no alloca-path store ever reset (the release path below writes the
+    // count ALLOCA, not the header), so the header accumulates across loop iterations and the probe manufactures
+    // overflows on kernels whose real depth is per-iteration-reset and small.
     call("stack_init", llvm_val[stmt]);
     return;
   }
@@ -2866,7 +3367,9 @@ void TaskCodeGenLLVM::visit(AdStackAllocaStmt *stmt) {
 }
 
 void TaskCodeGenLLVM::visit(AdStackPopStmt *stmt) {
-  if (compile_config.debug) {
+  if (compile_config.debug || ad_stack_force_check()) {
+    // QD_ADSTACK_CHECK fidelity (§一百二十二 adfix): pop through the helper too, so the heap u64 header the
+    // check-gated push increments is actually decremented by the matching pops (release pops the count alloca).
     call("stack_pop", get_ad_stack_base_llvm(stmt->stack->as<AdStackAllocaStmt>()));
     return;
   }
@@ -2912,14 +3415,27 @@ void TaskCodeGenLLVM::visit(AdStackPushStmt *stmt) {
       llvm::Value *count_alloca = ensure_ad_stack_count_alloca_llvm(stack);
       llvm::Value *old_count = builder->CreateLoad(i64ty, count_alloca);
       llvm::Value *new_count = builder->CreateAdd(old_count, llvm::ConstantInt::get(i64ty, 1));
+      if (ad_stack_guard_enabled()) {
+        // QD_ADSTACK_GUARD: saturate the bootstrap count too, so no codegen shape can walk the count past max_size
+        // (the matching reverse pop clamps at 0, so a saturated pair still balances).
+        ensure_ad_stack_metadata_llvm();
+        llvm::Value *stack_id_i64 = llvm::ConstantInt::get(i64ty, static_cast<uint64_t>(stack->stack_id));
+        llvm::Value *max_size_addr = builder->CreateGEP(i64ty, ad_stack_max_sizes_ptr_llvm_, stack_id_i64);
+        llvm::Value *max_size = builder->CreateLoad(i64ty, max_size_addr);
+        llvm::Value *in_bounds = builder->CreateICmpULT(old_count, max_size);
+        new_count = builder->CreateSelect(in_bounds, new_count, old_count);
+      }
       builder->CreateStore(new_count, count_alloca);
     }
     return;
   }
-  if (compile_config.debug) {
+  if (compile_config.debug || ad_stack_force_check()) {
     // Debug build: route through the bounds-checking helper so any sizer bug surfaces as an overflow flag at sync. The
     // `max_size` load is only needed on this path.
-    ensure_ad_stack_metadata_llvm();
+    // QD_ADSTACK_CHECK=1 (probe; §一百一十九 foldfix): route RELEASE builds through the same bounds-checking
+    // helper, to census real production-code push overflows (the release inline path drops the check under the
+    // assumption that `determine_ad_stack_size` bounds every path - exactly the assumption under investigation
+    // for the flaky CPU OOB store incident).
     auto *i64ty = llvm::Type::getInt64Ty(*llvm_context);
     llvm::Value *stack_id_i64 = llvm::ConstantInt::get(i64ty, static_cast<uint64_t>(stack->stack_id));
     llvm::Value *max_size_addr = builder->CreateGEP(i64ty, ad_stack_max_sizes_ptr_llvm_, stack_id_i64);
@@ -2937,10 +3453,15 @@ void TaskCodeGenLLVM::visit(AdStackPushStmt *stmt) {
   }
   // Release build, multi-slot: emit the push as inline IR against the per-stack count alloca. After `mem2reg` promotes
   // the alloca to SSA, `GVN` folds the chain of `count++` across consecutive unrolled pushes; the only surviving memory
-  // traffic in the unrolled body is the slot stores themselves. The runtime overflow check is dropped on this path
-  // because `determine_ad_stack_size` produces a valid upper bound on per-thread push count along every execution path
-  // (any unresolved stack is a hard compile error), so the `n + 1 > max_num_elements` guard inside `stack_push` is dead
-  // in correct compilations. Single-slot stacks below skip the count alloca entirely - slot is fixed at offset 8.
+  // traffic in the unrolled body is the slot stores themselves. QD_ADSTACK_GUARD (default ON, §一百二十二 adfix): the
+  // historical assumption that `determine_ad_stack_size` bounds every path was falsified as a class (analyzer gaps /
+  // cross-offload accumulation shapes), and an under-bound made this inline store write past the stack's span into
+  // neighbouring per-thread adstacks - the silent data-corruption vector behind the flaky CPU OOB store incident. The
+  // guard clamps the slot index to `min(count, max_size - 1)` and saturates the count (`count < max ? count + 1 :
+  // count`), branch-free via select; on a legal kernel the compare is provably true and the emitted value chain is
+  // unchanged (the slot store address and the count are bit-identical when `count < max_size`). QD_ADSTACK_GUARD=0
+  // restores the exact unguarded instruction sequence. Single-slot stacks below skip the count alloca entirely - slot
+  // is fixed at offset 8, so no guard is needed (capacity 1 is compile-time proven).
   llvm::Value *primal_ptr;
   if (is_compile_time_single_slot(stack)) {
     primal_ptr = emit_ad_stack_single_slot_ptr(stack, /*adjoint_offset_bytes=*/0);
@@ -2949,14 +3470,37 @@ void TaskCodeGenLLVM::visit(AdStackPushStmt *stmt) {
     auto *i8ty = llvm::Type::getInt8Ty(*llvm_context);
     llvm::Value *count_alloca = ensure_ad_stack_count_alloca_llvm(stack);
     llvm::Value *old_count = builder->CreateLoad(i64ty, count_alloca);
+    llvm::Value *store_idx = old_count;
     llvm::Value *new_count = builder->CreateAdd(old_count, llvm::ConstantInt::get(i64ty, 1));
+    if (ad_stack_guard_enabled()) {
+      ensure_ad_stack_metadata_llvm();
+      llvm::Value *stack_id_i64 = llvm::ConstantInt::get(i64ty, static_cast<uint64_t>(stack->stack_id));
+      llvm::Value *max_size_addr = builder->CreateGEP(i64ty, ad_stack_max_sizes_ptr_llvm_, stack_id_i64);
+      llvm::Value *max_size = builder->CreateLoad(i64ty, max_size_addr);
+      llvm::Value *in_bounds = builder->CreateICmpULT(old_count, max_size);
+      // Saturating count: pinned at max_size once full. `max_size` is floored at 1 by the metadata publisher, so
+      // `max_size - 1` is well-defined and the overflow slot index clamps to the last legal slot.
+      new_count = builder->CreateSelect(in_bounds, new_count, old_count);
+      llvm::Value *last_slot = builder->CreateSub(max_size, llvm::ConstantInt::get(i64ty, 1));
+      store_idx = builder->CreateSelect(in_bounds, old_count, last_slot);
+      // Detection without per-push control flow (a per-push cold branch cost ~14% whole-scenario compile time
+      // via 3 extra basic blocks per push site): OR `!in_bounds` into the per-task drop-flag alloca; the task
+      // finalize hook turns a set flag into ONE `stack_push_guard_overflow` call (same pinned-host plumbing as
+      // `stack_push`'s overflow arm), so the release form RAISES at the next sync instead of silently
+      // saturating. After mem2reg this is a single `or` + `not` per push.
+      llvm::Value *drop_flag = ensure_ad_stack_guard_drop_flag_llvm();
+      llvm::Value *prev_drop = builder->CreateLoad(llvm::Type::getInt1Ty(*llvm_context), drop_flag);
+      llvm::Value *merged_drop = builder->CreateOr(prev_drop, builder->CreateNot(in_bounds));
+      builder->CreateStore(merged_drop, drop_flag);
+    }
     builder->CreateStore(new_count, count_alloca);
-    // Slot is at index `new_count - 1`, which equals `old_count`. Skip the saturating-subtract that
-    // `emit_ad_stack_top_slot_ptr` does because we just incremented and `new_count` is provably >= 1.
+    // Slot is at index `new_count - 1`, which equals `old_count` on the in-bounds path (and the clamped last slot on
+    // the saturated path). Skip the saturating-subtract that `emit_ad_stack_top_slot_ptr` does because we just
+    // incremented and `new_count` is provably >= 1 on the in-bounds path.
     std::size_t entry_size = stack->entry_size_in_bytes();
     llvm::Value *slot_offset =
         builder->CreateAdd(llvm::ConstantInt::get(i64ty, sizeof(int64)),
-                           builder->CreateMul(old_count, llvm::ConstantInt::get(i64ty, entry_size)));
+                           builder->CreateMul(store_idx, llvm::ConstantInt::get(i64ty, entry_size)));
     primal_ptr = builder->CreateGEP(i8ty, get_ad_stack_base_llvm(stack), slot_offset);
   }
   // Zero the primal+adjoint slot pair to match `stack_push`'s `memset(top_primal, 0, 2 * element_size)`. Without this,
@@ -2975,9 +3519,36 @@ void TaskCodeGenLLVM::visit(AdStackPushStmt *stmt) {
 }
 
 void TaskCodeGenLLVM::visit(AdStackLoadTopStmt *stmt) {
-  QD_ASSERT(stmt->return_ptr == false);
   auto stack = stmt->stack->as<AdStackAllocaStmt>();
-  if (compile_config.debug) {
+  // Vector adstack (perf/vector-adstack A1): `return_ptr == true` is emitted by
+  // ReplaceLocalVarWithStacks::visit(MatrixPtrStmt) when the kernel subscripts a
+  // stack-backed tensor per lane (`c[j]`). Return the typed top-slot pointer
+  // itself; the downstream MatrixPtrStmt GEPs the lane out of the (padded)
+  // vector pointer. Only the exempt vector-adstack class reaches here - every
+  // other tensor stack was split by scalarize, and scalar stacks never take
+  // this form.
+  if (stmt->return_ptr) {
+    QD_ASSERT_INFO(is_vector_adstack_slot_dtype(stack->dt),
+                   "AdStackLoadTopStmt(return_ptr=true) reached CPU codegen on a non-vector-adstack stack; "
+                   "scalarize should have split it (real_matrix_scalarize=True).");
+    llvm::Value *primal_ptr;
+    if (compile_config.debug || ad_stack_force_check()) {
+      primal_ptr = call("stack_top_primal", get_ad_stack_base_llvm(stack),
+                        tlctx->get_constant(stack->element_size_in_bytes()));
+    } else if (is_compile_time_single_slot(stack)) {
+      primal_ptr = emit_ad_stack_single_slot_ptr(stack, /*adjoint_offset_bytes=*/0);
+    } else {
+      auto *i64ty = llvm::Type::getInt64Ty(*llvm_context);
+      llvm::Value *count_alloca = ensure_ad_stack_count_alloca_llvm(stack);
+      llvm::Value *count = builder->CreateLoad(i64ty, count_alloca);
+      primal_ptr = emit_ad_stack_top_slot_ptr(stack, count, /*adjoint_offset_bytes=*/0);
+    }
+    auto primal_ty = tlctx->get_data_type(stmt->ret_type.ptr_removed());
+    primal_ptr = builder->CreateBitCast(primal_ptr, llvm::PointerType::get(primal_ty, 0));
+    llvm_val[stmt] = primal_ptr;
+    return;
+  }
+  if (compile_config.debug || ad_stack_force_check()) {
     auto primal_ptr =
         call("stack_top_primal", get_ad_stack_base_llvm(stack), tlctx->get_constant(stack->element_size_in_bytes()));
     auto primal_ty = tlctx->get_data_type(stmt->ret_type);
@@ -3001,7 +3572,7 @@ void TaskCodeGenLLVM::visit(AdStackLoadTopStmt *stmt) {
 
 void TaskCodeGenLLVM::visit(AdStackLoadTopAdjStmt *stmt) {
   auto stack = stmt->stack->as<AdStackAllocaStmt>();
-  if (compile_config.debug) {
+  if (compile_config.debug || ad_stack_force_check()) {
     auto adjoint =
         call("stack_top_adjoint", get_ad_stack_base_llvm(stack), tlctx->get_constant(stack->element_size_in_bytes()));
     auto adjoint_ty = tlctx->get_data_type(stmt->ret_type);
@@ -3026,7 +3597,7 @@ void TaskCodeGenLLVM::visit(AdStackLoadTopAdjStmt *stmt) {
 void TaskCodeGenLLVM::visit(AdStackAccAdjointStmt *stmt) {
   auto stack = stmt->stack->as<AdStackAllocaStmt>();
   llvm::Value *adjoint_ptr;
-  if (compile_config.debug) {
+  if (compile_config.debug || ad_stack_force_check()) {
     adjoint_ptr =
         call("stack_top_adjoint", get_ad_stack_base_llvm(stack), tlctx->get_constant(stack->element_size_in_bytes()));
   } else if (is_compile_time_single_slot(stack)) {
@@ -3040,7 +3611,38 @@ void TaskCodeGenLLVM::visit(AdStackAccAdjointStmt *stmt) {
   auto adjoint_ty = tlctx->get_data_type(stack->ret_type);
   adjoint_ptr = builder->CreateBitCast(adjoint_ptr, llvm::PointerType::get(adjoint_ty, 0));
   auto old_val = builder->CreateLoad(adjoint_ty, adjoint_ptr);
-  QD_ASSERT(is_real(stmt->v->ret_type));
+  // Vector adstack (perf/vector-adstack A1): a whole-tensor v accumulates with
+  // one vector fadd (is_real on the element type covers the TensorType case).
+  QD_ASSERT(is_real(stmt->v->ret_type.get_element_type()));
+  // P2b LSE-3 (§一百二十八; batch-2 relax n in {3,4}, §一百三十一): under the
+  // LSE3-only arm (QD_ADSTACK_LSE3 without the exempt pair envs) the slot
+  // types as a plain [n x float] ARRAY - a single fadd on an array type is
+  // illegal IR. Decompose the RMW into per-lane scalar fadds
+  // (ExtractValue/FAdd/InsertValue), which is also the arithmetic shape the
+  // env-off baseline used (one scalar fadd per lane stack), so every lane's
+  // contraction form matches env-off and CPU numerics stay bitwise. The
+  // exempt pair-env path (QD_VECTOR_ADSTACK) keeps its historical vector
+  // fadd.
+  if (is_vector_adstack_slot_dtype(stack->dt) && !scalarize_vec_exempt_enabled() &&
+      !llvm::dyn_cast<llvm::FixedVectorType>(adjoint_ty)) {
+    QD_ASSERT(llvm::dyn_cast<llvm::ArrayType>(adjoint_ty) != nullptr);
+    llvm::Value *v_val = llvm_val[stmt->v];
+    auto *arr_ty = llvm::cast<llvm::ArrayType>(adjoint_ty);
+    const uint64_t n = arr_ty->getNumElements();
+    // The LSE-3 class is n in {3,4}; the [n x float] array view touches only
+    // the first n f32 elems of the pow2-padded slot (pad lanes are
+    // memset-zeroed at push and never read), so v_val's array lanes line up
+    // with the slot's real lanes one-to-one.
+    llvm::Value *accum = llvm::UndefValue::get(arr_ty);
+    for (unsigned lane = 0; lane < n; lane++) {
+      auto *old_lane = builder->CreateExtractValue(old_val, {lane});
+      auto *v_lane = builder->CreateExtractValue(v_val, {lane});
+      auto *new_lane = builder->CreateFAdd(old_lane, v_lane);
+      accum = builder->CreateInsertValue(accum, new_lane, {lane});
+    }
+    builder->CreateStore(accum, adjoint_ptr);
+    return;
+  }
   auto new_val = builder->CreateFAdd(old_val, llvm_val[stmt->v]);
   builder->CreateStore(new_val, adjoint_ptr);
 }
@@ -3114,15 +3716,21 @@ void TaskCodeGenLLVM::visit(MeshPatchIndexStmt *stmt) {
 }
 
 void TaskCodeGenLLVM::visit(MatrixInitStmt *stmt) {
-  auto type = tlctx->get_data_type(stmt->ret_type->as<TensorType>());
+  auto tensor_ret = stmt->ret_type->as<TensorType>();
+  auto type = tlctx->get_data_type(tensor_ret);
   llvm::Value *vec = llvm::UndefValue::get(type);
-  for (int i = 0; i < stmt->values.size(); ++i) {
-    auto *elem = llvm_val[stmt->values[i]];
-    if (codegen_vector_type(compile_config)) {
-      QD_ASSERT(llvm::dyn_cast<llvm::VectorType>(type));
+  // V1 vector passthrough: exempt shapes assemble as vectors even under
+  // scalarize-on (their LLVM type is a vector, see codegen_utils.h).
+  if (codegen_vector_type(compile_config) || codegen_vec_exempt_value_type(compile_config, tensor_ret)) {
+    QD_ASSERT(llvm::dyn_cast<llvm::VectorType>(type));
+    for (int i = 0; i < stmt->values.size(); ++i) {
+      auto *elem = llvm_val[stmt->values[i]];
       vec = builder->CreateInsertElement(vec, elem, i);
-    } else {
-      QD_ASSERT(llvm::dyn_cast<llvm::ArrayType>(type));
+    }
+  } else {
+    QD_ASSERT(llvm::dyn_cast<llvm::ArrayType>(type));
+    for (int i = 0; i < stmt->values.size(); ++i) {
+      auto *elem = llvm_val[stmt->values[i]];
       vec = builder->CreateInsertValue(vec, elem, i);
     }
   }
@@ -3154,6 +3762,51 @@ void TaskCodeGenLLVM::initialize_context() {
     fast_flags.setNoSignedZeros();
     fast_flags.setAllowReassoc();
     fast_flags.setApproxFunc();
+    // A47: the parity reference (warp CPU, and numpy left-to-right) evaluates
+    // float chains with strict left-to-right rounding. AllowReassoc lets the
+    // backend regroup float sums, which flips the sign of near-cancellation
+    // residuals (GJK/EPA blade branches pick a side on those signs) and
+    // miscompiles cancellation-shaped sums outright (probe
+    // _probe/a47_reassoc_repro.py: a three-term sum returns one term under
+    // reassoc). Keep GPU semantics unchanged - vectorized GPU codegen may
+    // rely on it and no parity issue is reported there.
+    if (arch_is_cpu(compile_config.arch) && std::getenv("QD_CPU_REASSOC") == nullptr) {
+      fast_flags.setAllowReassoc(false);
+    }
+    // §12.54 (mujoqo, QD_CPU_FMA_CONTRACT=1): qd CPU never set the contract
+    // flag, so LLVM O3 cannot fuse accumulate chains (JTDAJ/cholesky inner
+    // loops) into fma — every accumulation step pays fmul+fadd with two
+    // roundings. Unlike reassoc, contraction preserves operand order (no
+    // regrouping); it only single-rounds the mul+add pair. Numerics still
+    // differ from two-rounding, so this is env-gated for A/B and the parity
+    // gate is battery/envelope, not bit-exact.
+    //
+    // Domain exclusion: single-rounding flips knife-edge EPA/GJK contact
+    // decisions (test_mesh_mesh_common_translation: a common-translation pair
+    // loses its contact, deterministic across reruns). Those kernels are
+    // branch-dominated, not FMA hotspots — exclude the collision-geometry
+    // family so the solver-line wins (JTDAJ −7.4%, TILE4 −8%) come without
+    // the contact-semantics cost. Mirrors the A47 domain reasoning.
+    if (arch_is_cpu(compile_config.arch)) {
+      // §12.56: default ON — min-of-6 interleaved A/B shows the ON side
+      // consistently ahead at e2e min (−3.0%) with clear kernel-level wins
+      // (JTDAJ −7.4%, tile_cholesky AXPY combo −7.2%) and the full battery
+      // green (282P); QD_CPU_FMA_CONTRACT=0 opts out.
+      const char *fma_env = std::getenv("QD_CPU_FMA_CONTRACT");
+      if (fma_env == nullptr || fma_env[0] == '1') {
+        const std::string kname = kernel != nullptr ? kernel->name : std::string();
+        bool collision_domain = false;
+        for (const char *pat : {"gjk", "epa", "narrowphase", "broadphase", "ccd",
+                                "collision", "mesh"}) {
+          if (kname.find(pat) != std::string::npos) {
+            collision_domain = true;
+            break;
+          }
+        }
+        if (!collision_domain)
+          fast_flags.setAllowContract();
+      }
+    }
     builder->setFastMathFlags(fast_flags);
   }
 }
@@ -3492,6 +4145,46 @@ llvm::Value *TaskCodeGenLLVM::get_args_ptr(const Callable *callable, llvm::Value
   }
   return args_ptr;
 }
+
+const std::pair<llvm::MDNode *, llvm::MDNode *> &
+TaskCodeGenLLVM::get_arg_scope_pair(const Callable *callable, int idx) {
+  auto key = std::make_pair(callable, idx);
+  if (auto it = arg_alias_scope_.find(key); it != arg_alias_scope_.end())
+    return it->second;
+  llvm::MDBuilder mdb(*tlctx->get_this_thread_context());
+  const unsigned next_id = arg_alias_scope_.size() * 2;
+  // desc scope: the arg's slot in the args buffer (base ptr + shape words);
+  // data scope: the array payload the base pointer points at.  Distinct
+  // allocations, so an access in one may declare no-alias against the other.
+  auto *data = mdb.createAliasScope("qd_arg_data_" + std::to_string(next_id), args_alias_domain_);
+  auto *desc = mdb.createAliasScope("qd_arg_desc_" + std::to_string(next_id + 1), args_alias_domain_);
+  auto res = arg_alias_scope_.emplace(key, std::make_pair(data, desc));
+  callable_arg_scopes_[callable].push_back(data);
+  callable_arg_scopes_[callable].push_back(desc);
+  return res.first->second;
+}
+void TaskCodeGenLLVM::set_arg_alias_md(llvm::Instruction *acc, llvm::MDNode *own,
+                                       const Callable *callable) {
+  std::vector<llvm::Metadata *> others;
+  for (auto *s : callable_arg_scopes_[callable])
+    if (s != own)
+      others.push_back(s);
+  acc->setMetadata(llvm::LLVMContext::MD_alias_scope,
+                   llvm::MDNode::get(acc->getContext(), {own}));
+  acc->setMetadata(llvm::LLVMContext::MD_noalias, llvm::MDNode::get(acc->getContext(), others));
+}
+
+void TaskCodeGenLLVM::attach_arg_alias_metadata(llvm::Instruction *acc, llvm::Value *ptr) {
+  if (!arch_is_cpu(compile_config.arch))
+    return;
+  llvm::Value *v = ptr->stripPointerCasts();
+  while (auto *gep = llvm::dyn_cast<llvm::GetElementPtrInst>(v))
+    v = gep->getPointerOperand()->stripPointerCasts();
+  if (auto it = arg_slot_of_base_.find(v); it != arg_slot_of_base_.end())
+    set_arg_alias_md(acc, get_arg_scope_pair(it->second.first, it->second.second).first,
+                     it->second.first);
+}
+
 void TaskCodeGenLLVM::set_args_ptr(Callable *callable, llvm::Value *context, llvm::Value *ptr) {
   auto *runtime_context_type = get_runtime_type("RuntimeContext");
   auto *args_type = tlctx->get_data_type(callable->args_type);

@@ -196,6 +196,16 @@ void export_lang(nb::module_ &m) {
               "Run the control-flow-graph optimization pass that simplifies kernel branches and loops. Disabling it "
               "speeds up compilation at a small runtime cost. Only runs when advanced_optimization is on and "
               "opt_level > 0 (both true by default).")
+      .def_rw("cfg_auto_skip_threshold", &CompileConfig::cfg_auto_skip_threshold,
+              "Skip the cfg_optimization pass when a kernel's IR statement count exceeds this threshold: the pass's "
+              "data structures scale superlinearly, which dominates compile time and memory on huge kernels. 0 "
+              "disables the skip; default 50000 (A54: cfg held 9 GB on a 143k-statement kernel). The skip changes codegen, so the "
+              "value participates in the offline cache key.")
+      .def_rw("advanced_optimization_auto_skip_threshold", &CompileConfig::advanced_optimization_auto_skip_threshold,
+              "Skip the whole advanced-optimization simplify loop (fall back to the light constant-fold/die/simplify "
+              "path) when a kernel's IR statement count exceeds this threshold (ledger A54): iterated to a fixpoint on "
+              "150k+-statement scalarized SPIR-V kernels the loop held several GB for minutes. Semantics identical, "
+              "less optimized. 0 disables; default 150000; participates in the offline cache key.")
       .def_rw("check_out_of_bound", &CompileConfig::check_out_of_bound,
               "Enable the field out-of-bounds check on tensor indexing without turning on the rest of debug mode. "
               "Reset to off (with a warning) on backends without assertion support, i.e. Vulkan and Metal.")
@@ -280,6 +290,15 @@ void export_lang(nb::module_ &m) {
       .def_rw("ad_stack_sparse_threshold_bytes", &CompileConfig::ad_stack_sparse_threshold_bytes,
               "Byte cutoff below which the sparse adstack sizing path is skipped in favor of eager heap allocation. "
               "No effect unless ad_stack_experimental_enabled is on.")
+      .def_rw("spirv_vectorize", &CompileConfig::spirv_vectorize,
+              "C2: SIMD-within-thread vectorization of serial innermost loops on the SPIR-V backends "
+              "(Metal/Vulkan). Rewrites stride-1 ndarray inner loops into float4 vector loads/stores with a "
+              "sequential scalar reduction accumulator (bitwise-identical results). Default off.")
+      .def_rw("reassociate", &CompileConfig::reassociate,
+              "Opt-in FP reassociation of loop-carried scalar reduction accumulators inside the C2 vector "
+              "main loop: qualifying reductions become k=4 partial sums (stride-4) with a tree merge at "
+              "loop exit (order-barrier dropped). Results are no longer bitwise identical; accuracy stays "
+              "well inside the 1e-5 physics gate. Implies spirv_vectorize. Default off.")
       .def_rw("flatten_if", &CompileConfig::flatten_if,
               "Flatten simple if statements into predicated (branchless) form.")
       .def_rw("make_thread_local", &CompileConfig::make_thread_local,
@@ -525,11 +544,19 @@ void export_lang(nb::module_ &m) {
       .def(
           "create_ndarray",
           [&](Program *program, const DataType &dt, const std::vector<int> &shape, ExternalArrayLayout layout,
-              bool zero_fill, DebugInfo dbg_info) -> Ndarray * {
-            return program->create_ndarray(dt, shape, layout, zero_fill, dbg_info);
+              bool zero_fill, DebugInfo dbg_info, bool host_visible) -> Ndarray * {
+            return program->create_ndarray(dt, shape, layout, zero_fill, dbg_info, host_visible);
           },
           nb::arg("dt"), nb::arg("shape"), nb::arg("layout") = ExternalArrayLayout::kNull, nb::arg("zero_fill") = false,
-          nb::arg("dbg_info") = DebugInfo(), nb::rv_policy::reference)
+          nb::arg("dbg_info") = DebugInfo(), nb::arg("host_visible") = false, nb::rv_policy::reference)
+      .def("ndarray_copy_to_host",
+           [](Program *program, const Ndarray *ndarray, uintptr_t dst, std::size_t dst_bytes) {
+             program->ndarray_copy_to_host(ndarray, reinterpret_cast<void *>(dst), dst_bytes);
+           })
+      .def("ndarray_copy_from_host",
+           [](Program *program, Ndarray *ndarray, uintptr_t src, std::size_t src_bytes) {
+             program->ndarray_copy_from_host(ndarray, reinterpret_cast<const void *>(src), src_bytes);
+           })
       .def("delete_ndarray", &Program::delete_ndarray)
       .def("get_ndarray_data_ptr_as_int",
            [](Program *program, Ndarray *ndarray) { return program->get_ndarray_data_ptr_as_int(ndarray); })
@@ -539,9 +566,45 @@ void export_lang(nb::module_ &m) {
                           int32_t val) { program->fill_ndarray_fast_u32(ndarray, reinterpret_cast<int32_t &>(val)); })
       .def("fill_uint",
            [](Program *program, Ndarray *ndarray, uint32_t val) { program->fill_ndarray_fast_u32(ndarray, val); })
+      .def(
+          "zero_fill_ndarray_batch",
+          [](Program *program, const nb::list &ndarrays) {
+            // [ad-batch-clear] One pybind crossing for the whole Tape-enter ndarray-grad
+            // wipe (QD_AD_BATCH_CLEAR); single cmdlist submission on gfx backends.
+            std::vector<Ndarray *> vec;
+            vec.reserve(ndarrays.size());
+            for (const nb::handle &h : ndarrays) {
+              vec.push_back(nb::cast<Ndarray *>(h));
+            }
+            program->zero_fill_ndarray_batch(vec);
+          })
       .def("get_graphics_device", [](Program *program) { return program->get_graphics_device(); })
       .def("compile_kernel", &Program::compile_kernel, nb::rv_policy::reference)
       .def("launch_kernel", &Program::launch_kernel)
+      .def(
+          "launch_kernel_batch",
+          [](Program *self, const nb::list &items) {
+            // Batch replay entry for the Python-side plan executor (QD_PLAN): one pybind
+            // crossing amortized over the whole recorded launch segment.
+            // [R5c] Fast path: per-launch preamble (diagnose snapshot + overflow poll)
+            // amortized to once per batch. Overflow still raises at synchronize() (SPIR-V
+            // sync-time poll) and at the batch-end poll; the diagnose snapshot reflects the
+            // FIRST launch of the batch -- error-message granularity tradeoff, QD_PLAN
+            // replay only (eager launches keep the full per-launch path).
+            bool captured = false;
+            for (const nb::handle &h : items) {
+              const nb::tuple pair = nb::cast<nb::tuple>(h);
+              const CompiledKernelData &ckd = nb::cast<const CompiledKernelData &>(pair[0]);
+              LaunchContextBuilder &ctx = nb::cast<LaunchContextBuilder &>(pair[1]);
+              if (!captured) {
+                self->adstack_cache().capture_diagnose_snapshot(ctx);
+                captured = true;
+              }
+              self->launch_kernel_in_batch(ckd, ctx);
+            }
+            self->check_adstack_overflow_and_assert();
+          },
+          nb::arg("items"))
       .def("get_device_caps", &Program::get_device_caps)
       .def("subgroup_size", &Program::subgroup_size)
       .def("get_graph_cache_size", &Program::get_graph_cache_size)
@@ -648,11 +711,13 @@ void export_lang(nb::module_ &m) {
       .def("element_size", &Ndarray::get_element_size)
       .def("nelement", &Ndarray::get_nelement)
       .def("read_int", &Ndarray::read_int)
+      .def("read_int_nosync", &Ndarray::read_int_nosync)
       .def("read_uint", &Ndarray::read_uint)
       .def("read_float", &Ndarray::read_float)
       .def("write_int", &Ndarray::write_int)
       .def("write_float", &Ndarray::write_float)
-      .def("total_shape", &Ndarray::total_shape)
+      .def("total_physical_shape", &Ndarray::total_physical_shape)
+      .def("is_host_visible", &Ndarray::is_host_visible)
       .def("element_shape", &Ndarray::get_element_shape)
       .def("element_data_type", &Ndarray::get_element_data_type)
       .def_ro("dtype", &Ndarray::dtype)

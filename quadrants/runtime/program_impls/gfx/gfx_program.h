@@ -31,12 +31,18 @@ class GfxProgramImpl : public ProgramImpl {
     return runtime_->flush();
   }
 
+  void buffer_copy(DevicePtr dst, DevicePtr src, size_t size) override {
+    runtime_->buffer_copy(dst, src, size);
+  }
+
   void destroy_snode_tree(SNodeTree *snode_tree) override {
     QD_ASSERT(snode_tree_mgr_ != nullptr);
     snode_tree_mgr_->destroy_snode_tree(snode_tree);
   }
 
-  DeviceAllocation allocate_memory_on_device(std::size_t alloc_size, uint64 *result_buffer) override;
+  DeviceAllocation allocate_memory_on_device(std::size_t alloc_size,
+                                             uint64 *result_buffer,
+                                             bool host_visible = false) override;
 
   bool used_in_kernel(DeviceAllocationId id) override {
     return runtime_->used_in_kernel(id);

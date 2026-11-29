@@ -2,8 +2,7 @@
 """Device-wide reduce primitives.
 
 Provides the graph-composable ``qd.algorithms.reduce_{add,min,max}`` on top of the block-tier
-``block.reduce_{add,min,max}`` primitives, plus :func:`reduce_scratch_slots` for sizing the caller-owned scratch. See
-the design doc at ``perso_hugh/doc/qipc/qipc_device_algos_design.md`` for the algorithmic rationale.
+``block.reduce_{add,min,max}`` primitives, plus :func:`reduce_scratch_slots` for sizing the caller-owned scratch.
 
 Each ``reduce_{add,min,max}`` is a fixed-depth staircase of ``@qd.func`` phases (:func:`_reduce_phase`): call it at
 the **top level** of your own ``@qd.kernel`` with the live element count ``n`` as a device ``Expr`` and the recursion
@@ -15,10 +14,12 @@ The per-block partials stage through a **caller-owned** scratch buffer (``u32`` 
 
 import struct
 
+from quadrants.algorithms._cpu_paths import _cpu_reduce_add
 from quadrants.lang.expr import make_constant_expr
-from quadrants.lang.impl import static
+from quadrants.lang.impl import current_cfg, static
 from quadrants.lang.kernel_impl import func as _func
 from quadrants.lang.kernel_impl import kernel
+from quadrants.lang.misc import cpu as _arch_cpu
 from quadrants.lang.misc import loop_config
 from quadrants.lang.ops import bit_cast
 from quadrants.lang.simt import block as _block
@@ -295,7 +296,7 @@ def _reduce_pass_u64(
 # ``n`` as a device ``Expr`` and the recursion depth as a compile-time ``log256_max_n``. ``n`` flows dynamically while
 # ``log256_max_n`` fixes the launch topology, so one captured graph serves every count ``<= BLOCK_DIM ** log256_max_n``.
 # The identity is derived in-kernel from the element dtype and the per-block partials stage through
-# ``bit_cast``-into-scratch - see ``perso_hugh/doc/qipc/qipc_device_algos_design.md``.
+# ``bit_cast``-into-scratch.
 
 _OP_ADD = 0
 _OP_MIN = 1
@@ -456,8 +457,6 @@ def reduce_add(
 ):
     """Graph-composable ``out[0] = sum(arr[0:n])``.
 
-    **Experimental** - this API is new and may change in a future release.
-
     Call at the **top level** of your own ``@qd.kernel`` (e.g. a qipc ``graph=True`` parent); never nest it in ordinary
     runtime ``for`` / ``if`` / ``while`` control flow (that demotes the phase loops and drops the per-phase grid-wide
     barriers). ``n`` is a device ``Expr`` (the live count, read on-device); ``dtype`` is the element dtype (an ndarray
@@ -465,8 +464,12 @@ def reduce_add(
     count - the emitted reduce handles any count ``<= BLOCK_DIM ** log256_max_n``. Size ``scratch`` via
     :func:`reduce_scratch_slots` ``(capacity_n, log256_max_n)``.
     """
-    wide = _scratch_dtype_for_width(_dtype_width_bytes(dtype))  # compile-time (from the dtype template); not a static()
-    _emit_reduce(arr, out, scratch, n, log256_max_n, dtype, wide, _OP_ADD)
+    if static(current_cfg().arch == _arch_cpu):
+        # C5 (mujocoqd/compiler-line): CPU backend has no block/subgroup model — serial path.
+        _cpu_reduce_add(arr, out, n)
+    else:
+        wide = _scratch_dtype_for_width(_dtype_width_bytes(dtype))  # compile-time (from the dtype template); not a static()
+        _emit_reduce(arr, out, scratch, n, log256_max_n, dtype, wide, _OP_ADD)
 
 
 @_func(requires_top_level=True)
@@ -478,8 +481,8 @@ def reduce_min(
     dtype: template(),
     log256_max_n: template(),
 ):
-    """Graph-composable ``out[0] = min(arr[0:n])`` (identity derived from ``dtype``). **Experimental** (new API, may
-    change). See :func:`reduce_add` for the top-level-call contract and arg semantics."""
+    """Graph-composable ``out[0] = min(arr[0:n])`` (identity derived from ``dtype``). See
+    :func:`reduce_add` for the top-level-call contract and arg semantics."""
     wide = _scratch_dtype_for_width(_dtype_width_bytes(dtype))  # compile-time (from the dtype template); not a static()
     _emit_reduce(arr, out, scratch, n, log256_max_n, dtype, wide, _OP_MIN)
 
@@ -493,8 +496,8 @@ def reduce_max(
     dtype: template(),
     log256_max_n: template(),
 ):
-    """Graph-composable ``out[0] = max(arr[0:n])`` (identity derived from ``dtype``). **Experimental** (new API, may
-    change). See :func:`reduce_add` for the top-level-call contract and arg semantics."""
+    """Graph-composable ``out[0] = max(arr[0:n])`` (identity derived from ``dtype``). See
+    :func:`reduce_add` for the top-level-call contract and arg semantics."""
     wide = _scratch_dtype_for_width(_dtype_width_bytes(dtype))  # compile-time (from the dtype template); not a static()
     _emit_reduce(arr, out, scratch, n, log256_max_n, dtype, wide, _OP_MAX)
 

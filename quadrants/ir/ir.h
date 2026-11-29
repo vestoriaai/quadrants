@@ -246,6 +246,11 @@ class IRNode {
 
   template <typename T>
   T *as() {
+    if (!is<T>()) {
+      const IRNode &self_ref = *this;
+      std::fprintf(stderr, "[a65-trace] as<T> failed: actual type=%s\n", typeid(self_ref).name());
+      std::fflush(stderr);
+    }
     QD_ASSERT(is<T>());
     return dynamic_cast<T *>(this);
   }
@@ -503,6 +508,12 @@ class Stmt : public IRNode {
  protected:
   std::vector<Stmt **> operands;
   explicit Stmt(const DebugInfo &dbg_info);
+
+ public:
+  // Audit mode (QD_IR_AUDIT=1): freed statements are poisoned and quarantined
+  // so their addresses are never recycled - the IR verifier's operand-liveness
+  // check then detects every dangling use deterministically (ledger A37).
+  static void operator delete(void *ptr, std::size_t size) noexcept;
 
  public:
   StmtFieldManager field_manager;

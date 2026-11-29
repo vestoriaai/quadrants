@@ -1,12 +1,13 @@
 # type: ignore
 
 import ast
+import threading
 import builtins
 import dataclasses
 import traceback
 from enum import Enum
 from textwrap import TextWrapper
-from typing import TYPE_CHECKING, Any, List
+from typing import TYPE_CHECKING, Any, List, Literal, NamedTuple
 
 from quadrants._lib import core as _qd_core
 from quadrants._lib.core.quadrants_python import ASTBuilder
@@ -28,14 +29,18 @@ AutodiffMode = _qd_core.AutodiffMode
 
 
 class Builder:
-    def __call__(self, ctx: "ASTTransformerFuncContext", node: ast.AST):
+    def __call__(self, ctx: "FuncCompilePassContext", node: ast.AST):
         method_name = "build_" + node.__class__.__name__
         method = getattr(self, method_name, None)
         try:
             if method is None:
                 error_msg = f'Unsupported node "{node.__class__.__name__}"'
                 raise QuadrantsSyntaxError(error_msg)
-            info = ctx.memoized_get_pos_info(node) if isinstance(node, (ast.stmt, ast.expr)) else ""
+            info = (
+                ctx.memoized_get_formatted_location_with_source_context(node)
+                if isinstance(node, (ast.stmt, ast.expr))
+                else ""
+            )
             with impl.get_runtime().src_info_guard(info):
                 res = method(ctx, node)
                 if not hasattr(node, "violates_pure"):
@@ -52,7 +57,7 @@ class Builder:
             ctx.raised = True
             e = handle_exception_from_cpp(e)
             if not isinstance(e, QuadrantsCompilationError):
-                msg = ctx.memoized_get_pos_info(node) + traceback.format_exc()
+                msg = ctx.memoized_get_formatted_location_with_source_context(node) + traceback.format_exc()
                 raise QuadrantsCompilationError(msg) from None
             msg = f"""quadrants stack trace:
 ===
@@ -60,25 +65,56 @@ class Builder:
 ===
 
 Your code:
-{ctx.memoized_get_pos_info(node)}{e}
+{ctx.memoized_get_formatted_location_with_source_context(node)}{e}
 """
             raise type(e)(msg) from None
 
 
 class VariableScopeGuard:
-    def __init__(self, scopes: list[dict[str, Any]]):
+    def __init__(self, scopes: list[dict[str, Any]], retired_names: set[str] | None = None):
         self.scopes = scopes
+        self.retired_names = retired_names
 
     def __enter__(self):
         self.scopes.append({})
 
     def __exit__(self, exc_type, exc_val, exc_tb):
-        self.scopes.pop()
+        # A20: remember names whose only binding lived in this block. When such a
+        # name is later looked up from outside the closed block, the plain
+        # 'Name "x" is not defined' error reads like a typo; the actionable
+        # variant in get_var_by_name points at the predeclaration convention.
+        if self.retired_names is not None:
+            self.retired_names.update(self.scopes.pop().keys())
+        else:
+            self.scopes.pop()
 
 
 class StaticScopeStatus:
     def __init__(self):
         self.is_in_static_scope = False
+
+
+# A46 upgrade: thread-local depth of open qd.static scopes across ALL active
+# func transforms. Consumed by inline_cycle_guard to distinguish static-
+# guarded (compile-time, terminating) recursion from runtime-value recursion.
+_static_scope_tls = threading.local()
+
+
+def in_any_static_scope() -> bool:
+    # A46: dedicated depth for the inline_cycle_guard static-recursion arm.
+    # Fed by static_branch_tls_enter/exit (build_If static branches) — kept
+    # separate from is_in_static_scope, whose semantics other consumers depend
+    # on (solver regression: wrapping static-if in static_scope_guard changed
+    # compiled code for kernels with qd.static branches).
+    return getattr(_static_scope_tls, "branch_depth", 0) > 0
+
+
+def static_branch_tls_enter() -> None:
+    _static_scope_tls.branch_depth = getattr(_static_scope_tls, "branch_depth", 0) + 1
+
+
+def static_branch_tls_exit() -> None:
+    _static_scope_tls.branch_depth = getattr(_static_scope_tls, "branch_depth", 1) - 1
 
 
 class StaticScopeGuard:
@@ -121,6 +157,11 @@ class LoopScopeAttribute:
         self.is_static = is_static
         self.status: LoopStatus = LoopStatus.Normal
         self.nearest_non_static_if: ast.If | None = None
+        # Names bound to this runtime loop's variable(s) (range-for / struct-for /
+        # mesh-for targets). Assignments to them inside the loop body cannot be
+        # lowered (the loop variable is an IR LoopIndexStmt, not an alloca), so
+        # the transformer rejects them up front -- see check_assign_not_loop_var.
+        self.loop_vars: set[str] = set()
 
 
 class LoopScopeGuard:
@@ -173,59 +214,66 @@ class PureViolation:
     var_name: str
 
 
-class ASTTransformerGlobalContext:
-    def __init__(
-        self, current_kernel: "Kernel", pruning: "Pruning", currently_compiling_materialize_key, pass_idx: int
-    ) -> None:
+class KernelCompileContext:
+    """State shared by all passes of one kernel compilation."""
+
+    def __init__(self, current_kernel: "Kernel", pruning: "Pruning", currently_compiling_materialize_key) -> None:
         self.current_kernel: "Kernel" = current_kernel
         self.pruning: "Pruning" = pruning
         self.currently_compiling_materialize_key = currently_compiling_materialize_key
+        self.current_pass: KernelCompilePassContext
+
+
+class MemberBinding(NamedTuple):
+    """A member's pruning name, declared type, and result of compiling an access."""
+
+    name: str
+    annotation: Any
+    # Result of compiling a member access: an Expr for a runtime scalar, an array representation, a Python constant, or
+    # a nested dataclass instance.
+    member_access_result: Any
+    # Reject every static-scope read of this member.
+    reject_in_static_scope: bool = False
+
+
+class KernelCompilePassContext:
+    """State shared by the kernel and its function calls during one compilation pass."""
+
+    def __init__(self, pass_idx: int) -> None:
         self.pass_idx: int = pass_idx
         self.ndarray_to_any_array: dict[int, Any] = {}
-        self.struct_ndarray_launch_info: list[tuple] = []
-        # Lifted-primitive support for ``@qd.data_oriented(template_primitives=False)``. Mirrors the two ndarray
-        # structures above, plus a provenance map driving the two-pass pruning.
-        # * ``struct_primitive_provenance`` maps ``(id(parent_obj), attr_name)`` to ``(flat_name, arg_idx, attr_chain,
-        #   kind)`` for every reachable primitive member of a flagged template arg. Built (cheaply, no kernel-arg
-        #   declaration) on every compilation pass. ``build_Attribute`` uses it to ``mark_used`` the accessed
-        #   primitives during the non-enforcing discovery pass.
-        # * ``struct_primitive_to_expr`` maps the same key to the arg-load ``Expr``. Populated only in the enforcing
-        #   pass, and only for primitives actually accessed by the body (pruning), so ``build_Attribute`` can return
-        #   the runtime scalar arg instead of baking the value.
-        # * ``struct_primitive_launch_info`` records ``(arg_id, template_arg_idx, attr_chain, kind)`` tuples (``kind``
-        #   in ``{'f', 'i', 'u'}``) so the launch path can read the live value and bind it.
-        self.struct_primitive_provenance: dict[tuple[int, str], tuple] = {}
-        self.struct_primitive_to_expr: dict[tuple[int, str], Any] = {}
-        self.struct_primitive_launch_info: list[tuple] = []
-        # Caller-side `loop_depth` snapshot for the in-flight `@qd.func` invocation. Each func compile creates a fresh
-        # `ASTTransformerFuncContext` with `loop_depth = 0`, so without this snapshot a non-static `range(...)` loop
-        # inside a func body would not see any outer for-loops in the caller and would skip the backward-mode dynamic-
-        # range diagnostic, silently emitting a wrong adjoint. `CallTransformer.build_Call` writes the caller
-        # `ctx.loop_depth` here before invoking the func and restores the previous value after, so the new func ctx
-        # can seed its `loop_depth` from this field via `_func_base.py`.
+        self.struct_ndarray_launch_info: list[tuple[int, int, tuple[str, ...]]] = []
+        # Shared identity-based lookup for dataclass members and data-oriented runtime scalars.
+        self.binding_by_member: dict[tuple[int, str], MemberBinding] = {}
+        # IDs of dataclass instances registered in this pass.
+        # Instance                          Discovery              Enforcement
+        # Dataclass-annotated kernel arg    Always                 Always, even if unused
+        # Nested dataclass-typed field      Every declared path    Only paths kept by pruning
+        self.bound_dataclass_ids: set[int] = set()
+        # (arg_id, template_arg_idx, attr_chain, kind) entries locate live values at launch; kind is 'f', 'i', or 'u'.
+        self.runtime_scalar_launch_infos: list[tuple[int, int, tuple[str, ...], Literal["f", "i", "u"]]] = []
+        # Dataclass roots: (argument index, attribute path, flat name, declared type).
+        self.launch_infos_for_root_dataclasses_in_data_oriented: list[tuple[int, tuple[str, ...], str, type]] = []
+        # Carry caller loop depth into fresh qd.func contexts so backward-mode dynamic-range checks see outer loops.
+        # Saved and restored around each call.
         self.caller_loop_depth: int = 0
-        # Caller-side "am I (transitively) inside non-static control flow?" snapshot for the in-flight `@qd.func`
-        # invocation. Each func compile creates a fresh `ASTTransformerFuncContext` whose own
-        # `non_static_control_flow_status` starts False, so a `@qd.func(requires_top_level=True)` reached *through* an
-        # unmarked helper called from a runtime for / if / while would not observe the caller's control-flow context
-        # and would escape the top-level check. `CallTransformer.build_Call` writes
-        # `ctx.is_in_non_static_control_flow() or <inherited>` here before invoking the func (so it accumulates down a
-        # multi-level call chain) and restores the previous value after; the new func ctx seeds
-        # `inherited_non_static_control_flow` from this field via `_func_base.py`. Kept separate from the live
-        # `non_static_control_flow_status` flag on purpose: that flag also gates the "return inside non-static if/for"
-        # diagnostic in `build_Return`, and seeding it True would spuriously reject a top-level `return` in a helper.
+        # Carry runtime control flow through nested calls so requires_top_level checks cannot be bypassed by helpers.
+        # Saved and restored around each call. Separate from the callee's local control-flow flag so ordinary helper
+        # returns remain valid.
         self.caller_in_non_static_control_flow: bool = False
 
 
-class ASTTransformerFuncContext:
+class FuncCompilePassContext:
+    """State for compiling one kernel or qd.func invocation during one compiler pass."""
+
     def __init__(
         self,
-        global_context: ASTTransformerGlobalContext,
+        kernel_compile_context: KernelCompileContext,
         template_slot_locations,
         end_lineno: int,
         is_kernel: bool,
         func: "FuncBase",
-        arg_features: list[tuple[Any, ...]] | None,
+        arg_spec_sigs: list[tuple[Any, ...]] | None,
         global_vars: dict[str, Any],
         template_vars: dict[str, Any],
         is_pure: bool,
@@ -240,16 +288,28 @@ class ASTTransformerFuncContext:
     ):
         from quadrants import extension  # pylint: disable=import-outside-toplevel
 
-        self.global_context: ASTTransformerGlobalContext = global_context
+        self.kernel_compile_context: KernelCompileContext = kernel_compile_context
         self.func: "FuncBase" = func
         self.local_scopes: list[dict[str, Any]] = []
         self.loop_scopes: List[LoopScopeAttribute] = []
+        # A20: names whose only binding lived in an already-closed block scope
+        # (runtime if branch, loop body, inlined func locals). Consulted by
+        # get_var_by_name to turn the generic NameError into an actionable one.
+        self.retired_block_scope_names: set[str] = set()
+        # §一百五十 static-if adjoint fix: names bound by `x = qd.static(...)`.
+        # `if x:` with such a Name test is folded at trace time like the direct
+        # `if qd.static(...)` form (see build_If). Literal `if True:` / captured
+        # module bools are deliberately NOT tracked here - folding those would
+        # change documented semantics elsewhere (break-in-outermost-scope relies
+        # on `if True:` staying a runtime if; test_loops.py).
+        self.static_assigned_names: set[str] = set()
         self.template_slot_locations = template_slot_locations
         self.is_kernel: bool = is_kernel
-        self.arg_features: list[tuple[Any, ...]] = arg_features
+        self.arg_spec_sigs: list[tuple[Any, ...]] = arg_spec_sigs
         self.returns = None
         self.global_vars: dict[str, Any] = global_vars
         self.template_vars: dict[str, Any] = template_vars
+        self.struct_locals: set[str] = set()
         self.is_pure: bool = is_pure
         self.py_args: tuple[Any, ...] = py_args
         self.return_data: tuple[Any, ...] | Any | None = None
@@ -280,8 +340,8 @@ class ASTTransformerFuncContext:
         self.autodiff_mode = autodiff_mode
         self.loop_depth: int = 0
         # Whether the (transitive) caller chain that reached this func compile was already inside non-static control
-        # flow. Seeded from `global_context.caller_in_non_static_control_flow` in `_func_base.py`; kernels start at the
-        # top of the call stack so they always begin False. Consulted (together with the local
+        # flow. Inherited from the current pass in `_func_base.py`; kernels
+        # start at the top of the call stack so they always begin False. Consulted (together with the local
         # `non_static_control_flow_status`) by the `requires_top_level` guard in `CallTransformer.build_Call`.
         self.inherited_non_static_control_flow: bool = False
         self.raise_on_templated_floats = raise_on_templated_floats
@@ -297,7 +357,7 @@ class ASTTransformerFuncContext:
 
     # e.g.: FunctionDef, Module, Global
     def variable_scope_guard(self):
-        return VariableScopeGuard(self.local_scopes)
+        return VariableScopeGuard(self.local_scopes, self.retired_block_scope_names)
 
     # e.g.: For, While
     def loop_scope_guard(self, is_static=False):
@@ -368,6 +428,34 @@ class ASTTransformerFuncContext:
                 f"Variable '{loop_var}' is already declared in the outer scope and cannot be used as loop variable"
             )
 
+    def register_loop_var(self, name: str) -> None:
+        """Record |name| as a loop variable of the innermost active runtime loop.
+
+        Only the lowering-broken family is registered: loop variables that map
+        to a bare id expression (LoopIndexStmt after lower_ast). ndrange /
+        grouped-ndrange targets are alloca-backed and remain assignable, so
+        they must NOT be registered.
+        """
+        if self.loop_scopes:
+            self.loop_scopes[-1].loop_vars.add(name)
+
+    def check_assign_not_loop_var(self, name: str) -> None:
+        """Reject `name = ...` / `name op= ...` when name is an active runtime
+        loop variable.
+
+        Without this guard the assignment is lowered into
+        LocalStoreStmt(LoopIndexStmt, ...), which trips the dest-type assert in
+        statements.h (cryptic RuntimeError) or, on the augmented-assign path,
+        escapes as an uncaught C++ exception that aborts the whole process.
+        """
+        for scope in self.loop_scopes:
+            if name in scope.loop_vars:
+                raise QuadrantsSyntaxError(
+                    f"Cannot assign to loop variable '{name}' inside a runtime loop: "
+                    f"loop variables are immutable in compiled kernels. "
+                    f"Use a differently named temporary instead."
+                )
+
     def get_var_by_name(self, name: str) -> tuple[bool, Any, str | None]:
         for s in reversed(self.local_scopes):
             if name in s:
@@ -403,19 +491,26 @@ class ASTTransformerFuncContext:
         try:
             return False, getattr(builtins, name), None
         except AttributeError:
-            raise QuadrantsNameError(f'Name "{name}" is not defined')
+            if name in self.retired_block_scope_names:
+                raise QuadrantsNameError(
+                    f'Name "{name}" is not defined: it was first assigned inside a runtime '
+                    f"if branch / loop body, and those bindings are not visible after the "
+                    f"block closes. Predeclare it before the block (e.g. `{name} = 0`) instead."
+                ) from None
+            raise QuadrantsNameError(f'Name "{name}" is not defined') from None
 
-    def memoized_get_pos_info(self, node: ast.AST) -> str:
+    def memoized_get_formatted_location_with_source_context(self, node: ast.AST) -> str:
+        """Return the location, source lines, and caret markers, caching the result for each source span and node type."""
         key = (node.lineno, node.col_offset, node.end_lineno, node.end_col_offset, node.__class__.__name__)
         # self.func is persistent, whereas context is ephemeral
         cached = self.func.pos_info_cache.get(key)
         if cached is not None:
             return cached
-        msg = self._build_pos_info(node)
+        msg = self._get_formatted_location_with_source_context(node)
         self.func.pos_info_cache[key] = msg
         return msg
 
-    def _build_pos_info(self, node: ast.AST) -> str:
+    def _get_formatted_location_with_source_context(self, node: ast.AST) -> str:
         """
         Returns a formatted string: a source-location snippet for node, consisting of a location header, the relevant
         source line(s), and a caret (^) underline marking the exact columns the node spans — the same shape as a
@@ -468,7 +563,7 @@ class ASTTransformerFuncContext:
         return msg
 
 
-def get_decorator(ctx: ASTTransformerFuncContext, node) -> str:
+def get_decorator(ctx: FuncCompilePassContext, node) -> str:
     if not isinstance(node, ast.Call):
         return ""
     for wanted, name in [
@@ -482,37 +577,21 @@ def get_decorator(ctx: ASTTransformerFuncContext, node) -> str:
     return ""
 
 
-def maybe_lifted_primitive(ctx: ASTTransformerFuncContext, parent: Any, attr: str):
-    """Handle access to a primitive member that ``@qd.data_oriented(template_primitives=False)`` lifted into a
-    runtime scalar kernel arg (see ``predeclare_struct_primitives``).
-
-    Returns the arg-load ``Expr`` to substitute for the baked value in the enforcing pass; returns ``None`` when
-    the attribute is not a lifted primitive, or during the non-enforcing discovery pass (where the access is
-    instead recorded via ``mark_used`` and the caller falls back to baking the throw-away discovery-pass IR).
-
-    Raises ``QuadrantsSyntaxError`` if the lifted primitive is used inside ``qd.static(...)``: that context
-    requires a compile-time constant, which a runtime-lifted primitive is not. Under this flag there is no
-    per-attribute baked escape hatch, so a ``qd.static`` use is unambiguously a mistake and we surface it loudly
-    rather than silently baking a value that will not track mutations.
-    """
-    provenance = ctx.global_context.struct_primitive_provenance
-    if not provenance:
+def resolve_bound_member(func_ctx: FuncCompilePassContext, parent: Any, node: ast.Attribute) -> Any:
+    """Read a registered member and record its kernel input as used during discovery."""
+    binding = func_ctx.kernel_compile_context.current_pass.binding_by_member.get((id(parent), node.attr))
+    if binding is None:
+        if id(parent) in func_ctx.kernel_compile_context.current_pass.bound_dataclass_ids:
+            raise QuadrantsSyntaxError(f"Member {ast.unparse(node)!r} is absent from the declared dataclass fields")
         return None
-    key = (id(parent), attr)
-    entry = provenance.get(key)
-    if entry is None:
-        return None
-    if ctx.is_in_static_scope():
+
+    if binding.reject_in_static_scope and func_ctx.is_in_static_scope():
         raise QuadrantsSyntaxError(
-            f"'{attr}' is a primitive member of a @qd.data_oriented(template_primitives=False) object, so it is "
-            f"a runtime kernel argument and cannot be used inside qd.static(). Either remove qd.static(), or "
-            f"decorate the class @qd.data_oriented (the default, template_primitives=True) to bake '{attr}' as a "
-            f"compile-time constant."
+            f"{ast.unparse(node)!r} is a runtime kernel argument and cannot be used inside qd.static(). "
+            "Use Final[T] or qd.Template for dataclass constants, or template_primitives=True for data-oriented scalars."
         )
-    pruning = ctx.global_context.pruning
+    pruning = func_ctx.kernel_compile_context.pruning
     if not pruning.enforcing:
-        # Record under the kernel's func id (see ``predeclare_struct_primitives``) so the enforcing pass declares
-        # this primitive and the existing fastcache serialisation captures it.
-        pruning.mark_used(pruning.KERNEL_FUNC_ID, entry[0])
-        return None
-    return ctx.global_context.struct_primitive_to_expr.get(key)
+        # The kernel declares this input even when a @qd.func reads it.
+        pruning.mark_used(pruning.KERNEL_FUNC_ID, binding.name)
+    return binding.member_access_result

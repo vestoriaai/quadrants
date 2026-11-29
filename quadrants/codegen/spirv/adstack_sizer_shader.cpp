@@ -60,11 +60,14 @@ constexpr int kNodeOffIndicesCount = 8;
 constexpr int kNodeOffConstLo =
     10;  // `const_value` is i64: little-endian lo word then hi word consumed by `load_buf_i64`
 
-// Word offsets within a `AdStackSizeExprDeviceStackHeader` when viewed as `uint32_t[4]`. `entry_size_bytes`
-// at word 1 is unused by the SPIR-V shader (the running-offset math multiplies by 2 for float / 1 for int
-// in elements, not bytes, per the convention baked into `encode_adstack_size_expr_device_bytecode_for_spirv`);
-// omit the constant so `-Werror -Wunused-const-variable` stays clean.
+// Word offsets within a `AdStackSizeExprDeviceStackHeader` when viewed as `uint32_t[4]`.
+// `entry_size_bytes` at word 1 carries the per-entry FLOAT-HEAP SLOT WIDTH in f32 elems
+// (perf/spirv-vector + perf/metal-slotw): 1 for scalar slots; 4 for whole-tensor slots of width
+// <=4 (padded vec4); 4*ceil(n/4) for wider values (one vec4 granule per chunk). The running-offset
+// math multiplies by `2 * slot_width` for float / `1` for int in elements, not bytes, per the
+// convention baked into `encode_adstack_size_expr_device_bytecode_for_spirv`.
 constexpr int kStackOffRootNodeIdx = 0;
+constexpr int kStackOffEntrySlotWidth = 1;
 constexpr int kStackOffMaxSizeCompileTime = 2;
 constexpr int kStackOffHeapKind = 3;
 
@@ -968,6 +971,10 @@ std::vector<uint32_t> build_adstack_sizer_spirv(Arch arch, const DeviceCapabilit
   ir.store_variable(running_off_f_var, ir.uint_immediate_number(ir.u32_type(), 0));
   Value running_off_i_var = ir.alloca_variable(ir.u32_type());
   ir.store_variable(running_off_i_var, ir.uint_immediate_number(ir.u32_type(), 0));
+  // perf/spirv-vector: set when any float-heap slot is a vector slot; gates the final
+  // round-up of the float stride to a multiple of 4 (the vec4 heap view's row-base arithmetic).
+  Value any_vec_slot_var = ir.alloca_variable(ir.u32_type());
+  ir.store_variable(any_vec_slot_var, ir.uint_immediate_number(ir.u32_type(), 0));
   st.tree_start_var = ir.alloca_variable(ir.i32_type());
   ir.store_variable(st.tree_start_var, ir.int_immediate_number(ir.i32_type(), 0));
 
@@ -1055,11 +1062,41 @@ std::vector<uint32_t> build_adstack_sizer_spirv(Arch arch, const DeviceCapabilit
 
     ir.start_label(float_lbl);
     {
+      // perf/spirv-vector (+ perf/metal-slotw): whole-tensor float-heap slots occupy `slot_width`
+      // (4, or 4*ceil(n/4) for wide slots) f32 elems per entry
+      // and must be 4-elem aligned (the main kernel addresses them through a vec4 view whose >>2
+      // index is only exact on aligned addresses). Mirrors the codegen-side and host-fast-path
+      // align-then-advance rule exactly.
+      Value slot_width = load_buf_u32(
+          ir, bytecode_buf, ops_.add(sh_base_word, ir.uint_immediate_number(ir.u32_type(), kStackOffEntrySlotWidth)));
+      Value width_is_vec = ops_.gt(slot_width, ir.uint_immediate_number(ir.u32_type(), 1u));
+      Label align_lbl = ir.new_label();
+      Label no_align_lbl = ir.new_label();
+      Label align_merge = ir.new_label();
+      ir.make_inst(spv::OpSelectionMerge, align_merge, spv::SelectionControlMaskNone);
+      ir.make_inst(spv::OpBranchConditional, width_is_vec, align_lbl, no_align_lbl);
+      ir.start_label(align_lbl);
+      {
+        Value off_pre = ir.load_variable(running_off_f_var, ir.u32_type());
+        // off_rounded = (off + 3) & ~3u
+        Value off_plus3 = ops_.add(off_pre, ir.uint_immediate_number(ir.u32_type(), 3u));
+        Value off_aligned = ir.make_value(spv::OpBitwiseAnd, ir.u32_type(), off_plus3,
+                                          ir.uint_immediate_number(ir.u32_type(), 0xFFFFFFFCu));
+        ir.store_variable(running_off_f_var, off_aligned);
+        Value has_vec = ir.load_variable(any_vec_slot_var, ir.u32_type());
+        ir.store_variable(any_vec_slot_var, ir.uint_immediate_number(ir.u32_type(), 1u));
+        (void)has_vec;
+        ir.make_inst(spv::OpBranch, align_merge);
+      }
+      ir.start_label(no_align_lbl);
+      ir.make_inst(spv::OpBranch, align_merge);
+      ir.start_label(align_merge);
+
       Value off_now = ir.load_variable(running_off_f_var, ir.u32_type());
       store_buf_u32(ir, metadata_buf, slot_off_word, off_now);
       store_buf_u32(ir, metadata_buf, slot_max_word, max_size_u32);
-      // Float heap: primal + adjoint interleaved, so advance by 2 * max_size.
-      Value add = ops_.mul(ir.uint_immediate_number(ir.u32_type(), 2u), max_size_u32);
+      // Float heap: primal + adjoint interleaved, so advance by 2 * max_size * slot_width.
+      Value add = ops_.mul(ops_.mul(ir.uint_immediate_number(ir.u32_type(), 2u), max_size_u32), slot_width);
       ir.store_variable(running_off_f_var, ops_.add(off_now, add));
       ir.make_inst(spv::OpBranch, heap_merge);
     }
@@ -1104,6 +1141,29 @@ std::vector<uint32_t> build_adstack_sizer_spirv(Arch arch, const DeviceCapabilit
 
   // Finalise: write the running strides into metadata[0] / metadata[1].
   Value final_off_f = ir.load_variable(running_off_f_var, ir.u32_type());
+  {
+    // perf/spirv-vector: when any float-heap slot is a vector slot, round the float stride up to a
+    // multiple of 4 so every per-thread row base `row * stride` stays vec4-addressable.
+    Value has_vec = ir.load_variable(any_vec_slot_var, ir.u32_type());
+    Label rnd_lbl = ir.new_label();
+    Label no_rnd_lbl = ir.new_label();
+    Label rnd_merge = ir.new_label();
+    Value needs_round = ops_.ne(has_vec, ir.uint_immediate_number(ir.u32_type(), 0u));
+    ir.make_inst(spv::OpSelectionMerge, rnd_merge, spv::SelectionControlMaskNone);
+    ir.make_inst(spv::OpBranchConditional, needs_round, rnd_lbl, no_rnd_lbl);
+    ir.start_label(rnd_lbl);
+    {
+      Value plus3 = ops_.add(final_off_f, ir.uint_immediate_number(ir.u32_type(), 3u));
+      Value rounded = ir.make_value(spv::OpBitwiseAnd, ir.u32_type(), plus3,
+                                    ir.uint_immediate_number(ir.u32_type(), 0xFFFFFFFCu));
+      ir.store_variable(running_off_f_var, rounded);
+      ir.make_inst(spv::OpBranch, rnd_merge);
+    }
+    ir.start_label(no_rnd_lbl);
+    ir.make_inst(spv::OpBranch, rnd_merge);
+    ir.start_label(rnd_merge);
+    final_off_f = ir.load_variable(running_off_f_var, ir.u32_type());
+  }
   Value final_off_i = ir.load_variable(running_off_i_var, ir.u32_type());
   store_buf_u32(ir, metadata_buf, ir.uint_immediate_number(ir.u32_type(), 0), final_off_f);
   store_buf_u32(ir, metadata_buf, ir.uint_immediate_number(ir.u32_type(), 1), final_off_i);

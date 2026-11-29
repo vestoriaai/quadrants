@@ -7,8 +7,13 @@
 #include "quadrants/rhi/arch.h"
 #include "quadrants/rhi/device.h"
 #include "quadrants/ir/mesh.h"
+// kin-tn-recover: vector_adstack_slot_enabled consults the per-kernel tn-native
+// gate below. Header-only, no link deps (same contract as its codegen consumers).
+#include "quadrants/util/vec_selective.h"
 
 #include <optional>
+#include <cstdlib>
+#include <string>
 
 namespace quadrants::lang {
 
@@ -990,6 +995,14 @@ class RangeForStmt : public Stmt {
   // runtime can reconstruct nested graph_do_while loops. See graph_do_while docs.
   int graph_do_while_level_id{-1};
   std::string loop_name;
+  // Reverse-twin lineage (kin-tn-recover path ①): set by `MakeAdjoint::visit(RangeForStmt)` on the reversed clone
+  // at creation time, pointing at the FORWARD loop it was cloned from. Survives later rewrites of either loop's
+  // `begin`/`end` operands (notably `BackupSSA::generic_visit` spilling a reverse twin's stack-backed bounds into
+  // fresh dominating loads), where the historical begin/end pointer-identity twin test breaks and remat chain clones
+  // abort into the stale single-slot spill fallback. Not an operand, not serialized (consumed within the same
+  // autodiff pipeline by `RecomputableChainCloner::reverse_twin_loop_index` and the adjoint-slot-home twin search).
+  // Null on forward loops and on loops flipped in place by `reverse_outer_loops` (identity matching still applies).
+  RangeForStmt *reverse_twin_source{nullptr};
 
   RangeForStmt(Stmt *begin,
                Stmt *end,
@@ -1459,6 +1472,20 @@ class OffloadedStmt : public Stmt {
     return has_body();
   }
 
+  // CPU block-tier ("virtual block") classification: true when the task body contains a shared
+  // alloca (a `qd.simt.block.SharedArray`) or a CPU block barrier / fence internal call
+  // (`cpu_block_barrier` / `cpu_block_mem_fence`). Such tasks must keep their user-level
+  // [begin, end) range and `block_dim` on the CPU (so `make_cpu_multithreaded_range_for` skips
+  // them) and are dispatched through `cpu_block_parallel_for` by codegen_cpu.cpp. Walks the
+  // body recursively; compile-time cost only.
+  bool uses_block_tier_ops() const;
+
+  // True when the task body contains a `RandStmt`. On the CPU backend a block-tier task must
+  // not draw random numbers: rand states are indexed by `RuntimeContext::cpu_thread_id`, which
+  // block-tier virtual threads set to their (up to block_dim-1) virtual thread index, so a
+  // draw would index past the state array. Checked (and loudly rejected) by codegen_cpu.cpp.
+  bool uses_rand_stmt() const;
+
   std::unique_ptr<Stmt> clone() const override;
 
   void all_blocks_accept(IRVisitor *visitor, bool skip_mesh_prologue = false);
@@ -1686,6 +1713,103 @@ class InternalFuncStmt : public Stmt {
 };
 
 /**
+ * Vector adstack (perf/vector-adstack A1): when QD_VECTOR_ADSTACK=1 (requires
+ * QD_SCALARIZE_VEC_EXEMPT=1), an adstack whose element dtype is a 1-D
+ * Tensor[3|4] x f32 keeps its whole-tensor slot through scalarize, and CPU LLVM
+ * codegen types that slot as the CPU-10 pow2-padded vector (<4 x float> for
+ * n=3). The padded LLVM store is 16 bytes wide, so the runtime slot layout
+ * (entry = primal + adjoint, stride = 2 * element size, memset on push, runtime
+ * helper `stack_push/stack_top_primal` pointer math) must size the element by
+ * the LLVM type, not by `data_type_size` (12 for f32[3]) - otherwise the 16B
+ * vector store overruns the 12B primal slot into the adjoint slice. Every
+ * layout consumer (codegen slot math, pre-scan per-thread stride, host-side
+ * `AdStackAllocaInfo::entry_size_bytes`, runtime helpers) derives from
+ * `element_size_in_bytes()` below, so this is the single point of truth.
+ * Mirrors the shape predicate in transforms/scalarize.cpp
+ * (`is_vector_adstack_dtype`) and the typing predicate in
+ * codegen/codegen_utils.h (`codegen_vec_exempt_value_type`). Arch-portable
+ * since perf/metal-slotw: the SPIR-V/Metal path carries widths up to 16 as
+ * chunked values over ceil(n/4) vec4-granule heap slots (CPU pow2-pads the
+ * same widths into <8>/<16> LLVM vectors); widths beyond 16 abort SPIR-V
+ * codegen loudly.
+ */
+inline bool vector_adstack_slot_enabled() {
+  // kin-tn-recover (§一百五十六): a tn-native (QD_TN_NATIVE-listed) reverse
+  // compile arms the slot machinery per kernel, mirroring scalarize's
+  // `vector_adstack_enabled` tn arm. The nested-loop-state stack prep creates
+  // tensor-dt adstacks on those kernels; without this arm scalarize keeps
+  // them whole while this predicate stays false and SPIR-V codegen errors on
+  // the Tensor dtype. ScopedKernelGate IS live at codegen time
+  // (codegen/spirv/kernel_compiler.cpp constructs it around the compile), so
+  // the per-call consult below sees the same kernel scope scalarize saw.
+  const bool tn_armed = vecsel::tn_native_for_current_kernel();
+  static const bool enabled = [] {
+    const char *env_ad = std::getenv("QD_VECTOR_ADSTACK");
+    const char *env_v1 = std::getenv("QD_SCALARIZE_VEC_EXEMPT");
+    // P2b LSE-3 (§一百二十八): QD_ADSTACK_LSE3 arms the SAME slot machinery for
+    // 1-D Tensor[3|4] x f32 tensor adstacks kept whole by scalarize's
+    // `is_lse3_adstack_dtype` (transforms/scalarize.cpp) - the xquat width-4
+    // fleet + the vec3 triple-cluster fleet of _kinematics_tree reverse. It
+    // does NOT arm the exempt-arithmetic keep-whole family (is_exempt_vec_type
+    // still requires QD_SCALARIZE_VEC_EXEMPT): with LSE3 alone, split tensor
+    // arithmetic crosses stack boundaries through MatrixInit reassembly and
+    // A42 parking, and the tensor-dt adstacks that reach codegen are exactly
+    // the kept-whole width-[3,4] slots this predicate must size/type as padded
+    // vector slots (inside the [3, MAXW] window).
+    const char *env_lse3 = std::getenv("QD_ADSTACK_LSE3");
+    const bool vec_pair = env_ad != nullptr && std::string(env_ad) == "1" && env_v1 != nullptr &&
+                          std::string(env_v1) == "1";
+    const bool lse3 = env_lse3 != nullptr && std::string(env_lse3) == "1";
+    return vec_pair || lse3;
+  }();
+  return enabled || tn_armed;
+}
+
+inline bool is_vector_adstack_slot_dtype(const DataType &dt) {
+  if (!vector_adstack_slot_enabled())
+    return false;
+  auto p = dt.ptr_removed();
+  if (!p->is<TensorType>())
+    return false;
+  auto *tensor = p->cast<TensorType>();
+  if (tensor->get_shape().size() != 1)
+    return false;
+  // Exempt-window widening (perf/exempt-widen): inclusive [3, MAXW] instead
+  // of the enumerated {3, 4}; QD_VEC_EXEMPT_MAXW (default 4 - bit-compatible
+  // with the historical window on every arch; 10 admits the f32[6|10]
+  // spatial-vector shapes on CPU arms, see transforms/scalarize.cpp
+  // `exempt_window_max_width`) is the lever for wider rows.
+  // `adstack_element_llvm_bytes` below pow2-pads any width, matching
+  // llvm_context's CPU-10 vector typing, so slot layout stays consistent.
+  static const int max_w = [] {
+    const char *env = std::getenv("QD_VEC_EXEMPT_MAXW");
+    if (env == nullptr)
+      return 4;
+    int v = std::atoi(env);
+    return v >= 3 ? v : 4;
+  }();
+  const int n = tensor->get_num_elements();
+  if (n < 3 || n > max_w)
+    return false;
+  return tensor->get_element_type() == PrimitiveType::f32;
+}
+
+// LLVM slot width for an adstack element: `data_type_size` except the
+// vector-adstack class, which pads n=3 up to the pow2 vector lane count
+// (4 * 4B = 16B; n=4 is 16B naturally).
+inline std::size_t adstack_element_llvm_bytes(const DataType &dt) {
+  const std::size_t raw = data_type_size(dt);
+  if (!is_vector_adstack_slot_dtype(dt))
+    return raw;
+  auto *tensor = dt.ptr_removed()->cast<TensorType>();
+  unsigned n = (unsigned)tensor->get_num_elements();
+  unsigned pow2 = 1;
+  while (pow2 < n)
+    pow2 <<= 1;
+  return pow2 * data_type_size(tensor->get_element_type());
+}
+
+/**
  * A local AD-stack.
  */
 class AdStackAllocaStmt : public Stmt {
@@ -1706,7 +1830,10 @@ class AdStackAllocaStmt : public Stmt {
   }
 
   std::size_t element_size_in_bytes() const {
-    return data_type_size(ret_type);
+    // Vector adstack (perf/vector-adstack A1): the LLVM store width (padded
+    // vector), not the raw data_type_size, so slot stride / memset / runtime
+    // pointer math all match the codegen-typed slot.
+    return adstack_element_llvm_bytes(ret_type);
   }
 
   std::size_t entry_size_in_bytes() const {

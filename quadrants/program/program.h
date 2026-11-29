@@ -120,6 +120,10 @@ class QD_DLL_EXPORT Program {
 
   StreamSemaphore flush();
 
+  void buffer_copy(DevicePtr dst, DevicePtr src, size_t size) {
+    program_impl_->buffer_copy(dst, src, size);
+  }
+
   /**
    * Materializes the runtime.
    */
@@ -145,6 +149,22 @@ class QD_DLL_EXPORT Program {
                                const Kernel &kernel_def);
 
   void launch_kernel(const CompiledKernelData &compiled_kernel_data, LaunchContextBuilder &ctx);
+  // [R5c] Batch-replay fast path: same dispatch as launch_kernel but skips the
+  // per-launch diagnose snapshot and adstack overflow poll. The overflow poll runs
+  // ONCE per batch (caller); the diagnose snapshot reflects the FIRST launch of the
+  // batch (error-message granularity tradeoff for QD_PLAN replay, documented in
+  // export_lang.cpp). Overflow correctness is unchanged: SPIR-V backends still poll
+  // at synchronize(); LLVM polls at the batch-end call below.
+  void launch_kernel_in_batch(const CompiledKernelData &compiled_kernel_data, LaunchContextBuilder &ctx);
+
+  // [P3③ QD_LAUNCH_REPLAY_FAST] >0 while a `launch_kernel_batch` replay entry is on
+  // the call stack. The gfx replay-launch fast path engages ONLY under this marker:
+  // the batch entry is reachable exclusively from recorded-plan replay executors
+  // (QD_PLAN / QD_PLAN_AD pair ops), so eager and lane launches keep the byte-exact
+  // full launch path regardless of the env gate.
+  int batch_replay_depth() const {
+    return batch_replay_depth_;
+  }
 
   std::size_t get_graph_cache_size() {
     return program_impl_->get_kernel_launcher().get_graph_cache_size();
@@ -304,15 +324,30 @@ class QD_DLL_EXPORT Program {
   }
 
   // TODO: do we still need result_buffer?
-  DeviceAllocation allocate_memory_on_device(std::size_t alloc_size, uint64 *result_buffer) {
-    return program_impl_->allocate_memory_on_device(alloc_size, result_buffer);
+  DeviceAllocation allocate_memory_on_device(std::size_t alloc_size,
+                                             uint64 *result_buffer,
+                                             bool host_visible = false) {
+    return program_impl_->allocate_memory_on_device(alloc_size, result_buffer, host_visible);
   }
+
+  // R5: copies the ndarray's whole backing buffer to/from a host pointer
+  // (numpy side). Requires the ndarray to have been created with
+  // host_visible=true; the gfx backends map that to host-mappable storage
+  // (Metal MTLStorageModeShared), so the bridge-kernel copy is unnecessary:
+  // drain the stream, then map + memcpy. Ordering: the drain guarantees
+  // pending kernel writes are visible before the host read (to_host), and
+  // host writes complete before any subsequently enqueued kernel runs
+  // (from_host) -- the same visibility contract the ext-arr mirror path
+  // already relies on.
+  void ndarray_copy_to_host(const Ndarray *ndarray, void *dst, std::size_t dst_bytes);
+  void ndarray_copy_from_host(Ndarray *ndarray, const void *src, std::size_t src_bytes);
 
   Ndarray *create_ndarray(const DataType type,
                           const std::vector<int> &shape,
                           ExternalArrayLayout layout = ExternalArrayLayout::kNull,
                           bool zero_fill = false,
-                          const DebugInfo &dbg_info = DebugInfo());
+                          const DebugInfo &dbg_info = DebugInfo(),
+                          bool host_visible = false);
 
   std::string get_kernel_return_data_layout() {
     return program_impl_->get_kernel_return_data_layout();
@@ -330,6 +365,15 @@ class QD_DLL_EXPORT Program {
   intptr_t get_ndarray_data_ptr_as_int(const Ndarray *ndarray);
 
   void fill_ndarray_fast_u32(Ndarray *ndarray, uint32_t val);
+
+  // [ad-batch-clear] Zero-fill a batch of ndarrays with one submission. On the gfx
+  // backends all fills are encoded into a single command list and submitted once
+  // (async, same-stream ordering), replacing N per-array `fill_ndarray` kernel
+  // launches with one round trip; on the LLVM backends it loops the memset fast
+  // path. Written bytes are identical to per-array `.fill(0)` (float/int zero is
+  // all-zero bits either way). Used by `ad.clear_all_gradients`'s ndarray-grad
+  // wipe (QD_AD_BATCH_CLEAR gate).
+  void zero_fill_ndarray_batch(const std::vector<Ndarray *> &ndarrays);
 
   Identifier get_next_global_id(const std::string &name = "") {
     return Identifier(global_id_counter_++, name);
@@ -401,6 +445,7 @@ class QD_DLL_EXPORT Program {
   static std::atomic<int> num_instances_;
   bool finalized_{false};
   size_t num_offloaded_tasks_on_last_call_{0};
+  int batch_replay_depth_{0};
 
   // TODO: Move ndarrays_ to be managed by runtime
   std::unordered_map<void *, std::unique_ptr<Ndarray>> ndarrays_;

@@ -2,11 +2,13 @@
 # Reason: torch.zeros_like is public torch API, but pyright 1.1.409+ flags
 # it as private because torch's stubs don't re-export it via __all__.
 import ast
+import contextlib
 import inspect
 import math
 import os
 import sys
 import textwrap
+import threading
 import types
 import typing
 import warnings
@@ -33,16 +35,16 @@ from quadrants._lib import core as _qd_core
 from quadrants._lib.core.quadrants_python import KernelLaunchContext
 from quadrants._tensor_wrapper import _TENSOR_WRAPPER_TYPES
 from quadrants._tensor_wrapper import Tensor as _TensorClass
-from quadrants.lang import _kernel_impl_dataclass, impl
-from quadrants.lang._dataclass_util import create_flat_name
-from quadrants.lang._final_dataclass_fields import (
+from quadrants.lang import impl
+from quadrants.lang._final.final_dataclass_fields import (
     final_field_names,
     subtree_has_final_fields,
 )
+from quadrants.lang._name_utils import create_flat_name
 from quadrants.lang._ndarray import Ndarray
 from quadrants.lang._signature import get_func_signature
 from quadrants.lang._wrap_inspect import get_source_info_and_src
-from quadrants.lang.ast import ASTTransformerFuncContext
+from quadrants.lang.ast import FuncCompilePassContext
 from quadrants.lang.buffer_view import BufferView as BufferViewInstance
 from quadrants.lang.exception import (
     QuadrantsRuntimeError,
@@ -62,13 +64,11 @@ from quadrants.types import (
 )
 
 from ._exceptions import raise_exception
-from .ast.ast_transformer_utils import ASTTransformerGlobalContext
+from .ast.ast_transformer_utils import KernelCompileContext
 
 if TYPE_CHECKING:
     from quadrants._lib.core.quadrants_python import ASTBuilder
 
-    from ._pruning import Pruning
-    from .kernel import Kernel
 from quadrants.types.enums import Layout
 from quadrants.types.utils import is_signed
 
@@ -76,10 +76,10 @@ from quadrants.types.utils import is_signed
 # scope to avoid per-call alloc.
 _TENSOR_T_NDARRAY_LAUNCH_ANNOTATION = ndarray_type.NdarrayType()
 
+from ._kernel_specialization_mapper import KernelSpecializationMapper
+from ._kernel_specialization_mapper_hotpath import _is_external_array
 from ._kernel_types import KernelBatchedArgType
 from ._optional_annotation import split_optional
-from ._template_mapper import TemplateMapper
-from ._template_mapper_hotpath import _is_external_array
 
 MAX_ARG_NUM = 512
 
@@ -125,8 +125,8 @@ def _get_frozen_dc_plan(
     key = (id(used_params), struct_cls, basename)
     entry = _frozen_dc_plans.get(key)
     # Guard against id() reuse: after the original set is garbage-collected, a new set can be allocated at the same
-    # address. mimalloc (default in CPython 3.13+) makes this significantly more likely. Validate with an identity
-    # check so a stale plan from a different kernel specialization is never returned.
+    # address. mimalloc (default in CPython 3.13+) makes this significantly more likely. Validate with an identity check
+    # so a stale plan from a different kernel specialization is never returned.
     if entry is not None and entry[0] is used_params:
         return entry[1]
     # ``Final[T]`` fields are baked constants with no runtime arg slot, so exclude them from the plan to keep the arg
@@ -168,10 +168,11 @@ def _get_frozen_dc_unwrapped(v: Any, struct_cls: type, fields_dict: dict) -> dic
     that makes two ancestors compare/hash equal cannot serve the wrong view.
 
     A ``Final``-bearing subtree is exempt from the cache (and from the ``_qd_all_field`` shortcut): like the
-    spec-key/offline-repr/mapper caches it must re-read every launch so ``Final``-value validation re-runs, and an
-    ``unsafe_hash=True`` instance may also mutate an *ordinary* field between launches - a stale cache would keep
-    sending the first-launch value. (Such a config always has a non-``Field`` scalar leaf, so ``_qd_all_field`` would
-    be ``False`` anyway; leaving it unset defaults to ``False``, i.e. the full ``_recursive_set_args`` path.)
+    specialization signature/offline-repr/mapper caches it must re-read every launch so ``Final``-value validation
+    re-runs, and an ``unsafe_hash=True`` instance may also mutate an *ordinary* field between launches - a stale cache
+    would keep sending the first-launch value. (Such a config always has a non-``Field`` scalar leaf, so
+    ``_qd_all_field`` would be ``False`` anyway; leaving it unset defaults to ``False``, i.e. the full
+    ``_recursive_set_args`` path.)
 
     The Final gate uses the annotated ``struct_cls``, not ``type(v)``: only the base's fields reach the kernel, so a
     subclass's application-only ``Final`` field (e.g. an unbakeable ``Final[list]``) must be ignored, not validated.
@@ -209,6 +210,60 @@ def _get_frozen_dc_unwrapped(v: Any, struct_cls: type, fields_dict: dict) -> dic
     return unwrapped
 
 
+
+# A46 (ledger): @qd.func has no recursion support. Without a guard, a directly
+# or indirectly recursive func is re-inlined without bound and the frontend
+# materializes IR until the process is OOM-killed with zero diagnostics
+# (trivial repro: 2.76GB RSS in 25s). Thread-local so parallel kernel
+# compiles stay independent.
+_inline_tls = threading.local()
+
+
+# A46 semantics upgrade (2026-10-24, A58 ledger followup): static-terminated
+# template recursion (`if qd.static(x): ... bar(x // 2)`) is a legal idiom —
+# the tracer evaluates the static condition at trace time and the recursion
+# bottoms out at the static else-branch. The original depth-2 guard rejected
+# it outright. Instead, bound the recursion DEPTH: each level inlines once, so
+# a runaway runtime-value recursion now fails fast at the cap with bounded IR
+# (no OOM), while legal static idioms (depth <= cap) pass. Python's own
+# recursion limit additionally bounds the tracer frames.
+_INLINE_CYCLE_MAX_DEPTH = 128
+
+
+@contextlib.contextmanager
+def inline_cycle_guard(func):
+  stack = getattr(_inline_tls, "stack", None)
+  if stack is None:
+    stack = []
+    _inline_tls.stack = stack
+  repeats = 0
+  for f, name in stack:
+    if f is func:
+      repeats += 1
+  from quadrants.lang.ast.ast_transformer_utils import in_any_static_scope
+  if repeats >= 1 and not in_any_static_scope():
+    # Runtime-value recursion: every level materializes inlined IR with no
+    # compile-time termination — the original A46 OOM case. Fail at depth 2.
+    chain = " <- ".join(n for _, n in stack[-8:])
+    raise QuadrantsSyntaxError(
+        f"Recursive @qd.func call detected (inline cycle): ... <- {chain} <- "
+        f"{func.__qualname__}. Runtime-value recursion is not supported; "
+        "restructure with an explicit loop, or guard every recursive call "
+        "behind a qd.static condition (compile-time recursion).")
+  if repeats >= _INLINE_CYCLE_MAX_DEPTH:
+    chain = " <- ".join(n for _, n in stack[-8:])
+    raise QuadrantsSyntaxError(
+        f"Recursive @qd.func call exceeded inline depth "
+        f"{_INLINE_CYCLE_MAX_DEPTH} (inline cycle): ... <- {chain} <- "
+        f"{func.__qualname__}. Runtime-value recursion is not supported; for "
+        "compile-time recursion, make sure every recursive call is guarded by "
+        "a qd.static condition that terminates within the depth cap.")
+  stack.append((func, func.__qualname__))
+  try:
+    yield
+  finally:
+    stack.pop()
+
 class FuncBase:
     """
     Base class for Kernels and Funcs
@@ -225,15 +280,15 @@ class FuncBase:
         self.is_classkernel = is_classkernel
         self.is_classfunc = is_classfunc
         self.arg_metas: list[ArgMetadata] = []
-        self.arg_metas_expanded: list[ArgMetadata] = []
         self.orig_arguments: list[ArgMetadata] = []
         self.return_type = None
-        # Shared by every AST transform of this function; see ASTTransformerFuncContext.memoized_get_pos_info.
+        # Shared by every AST transform of this function; see
+        # FuncCompilePassContext.memoized_get_formatted_location_with_source_context.
         self.pos_info_cache: dict[tuple, str] = {}
 
         self.check_parameter_annotations()
 
-        self.mapper = TemplateMapper(self.arg_metas, self.template_slot_locations)
+        self.mapper = KernelSpecializationMapper(self.arg_metas, self.template_slot_locations)
 
     def check_parameter_annotations(self) -> None:
         """
@@ -345,51 +400,23 @@ class FuncBase:
         template_slot_locations: list[int],
         argument_metas: list[ArgMetadata],
         global_vars: dict[str, Any],
-        fn: Callable,
         py_args: tuple[Any, ...],
     ):
-        """
-        Inject template parameters into globals
-
-        Globals are being abused to store the python objects associated
-        with templates. We continue this approach, and in addition this function
-        handles injecting expanded python variables from dataclasses.
-        """
+        """Expose template argument objects to the compiler."""
         for i in template_slot_locations:
             template_var_name = argument_metas[i].name
             global_vars[template_var_name] = py_args[i]
-        parameters = get_func_signature(fn).parameters
-        for i, (parameter_name, parameter) in enumerate(parameters.items()):
-            anno = parameter.annotation
-            if is_dataclass(anno):
-                _kernel_impl_dataclass.populate_global_vars_from_dataclass(
-                    parameter_name,
-                    anno,
-                    py_args[i],
-                    global_vars=global_vars,
-                )
-            elif (anno is template or isinstance(anno, template) or anno is _TensorClass) and is_dataclass(py_args[i]):
-                _kernel_impl_dataclass.populate_global_vars_from_dataclass(
-                    parameter_name,
-                    type(py_args[i]),
-                    py_args[i],
-                    global_vars=global_vars,
-                    populate_all_fields=True,
-                )
 
     def get_tree_and_ctx(
         self,
         py_args: tuple[Any, ...],
         template_slot_locations=(),
         is_kernel: bool = True,
-        arg_features=None,
+        arg_spec_sigs=None,
         ast_builder: "ASTBuilder | None" = None,
         is_real_function: bool = False,
-        current_kernel: "Kernel | None" = None,  # has value when called from Kernel.materialize
-        pruning: "Pruning | None" = None,  # has value when called from Kernel.materialize
-        currently_compiling_materialize_key=None,  # has value when called from Kernel.materialize
-        pass_idx: int | None = None,  # has value when called from Kernel.materialize
-    ) -> tuple[ast.Module, ASTTransformerFuncContext]:
+        kernel_compile_context: KernelCompileContext | None = None,
+    ) -> tuple[ast.Module, FuncCompilePassContext]:
         function_source_info, src = get_source_info_and_src(self.func)
         src = [textwrap.fill(line, tabsize=4, width=9999) for line in src]
         tree = ast.parse(textwrap.dedent("\n".join(src)))
@@ -399,23 +426,12 @@ class FuncBase:
 
         runtime = impl.get_runtime()
 
-        if current_kernel is not None:  # Kernel
-            assert pruning is not None
-            assert pass_idx is not None
+        if kernel_compile_context is None:
+            kernel_compile_context = runtime._current_kernel_compile_context
+            assert kernel_compile_context is not None
+        current_kernel = kernel_compile_context.current_kernel
+        if is_kernel:
             current_kernel.kernel_function_info = function_source_info
-            global_context = ASTTransformerGlobalContext(
-                pass_idx=pass_idx,
-                current_kernel=current_kernel,
-                pruning=pruning,
-                currently_compiling_materialize_key=currently_compiling_materialize_key,
-            )
-        else:  # Func
-            global_context = runtime._current_global_context
-            assert global_context is not None
-            current_kernel = global_context.current_kernel
-
-        assert current_kernel is not None
-        assert global_context is not None
         current_kernel.visited_functions.add(function_source_info)
 
         autodiff_mode = current_kernel.autodiff_mode
@@ -442,19 +458,18 @@ class FuncBase:
                 template_slot_locations=self.template_slot_locations,
                 argument_metas=self.arg_metas,
                 global_vars=template_vars,
-                fn=self.func,
                 py_args=py_args,
             )
 
         raise_on_templated_floats = impl.current_cfg().raise_on_templated_floats
 
-        ctx = ASTTransformerFuncContext(
-            global_context=global_context,  # type: ignore[arg-type]
+        ctx = FuncCompilePassContext(
+            kernel_compile_context=kernel_compile_context,  # type: ignore[arg-type]
             template_slot_locations=template_slot_locations,
             is_kernel=is_kernel,
             is_pure=is_pure,
             func=self,  # type: ignore[arg-type]
-            arg_features=arg_features,
+            arg_spec_sigs=arg_spec_sigs,
             global_vars=global_vars,
             template_vars=template_vars,
             py_args=py_args,
@@ -473,71 +488,34 @@ class FuncBase:
             # mode diagnostic at `ASTTransformer.build_For` only fires when the loop is written directly in the
             # kernel, and routing the same loop through a `@qd.func` would silently emit a wrong adjoint. Kernels
             # start at the top of the call stack so they always begin at depth 0.
-            ctx.loop_depth = global_context.caller_loop_depth
+            ctx.loop_depth = kernel_compile_context.current_pass.caller_loop_depth
             # Likewise inherit whether the caller chain was already inside non-static control flow, so a
             # `requires_top_level=True` func called at this func's top level is still rejected when this func was
             # itself invoked from a runtime for / if / while. Kernels always begin False.
-            ctx.inherited_non_static_control_flow = global_context.caller_in_non_static_control_flow
+            ctx.inherited_non_static_control_flow = (
+                kernel_compile_context.current_pass.caller_in_non_static_control_flow
+            )
         return tree, ctx
 
     def fuse_args(
         self,
-        global_context: ASTTransformerGlobalContext | None,
+        kernel_compile_context: KernelCompileContext | None,
         is_pyfunc: bool,
         is_func: bool,
         py_args: tuple[Any, ...],
         kwargs,
     ) -> tuple[Any, ...]:
-        """
-        - for functions, expand dataclass arg_metas
-        - fuse incoming args and kwargs into a single list of args
-
-        The output of this function is arguments which are:
-        - a sequence (not a dict)
-        - fused args + kwargs
-        - in the exact same order as self.arg_metas_expanded
-            - and with the exact same number of elements
-
-        Quadrants doesn't allow defaults, so we don't need to consider default options here,
-        but if we did, we'd still have output exactly matching the order and size of
-        self.arg_metas_expanded, just with some of the values coming from defaults.
-
-        for kernels, global_context is None. We aren't compiling yet. This is only called once
-        per launch, but it is called every launch, even if we already compiled.
-
-        For funcs, this is only called during compilation, once per pass.
-
-        For kernels, the args are NOT expanded at this point, and pruning changes nothing.
-
-        For funcs, the args are expanded at the start of this function
-        - first pass, no pruning
-        - second pass - with enforcing on - the expanded parameters are pruned
-        """
-        if is_func and not is_pyfunc:
-            assert global_context is not None
-            current_kernel = global_context.current_kernel
-            assert current_kernel is not None
-            pruning = global_context.pruning
-            used_by_dataclass_parameters_enforcing = None
-            if pruning.enforcing:
-                used_by_dataclass_parameters_enforcing = global_context.pruning.used_vars_by_func_id[self.func_id]
-            self.arg_metas_expanded = _kernel_impl_dataclass.expand_func_arguments(
-                used_by_dataclass_parameters_enforcing,
-                self.arg_metas,
-            )
-        else:
-            self.arg_metas_expanded = list(self.arg_metas)
-
+        """Combine positional arguments, keyword arguments, and defaults in parameter order."""
         num_args = len(py_args)
-        num_arg_metas = len(self.arg_metas_expanded)
+        num_arg_metas = len(self.arg_metas)
         if num_args > num_arg_metas:
             arg_str = ", ".join(map(str, py_args))
-            expected_str = ", ".join(f"{arg.name} : {arg.annotation}" for arg in self.arg_metas_expanded)
+            expected_str = ", ".join(f"{arg.name} : {arg.annotation}" for arg in self.arg_metas)
             msg_l = []
             msg_l.append(f"Too many arguments. Expected ({expected_str}), got ({arg_str}).")
             for i in range(num_args):
                 if i < num_arg_metas:
-                    msg_l.append(f" - {i} arg meta: {self.arg_metas_expanded[i].name} arg type: {type(py_args[i])}")
+                    msg_l.append(f" - {i} arg meta: {self.arg_metas[i].name} arg type: {type(py_args[i])}")
                 else:
                     msg_l.append(f" - {i} arg meta: <out of arg metas> arg type: {type(py_args[i])}")
             msg_l.append(f"In function: {self.func}")
@@ -547,12 +525,12 @@ class FuncBase:
         if not (kwargs or num_arg_metas > num_args):
             return py_args
 
-        fused_py_args: list[Any] = [*py_args, *[arg_meta.default for arg_meta in self.arg_metas_expanded[num_args:]]]
+        fused_py_args: list[Any] = [*py_args, *[arg_meta.default for arg_meta in self.arg_metas[num_args:]]]
         errors_l: list[str] = []
         if kwargs:
             num_invalid_kwargs_args = len(kwargs)
             for i in range(num_args, num_arg_metas):
-                arg_meta = self.arg_metas_expanded[i]
+                arg_meta = self.arg_metas[i]
                 py_arg = kwargs.get(arg_meta.name, _ARG_EMPTY)
                 if py_arg is not _ARG_EMPTY:
                     fused_py_args[i] = py_arg
@@ -562,7 +540,7 @@ class FuncBase:
                     continue
             if num_invalid_kwargs_args:
                 for key, py_arg in kwargs.items():
-                    for i, arg_meta in enumerate(self.arg_metas_expanded):
+                    for i, arg_meta in enumerate(self.arg_metas):
                         if key == arg_meta.name:
                             if i < num_args:
                                 errors_l.append(f"Multiple values for argument '{key}'.")
@@ -572,7 +550,7 @@ class FuncBase:
         else:
             for i in range(num_args, num_arg_metas):
                 if fused_py_args[i] is _ARG_EMPTY:
-                    arg_meta = self.arg_metas_expanded[i]
+                    arg_meta = self.arg_metas[i]
                     errors_l.append(f"Missing argument '{arg_meta.name}'.")
                     continue
 
@@ -648,7 +626,7 @@ class FuncBase:
         # it does **not** walk into struct args. When the recursion below descends into a ``@qd.data_oriented`` (or
         # plain dataclass) struct field whose value is a wrapper, we land here with ``needed_arg_type`` set to whatever
         # annotation the struct declared on the field (e.g. ``NdarrayType``) and ``v`` set to a ``Tensor`` instance.
-        # Unwrap defensively so the rest of the function sees the bare impl, matching what callers expect post-stork-19.
+        # Unwrap defensively so the rest of the function sees the bare impl, matching what callers expect.
         # Idempotent for top-level args (already unwrapped).
         #
         # PERF-CRITICAL: The _any_tensor_constructed guard makes this check zero-cost when no qd.Tensor has been

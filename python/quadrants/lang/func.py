@@ -5,7 +5,8 @@ from quadrants._lib.core.quadrants_python import (
     Function as FunctionCxx,
 )
 from quadrants._lib.core.quadrants_python import FunctionKey
-from quadrants.lang import _kernel_impl_dataclass, impl, ops
+from quadrants.lang import impl, ops
+from quadrants.lang._func_base import inline_cycle_guard
 from quadrants.lang.any_array import AnyArray
 from quadrants.lang.ast import (
     transform_tree,
@@ -19,6 +20,7 @@ from quadrants.lang.expr import Expr
 from quadrants.lang.matrix import MatrixType
 from quadrants.lang.struct import StructType
 from quadrants.types import (
+    Template,
     ndarray_type,
     primitive_types,
     template,
@@ -34,7 +36,7 @@ _NONE = AutodiffMode.NONE
 class Func(FuncBase):
     function_counter = 1  # MUST start from >= 1, because 0 means "kernel".
 
-    def __init__(self, _func: Callable, _classfunc=False, _pyfunc=False, is_real_function=False) -> None:
+    def __init__(self, _func: Callable, _classfunc=False, _pyfunc=False, is_real_function=False, early_return=False) -> None:
         super().__init__(
             func=_func,
             is_classfunc=_classfunc,
@@ -48,17 +50,22 @@ class Func(FuncBase):
         self.classfunc = _classfunc
         self.pyfunc = _pyfunc
         self.is_real_function = is_real_function
+        # Opt-in flag set by `@qd.func(early_return=True)`: rewrite early `return`s into single-exit form
+        # before the regular AST walk (see EarlyReturnTransformer). Mirrors Kernel.use_early_return.
+        self.early_return = early_return
         self.cxx_function_by_id: dict[int, FunctionCxx] = {}
         self.has_print = False
 
     def __call__(self: "Func", *py_args, **kwargs) -> Any:
         runtime = impl.get_runtime()
-        if impl.is_python_backend():
-            return self.func(*py_args, **kwargs)
-        global_context = runtime._current_global_context
-        current_kernel = global_context.current_kernel if global_context is not None else None
+        kernel_compile_context = runtime._current_kernel_compile_context
+        current_kernel = kernel_compile_context.current_kernel if kernel_compile_context is not None else None
         py_args = self.fuse_args(
-            is_func=True, is_pyfunc=self.pyfunc, py_args=py_args, kwargs=kwargs, global_context=global_context  # type: ignore[arg-type]
+            is_func=True,
+            is_pyfunc=self.pyfunc,
+            py_args=py_args,
+            kwargs=kwargs,
+            kernel_compile_context=kernel_compile_context,  # type: ignore[arg-type]
         )
 
         if not impl.inside_kernel():
@@ -67,29 +74,41 @@ class Func(FuncBase):
             return self.func(*py_args)
 
         assert current_kernel is not None
-        assert global_context is not None
+        assert kernel_compile_context is not None
         if self.is_real_function:
             if current_kernel.autodiff_mode != _NONE:
                 raise QuadrantsSyntaxError("Real function in gradient kernels unsupported.")
-            instance_id, arg_features = self.mapper.lookup(impl.current_cfg().raise_on_templated_floats, py_args)
+            instance_id, arg_spec_sigs = self.mapper.lookup(impl.current_cfg().raise_on_templated_floats, py_args)
             key = FunctionKey(self.func.__name__, self.func_id, instance_id)
             if key.instance_id not in self.compiled:
-                self.do_compile(key=key, args=py_args, arg_features=arg_features)
+                self.do_compile(key=key, args=py_args, arg_spec_sigs=arg_spec_sigs)
             return self.func_call_rvalue(key=key, args=py_args)
-        tree, ctx = self.get_tree_and_ctx(
-            is_kernel=False,
-            py_args=py_args,
-            ast_builder=current_kernel.ast_builder(),
-            is_real_function=self.is_real_function,
-        )
+        # A41/A44 (Family R): when this @qd.func is called from inside a real_func's
+        # own body compilation, `current_kernel` still points at the OUTER kernel,
+        # so `current_kernel.ast_builder()` resolves to the outer kernel's builder
+        # and the inlined leaf's control-flow statements (guard ifs etc.) land in a
+        # tree that is never compiled, while its plain assignments follow the
+        # compiling callable into the real_func's own tree - splitting the leaf
+        # across two trees. The actively-compiling callable's builder is the single
+        # source of truth for "where statements go"; it equals current_kernel's
+        # builder in every non-nested context, so only the nested case changes.
+        compiling_callable = impl.get_runtime().compiling_callable
+        if compiling_callable is not None:
+            ast_builder = compiling_callable.ast_builder()
+        else:
+            ast_builder = current_kernel.ast_builder()
+        with inline_cycle_guard(self.func):
+            tree, ctx = self.get_tree_and_ctx(
+                is_kernel=False,
+                py_args=py_args,
+                ast_builder=ast_builder,
+                is_real_function=self.is_real_function,
+            )
 
-        struct_locals = _kernel_impl_dataclass.extract_struct_locals_from_context(ctx)
-
-        tree = _kernel_impl_dataclass.unpack_ast_struct_expressions(tree, struct_locals=struct_locals)
-        ret = transform_tree(tree, ctx)
-        if not self.is_real_function:
-            if self.return_type and ctx.returned != ReturnStatus.ReturnedValue:
-                raise QuadrantsSyntaxError("Function has a return type but does not have a return statement")
+            ret = transform_tree(tree, ctx)
+            if not self.is_real_function:
+                if self.return_type and ctx.returned != ReturnStatus.ReturnedValue:
+                    raise QuadrantsSyntaxError("Function has a return type but does not have a return statement")
 
         return ret
 
@@ -100,7 +119,7 @@ class Func(FuncBase):
         dbg_info = _qd_core.DebugInfo(impl.get_runtime().get_current_src_info())
         for i, kernel_arg in enumerate(self.arg_metas):
             anno = kernel_arg.annotation
-            if not isinstance(anno, template):
+            if anno is not Template and type(anno) is not template:
                 if id(anno) in primitive_types.type_ids:
                     non_template_args.append(ops.cast(args[i], anno))
                 elif isinstance(anno, primitive_types.RefType):
@@ -135,14 +154,14 @@ class Func(FuncBase):
             return ret[0]
         return tuple(ret)
 
-    def do_compile(self, key: FunctionKey, args: tuple[Any, ...], arg_features: tuple[Any, ...]) -> None:
+    def do_compile(self, key: FunctionKey, args: tuple[Any, ...], arg_spec_sigs: tuple[Any, ...]) -> None:
         """
         only for real func
         """
         tree, ctx = self.get_tree_and_ctx(
             is_kernel=False,
             py_args=args,
-            arg_features=arg_features,
+            arg_spec_sigs=arg_spec_sigs,
             is_real_function=self.is_real_function,
         )
         fn = impl.get_runtime().prog.create_function(key)
@@ -151,7 +170,8 @@ class Func(FuncBase):
             old_callable = impl.get_runtime().compiling_callable
             impl.get_runtime()._compiling_callable = fn
             ctx.ast_builder = fn.ast_builder()
-            transform_tree(tree, ctx)
+            with inline_cycle_guard(self.func):
+                transform_tree(tree, ctx)
             impl.get_runtime()._compiling_callable = old_callable
 
         self.cxx_function_by_id[key.instance_id] = fn

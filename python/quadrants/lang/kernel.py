@@ -1,16 +1,61 @@
 import ast
 import dataclasses
+import hashlib
 import json
 import os
 import pathlib
 import time
 import warnings
 from collections import defaultdict
+
+
+_C1DBG = os.environ.get('C1DBG')
+# Top-level Python scalar args are keyed by value in the launch-ctx cache (an id would
+# be recycled across distinct values), which makes their contexts safely cacheable.
+_PY_SCALAR_TYPES = frozenset((int, float, bool))
+_C1DBG2 = os.environ.get('C1DBG2')
+
+
+def _c1_lane_pop(d, k, _ref=None):
+    d.pop(k, None)
+
+
+def _c1_lane_evict(d, dr, k, _ref=None):
+    # Weakref death callback for C1a lane entries (QD_C1_LANE_STORE_REF=1):
+    # drops the lane entry together with its weakref-guard row so the two
+    # dicts never fall out of lockstep.
+    d.pop(k, None)
+    dr.pop(k, None)
+
+
+def _env_int(name: str, default: int) -> int:
+    try:
+        return int(os.environ.get(name, default))
+    except (TypeError, ValueError):
+        return default
+
+
+# Launch-channel cache bounds (perf/launch-channel-leak). The launch-ctx cache,
+# its weakref tracker and the C1a fast lane are keyed by argument identity and
+# are normally evicted only via weakref death of the tracked arrays. A caller
+# that keeps its arrays alive forever (twin pools / long-lived sim state) while
+# creating fresh argument identities every step therefore grows all of them --
+# and the C1 lane's weakref.finalize registrations additionally accumulate in
+# ``weakref.finalize._registry``, a class-level global that gc cannot collect.
+# The FIFO caps below bound every container (oldest identity evicted first).
+# 0 disables a cap and restores the pre-fix unbounded behavior.
+_LAUNCH_CTX_CACHE_MAX = _env_int("QD_LAUNCH_CTX_CACHE_MAX", 16384)
+_C1_LANE_MAX = _env_int("QD_C1_LANE_MAX", 16384)
+# 1 (default): the C1 lane entry stores plain weakrefs to its keyed args, so
+# nothing enters ``weakref.finalize._registry`` at all and the entry itself
+# carries its eviction guards (died with the entry on FIFO eviction). 0: the
+# legacy per-arg weakref.finalize registration (pre-fix rollback path).
+_C1_LANE_STORE_REF = os.environ.get("QD_C1_LANE_STORE_REF", "1") != "0"
 from dataclasses import _FIELDS  # type: ignore[reportAttributeAccessIssue]
 
 # Must import 'partial' directly instead of the entire module to avoid attribute lookup overhead.
 from functools import partial
-from typing import Any, Callable
+from typing import Any, Callable, Literal
 
 # Must import 'ReferenceType' directly instead of the entire module to avoid attribute lookup overhead.
 from weakref import ReferenceType
@@ -27,7 +72,6 @@ def _kernel_coverage_enabled() -> bool:
 
 
 from quadrants._lib.core.quadrants_python import (
-    Arch,
     ASTBuilder,
     CompiledKernelData,
     CompileResult,
@@ -36,24 +80,28 @@ from quadrants._lib.core.quadrants_python import (
 )
 from quadrants._tensor_wrapper import _TENSOR_WRAPPER_TYPES
 from quadrants._tensor_wrapper import Tensor as _TensorClass
-from quadrants.lang import _kernel_impl_dataclass, impl, runtime_ops
+from quadrants.lang import impl, runtime_ops
 
 # `qd.checkpoint` pause / resume model helpers. See `kernel_checkpoint.py` for the full extracted surface; `Kernel`
 # delegates the resume-cookie validation, label translation, per-launch yield_on= arg-id table build, and GraphStatus
 # construction to those free functions so this hot file doesn't accrete checkpoint-feature-specific blocks.
 from quadrants.lang import kernel_checkpoint as _checkpoint_helpers
 from quadrants.lang._fast_caching import src_hasher
-from quadrants.lang._template_mapper_hotpath import chain_has_mutable_container
+from quadrants.lang._kernel_specialization_mapper import KernelSpecializationMapper
+from quadrants.lang._kernel_specialization_mapper_hotpath import (
+    chain_has_mutable_container,
+)
 from quadrants.lang._wrap_inspect import FunctionSourceInfo, get_source_info_and_src
 from quadrants.lang.ast import (
     KernelSimplicityASTChecker,
     transform_tree,
 )
 from quadrants.lang.ast.ast_transformer_utils import (
-    ASTTransformerFuncContext,
+    FuncCompilePassContext,
     ReturnStatus,
 )
 from quadrants.lang.exception import (
+    QuadrantsRuntimeError,
     QuadrantsRuntimeTypeError,
     QuadrantsSyntaxError,
     handle_exception_from_cpp,
@@ -82,11 +130,11 @@ from ._kernel_types import (
 )
 from ._pruning import Pruning
 from ._quadrants_callable import QuadrantsCallable
+from .ast.ast_transformer_utils import KernelCompileContext, KernelCompilePassContext
 
 # Define proxies for fast lookup
 _NONE, _VALIDATION = AutodiffMode.NONE, AutodiffMode.VALIDATION
 _FLOAT, _INT, _UINT, _QD_ARRAY, _QD_ARRAY_WITH_GRAD = KernelBatchedArgType
-_ARCH_PYTHON = Arch.python
 
 
 class LaunchContextBufferCache:
@@ -163,6 +211,15 @@ class LaunchContextBufferCache:
             launch_ctx_cache_tracker_ += [ReferenceType(arr, _evict_callback) for arr in arrs]
             launch_ctx_cache_tracker_ += [ReferenceType(arr_grad, _evict_callback) for arr_grad in arrs_grad]
         self._launch_ctx_cache_tracker[args_hash] = launch_ctx_cache_tracker_
+        if _LAUNCH_CTX_CACHE_MAX > 0 and len(self._launch_ctx_cache) > _LAUNCH_CTX_CACHE_MAX:
+            # FIFO bound: drop the oldest identity from both parallel dicts.
+            # Safe against wrongful eviction-on-death: the dropped tracker list
+            # no longer belongs to this cache, and a same-hash re-registration
+            # requires every old tracked array to be dead first (ids of live
+            # objects are unique), by which time its weakrefs are already gone.
+            old = next(iter(self._launch_ctx_cache))
+            self._launch_ctx_cache.pop(old, None)
+            self._launch_ctx_cache_tracker.pop(old, None)
 
     def populate_launch_ctx_from_cache(self, args_hash: "ArgsHash", launch_ctx: KernelLaunchContext) -> bool:
         if self._prog_weakref is None:
@@ -186,14 +243,20 @@ class LaunchContextBufferCache:
             return False
 
         assert args_hash is not None
-        launch_ctx.copy(self._launch_ctx_cache[args_hash])
+        try:
+          launch_ctx.copy(self._launch_ctx_cache[args_hash])
+        except RuntimeError:
+          # A85-era defense: a stale entry whose bound kernel differs (e.g. written
+          # before the kernel-identity fix above) is treated as a cache miss; the
+          # caller rebuilds and re-caches.
+          return False
         return True
 
 
 class ASTGenerator:
     def __init__(
         self,
-        ctx: ASTTransformerFuncContext,
+        ctx: FuncCompilePassContext,
         kernel_name: str,
         current_kernel: "Kernel",
         only_parse_function_def: bool,
@@ -225,7 +288,7 @@ class ASTGenerator:
             )
         self.current_kernel.kernel_cpp = kernel_cxx
         ctx = self.ctx
-        pruning = ctx.global_context.pruning
+        pruning = ctx.kernel_compile_context.pruning
         self.runtime.inside_kernel = True
         assert self.runtime._compiling_callable is None
         self.runtime._compiling_callable = kernel_cxx
@@ -233,13 +296,7 @@ class ASTGenerator:
             ctx.ast_builder = kernel_cxx.ast_builder()
             if self.dump_ast:
                 self._dump_ast()
-            if not pruning.enforcing:
-                struct_locals = _kernel_impl_dataclass.extract_struct_locals_from_context(ctx)
-            else:
-                struct_locals = pruning.used_vars_by_func_id[ctx.func.func_id]
-            # struct locals are the expanded py dataclass fields that we will write to local variables, and will then
-            # be available to use in build_Call, later.
-            tree = _kernel_impl_dataclass.unpack_ast_struct_expressions(self.tree, struct_locals=struct_locals)
+            tree = self.tree
             ctx.only_parse_function_def = self.only_parse_function_def
             # Rebuild the graph_do_while level table from scratch each compilation pass (build_While appends to it as it
             # walks the AST). Skip when only_parse_function_def: the body is not walked, so build_While never runs to
@@ -254,7 +311,7 @@ class ASTGenerator:
                     raise QuadrantsSyntaxError("Kernel has a return type but does not have a return statement")
         finally:
             self.current_kernel.runtime.inside_kernel = False
-            self.runtime._current_global_context = None
+            self.runtime._current_kernel_compile_context = None
             self.current_kernel.runtime._compiling_callable = None
 
     def _dump_ast(self) -> None:
@@ -315,6 +372,16 @@ class Kernel(FuncBase):
         )
         self.kernel_counter = Kernel.counter
         Kernel.counter += 1
+        # H2(挂死根因修复): 稳定管线名哈希。kernel_counter 是进程内注册序号 ——
+        # builder 内核(_next_time_builder 等)每次调用都新建 Kernel 领新号, 且全局
+        # 注册顺序随导入路径漂移 → MSL 函数名跨进程不稳定(实录同一管线 c720/c728/
+        # c730 漂移) → metallib 缓存(按 MSL 文本哈希)与 MTLBinaryArchive(按函数
+        # 身份)每次冷启动全 miss → 编译守护进程暴露面恒在, daemon 卡顿即管线创建
+        # 楔死。改为 (module, qualname, autodiff_mode) 内容寻址短哈希: 一次成功创建
+        # 即被 archive 永久收录, 后续进程零守护进程路径。
+        self.kernel_name_hash = hashlib.sha1(
+            f"{_func.__module__}:{_func.__qualname__}:{autodiff_mode.name}".encode()
+        ).hexdigest()[:10]
         assert autodiff_mode in (
             AutodiffMode.NONE,
             AutodiffMode.VALIDATION,
@@ -323,6 +390,11 @@ class Kernel(FuncBase):
         )
         self.autodiff_mode = autodiff_mode
         self.grad: "Kernel | None" = None
+        # A86 追踪五十: 被装饰函数的源模块。Tape.insert 用它跳过框架内部数据搬运
+        # helper(`quadrants._kernels` 的 fill/clear/布局转换)——它们无伴随语义却
+        # 会被 tape 记录并在 grad() 逆序回放中执行伴随, 污染已算好的下游伴随。
+        # Kernel 实例自身的 __module__ 是本类模块, 拿不到被装饰函数的, 故在此记录。
+        self.source_module = getattr(_func, "__module__", None)
         impl.get_runtime().kernels.append(self)  # type: ignore[arg-type]
         self.reset()
         self.kernel_cpp: None | KernelCxx = None
@@ -331,6 +403,11 @@ class Kernel(FuncBase):
         self.materialized_kernels: dict[CompiledKernelKeyType, KernelCxx] = {}
         self.has_print = False
         self.use_graph: bool = False
+        # Opt-in flag set by `@qd.kernel(early_return=True)`. When True, the AST transformer rewrites early
+        # `return`s (inside runtime if/for/while) into single-exit form (`__ret{i}` slots + `__done` flag +
+        # guarded successors) before the regular walk, so warp-style guard-clause code compiles without
+        # manual restructuring. See EarlyReturnTransformer. Funcs use the parallel `Func.early_return`.
+        self.use_early_return: bool = False
         # Opt-in flag set by `@qd.kernel(graph=True, checkpoints=True)`. When True, the AST transformer enables
         # `qd.checkpoint(...)` recognition AND auto-wraps every top-level for-loop that isn't already inside a `with
         # qd.checkpoint(...)` block in an implicit no-yield checkpoint. When False, any use of `qd.checkpoint(...)` in
@@ -375,7 +452,7 @@ class Kernel(FuncBase):
         self._last_launch_key = None  # for dev/debug
 
         # next two parameters are ONLY used at kernel launch time,
-        # NOT for compilation. (for compilation, global_context.pruning is used).
+        # NOT for compilation. (for compilation, kernel_compile_context.pruning is used).
         # These parameters here are used to filter args passed into the already-compiled kernel.
         # used_py_dataclass_parameters_by_key_enforcing will also be serialized with fast cache.
         self.used_py_dataclass_parameters_by_key_enforcing: dict[CompiledKernelKeyType, set[str]] = {}
@@ -385,13 +462,36 @@ class Kernel(FuncBase):
         self.launch_observations = LaunchObservations()
 
         self.launch_context_buffer_cache = LaunchContextBufferCache()
-        self._struct_ndarray_launch_info_by_key: dict[CompiledKernelKeyType, list] = {}
+        self._struct_ndarray_launch_info_by_key: dict[CompiledKernelKeyType, list[tuple[int, int, tuple[str, ...]]]] = (
+            {}
+        )
+        self._launch_infos_for_root_dataclasses_in_data_oriented_by_key: dict[
+            CompiledKernelKeyType, list[tuple[int, tuple[str, ...], str, type]]
+        ] = {}
         # Launch info for primitives lifted from ``@qd.data_oriented(template_primitives=False)`` template args (see
-        # ``predeclare_struct_primitives``). Maps key -> list of ``(arg_id, template_arg_idx, attr_chain, kind)``.
-        self._struct_primitive_launch_info_by_key: dict[CompiledKernelKeyType, list] = {}
+        # ``bind_data_oriented_runtime_scalars``). Maps key -> list of ``(arg_id, template_arg_idx, attr_chain, kind)``.
+        self._runtime_scalar_launch_infos_by_compiled_kernel_key: dict[
+            CompiledKernelKeyType, list[tuple[int, int, tuple[str, ...], Literal["f", "i", "u"]]]
+        ] = {}
         self._mutable_nd_cached_key: CompiledKernelKeyType | None = None
-        self._mutable_nd_cached_val: list = []
+        self._mutable_nd_cached_val: list[tuple[int, tuple[str, ...]]] = []
         self._tensor_unwrap_indices: tuple[int, ...] | None = None
+        # C1a fast lane: args-identity tuple -> (t_kernel, cached_launch_ctx,
+        # kernel_cpp, compiled_kernel_data). Populated only for kernels whose
+        # guard chain is statically empty (no struct-ndarray args); every keyed
+        # ndarray is weakref-guarded to drop entries on death. The guards live
+        # in the parallel ``_c1_lane_refs`` dict (same keys, kept in lockstep)
+        # so the entry tuple's historical 6-slot layout is unchanged for
+        # downstream consumers that unpack it (mujoqo plan.py).
+        # QD_LAUNCH_FAST=0 disables.
+        self._c1_lane: dict | None = (
+            {} if os.environ.get("QD_LAUNCH_FAST", "1") != "0" else None
+        )
+        self._c1_lane_refs: dict | None = (
+            {} if os.environ.get("QD_LAUNCH_FAST", "1") != "0" else None
+        )
+        self._c1_last_ctx_key = None
+        impl.on_reset(self._on_reset)
 
     def ast_builder(self) -> ASTBuilder:
         assert self.kernel_cpp is not None
@@ -404,6 +504,37 @@ class Kernel(FuncBase):
         self._last_compiled_kernel_data = None
         self.src_ll_cache_observations = SrcLlCacheObservations()
         self.fe_ll_cache_observations = FeLlCacheObservations()
+        # C1a fast-lane entries bind the previous program's t_kernel/ckd with
+        # raw device pointers. Surviving Python objects (data-oriented structs
+        # whose ids outlive reset) can re-hit them and launch into freed
+        # runtime memory (Bus error, A58 regression package). The slow path is
+        # the semantic authority: drop the whole lane and let it repopulate.
+        self._c1_lane = (
+            {} if os.environ.get("QD_LAUNCH_FAST", "1") != "0" else None
+        )
+        self._c1_lane_refs = (
+            {} if os.environ.get("QD_LAUNCH_FAST", "1") != "0" else None
+        )
+        lcbc = getattr(self, "launch_context_buffer_cache", None)
+        if lcbc is not None:
+            lcbc._launch_ctx_cache.clear()
+            lcbc._launch_ctx_cache_tracker.clear()
+
+    def _on_reset(self) -> None:
+        """Release cached arguments and launch metadata when the runtime publishes a reset."""
+        # Specialization identifiers restart with the mapper; discard their launch metadata together.
+        self.mapper = KernelSpecializationMapper(self.arg_metas, self.template_slot_locations)
+        self.kernel_cpp = None
+        self._last_launch_key = None
+        self.used_py_dataclass_parameters_by_key_enforcing.clear()
+        self._struct_ndarray_launch_info_by_key.clear()
+        self._launch_infos_for_root_dataclasses_in_data_oriented_by_key.clear()
+        self._runtime_scalar_launch_infos_by_compiled_kernel_key.clear()
+        self._mutable_nd_cached_key = None
+        self._mutable_nd_cached_val = []
+        self._tensor_unwrap_indices = None
+        self.launch_context_buffer_cache = LaunchContextBufferCache()
+        self.launch_observations = LaunchObservations()
 
     def _try_load_fastcache(self, args: tuple[Any, ...], key: "CompiledKernelKeyType") -> set[str] | None:
         """Two-phase fastcache lookup: L1 (source+config, no args) for pruning info, then a narrow args walk over
@@ -508,7 +639,7 @@ class Kernel(FuncBase):
             print(f"[NOT_PURE] Debug information: not pure: {self.func.__name__}")
         return None
 
-    def materialize(self, key: "CompiledKernelKeyType | None", py_args: tuple[Any, ...], arg_features=None):
+    def materialize(self, key: "CompiledKernelKeyType | None", py_args: tuple[Any, ...], arg_spec_sigs=None):
         if key is None:
             key = (self.func, 0, self.autodiff_mode)
         if key in self.materialized_kernels:
@@ -518,9 +649,10 @@ class Kernel(FuncBase):
         # parameter was never an intentional Quadrants pattern. It works inadvertently because the template walker
         # happens to handle dataclass-shaped objects, but the supported annotation for a ``@dataclasses.dataclass`` is
         # the dataclass type itself (flat-by-fields path). We fire the warning here, after the ``materialized_kernels``
-        # cache-hit early return above, so it only runs on the first compile for each unique spec-key — zero cost on the
-        # steady-state launch hot path. Doubly-decorated objects (``@qd.data_oriented`` over ``@dataclasses.dataclass``)
-        # are excluded because that combination is a legitimate pattern routed through the data-oriented path.
+        # cache-hit early return above, so it only runs on the first compile for each unique specialization signature -
+        # zero cost on the steady-state launch hot path. Doubly-decorated objects (``@qd.data_oriented`` over
+        # ``@dataclasses.dataclass``) are excluded because that combination is a legitimate pattern routed through the
+        # data-oriented path.
         for arg_meta, val in zip(self.arg_metas, py_args):
             ann = arg_meta.annotation
             if ann is not template and type(ann) is not template:
@@ -545,29 +677,66 @@ class Kernel(FuncBase):
             if key in self.materialized_kernels:
                 return
 
+            # C0-S: a cache miss means the AST is about to re-walk and bind
+            # whatever the template args reference.  If any captured field
+            # was born under a runtime that has since been cleared (a later
+            # qd.init()), its SNode* points into a freed Program -- compile
+            # would assert/corrupt.  Shallow-walk the args (one-time per
+            # specialization; hot launches take the cache-hit early return
+            # above) and refuse loudly.
+            runtime_now = impl.get_runtime()
+            for _a in py_args:
+                _attrs = getattr(_a, "__dict__", None)
+                if not _attrs:
+                    continue
+                for _v in _attrs.values():
+                    _exprs = getattr(_v, "vars", None)
+                    if not _exprs:
+                        continue
+                    for _e in _exprs:
+                        _rt = getattr(_e, "_qd_owner_runtime", None)
+                        if _rt is None or _rt is runtime_now or not _rt.cleared:
+                            continue
+                        # Union note (2026-10-11, S-guard composition): captures
+                        # stamped with the stale-field generation are refused
+                        # precisely when they enter compiled IR
+                        # (impl.subscript -> Field._check_not_stale); refusing
+                        # them here too would reject kernels that merely carry a
+                        # stale field without reading it
+                        # (tests/python/test_stale_field.py scan_nd). The coarse
+                        # walk stays as the net for captures that lack the
+                        # generation guard.
+                        if getattr(_v, "_qd_generation", None) is not None:
+                            continue
+                        raise QuadrantsRuntimeError(
+                            f"Kernel {self.func.__qualname__!r} captures a field created "
+                            "under a quadrants runtime that has been reset by a later "
+                            "qd.init(); the field's SNode references freed memory. "
+                            "Re-create the fields and kernel under the current runtime."
+                        )
+
             self.runtime.materialize()
             used_py_dataclass_parameters = self._try_load_fastcache(py_args, key)
-            kernel_name = f"{self.func.__name__}_c{self.kernel_counter}_{key[1]}"
+            kernel_name = f"{self.func.__name__}_c{self.kernel_name_hash}_{key[1]}"
             _logging.trace(f"Materializing kernel {kernel_name} in {self.autodiff_mode}...")
 
             pruning = Pruning(kernel_used_parameters=used_py_dataclass_parameters)
             range_begin = 0 if used_py_dataclass_parameters is None else 1
             runtime = impl.get_runtime()
+            kernel_ctx = KernelCompileContext(self, pruning, key)
             for _pass in range(range_begin, 2):
+                kernel_ctx.current_pass = KernelCompilePassContext(_pass)
                 if _pass == 0:
                     pruning.pass_0_ran = True
                 if _pass >= 1:
                     pruning.enforce()
                 tree, ctx = self.get_tree_and_ctx(
-                    pass_idx=_pass,
+                    kernel_compile_context=kernel_ctx,
                     py_args=py_args,
                     template_slot_locations=self.template_slot_locations,
-                    arg_features=arg_features,
-                    current_kernel=self,
-                    pruning=pruning,
-                    currently_compiling_materialize_key=key,
+                    arg_spec_sigs=arg_spec_sigs,
                 )
-                runtime._current_global_context = ctx.global_context
+                runtime._current_kernel_compile_context = ctx.kernel_compile_context
 
                 if self.autodiff_mode != _NONE:
                     KernelSimplicityASTChecker(self.func).visit(tree)
@@ -586,23 +755,21 @@ class Kernel(FuncBase):
                 if _pass == 1:
                     assert key not in self.materialized_kernels
                     self.materialized_kernels[key] = quadrants_kernel
-                    self._struct_ndarray_launch_info_by_key[key] = getattr(
-                        ctx.global_context, "struct_ndarray_launch_info", []
-                    )
+                    self._struct_ndarray_launch_info_by_key[key] = kernel_ctx.current_pass.struct_ndarray_launch_info
                     # Both folds bring data_oriented member accesses into the kernel's used-flat-names set, which
                     # dataclass-arg expansion is the only other contributor to. Without them the narrow args hash walks
                     # nothing for a data_oriented arg, and a change of member dtype or value cannot invalidate the cache
                     # entry.
                     pruning.fold_struct_nd_paths(self._struct_ndarray_launch_info_by_key.get(key, []), self.arg_metas)
                     pruning.fold_kernel_arg_chain_paths()
-                    # Only record an entry when this key actually lifts primitives, so the dict stays empty for the
-                    # overwhelming majority of kernels (none use template_primitives=False). launch_kernel can then
-                    # skip the whole primitive-binding path with a single empty-dict check instead of paying a
-                    # per-launch ``.get(key)`` (tuple hash) on every cache-missing launch -- which is the hot path for
-                    # CPU / unbatched genesis steps that launch many tiny kernels.
-                    struct_primitive_launch_info = getattr(ctx.global_context, "struct_primitive_launch_info", [])
-                    if struct_primitive_launch_info:
-                        self._struct_primitive_launch_info_by_key[key] = struct_primitive_launch_info
+                    # Keep these maps empty for kernels without member inputs, avoiding per-key lookups at launch.
+                    if kernel_ctx.current_pass.launch_infos_for_root_dataclasses_in_data_oriented:
+                        self._launch_infos_for_root_dataclasses_in_data_oriented_by_key[key] = (
+                            kernel_ctx.current_pass.launch_infos_for_root_dataclasses_in_data_oriented
+                        )
+                    runtime_scalar_launch_infos = kernel_ctx.current_pass.runtime_scalar_launch_infos
+                    if runtime_scalar_launch_infos:
+                        self._runtime_scalar_launch_infos_by_compiled_kernel_key[key] = runtime_scalar_launch_infos
                 else:
                     # Propagate used-sets across call edges to a fixpoint (order-independent) before
                     # collapsing flat names to their used prefixes below.
@@ -621,7 +788,7 @@ class Kernel(FuncBase):
                     self.used_py_dataclass_parameters_by_key_enforcing[key] = pruning.used_vars_by_func_id[
                         Pruning.KERNEL_FUNC_ID
                     ]
-                runtime._current_global_context = None
+                runtime._current_kernel_compile_context = None
 
             self._maybe_persist_l1_and_set_l2_key(key, py_args)
 
@@ -660,8 +827,44 @@ class Kernel(FuncBase):
 
         callbacks: list[Callable[[], None]] = []
         launch_ctx = t_kernel.make_launch_context()
-        # Special treatment for primitive types is unecessary and detrimental. See 'TemplateMapper.lookup' for details.
-        args_hash: "ArgsHash" = (id(t_kernel), *[id(arg) for arg in args])
+        # Special treatment for primitive types is unecessary and detrimental. See 'KernelSpecializationMapper.lookup'
+        # for details.
+        # A85-era: the same Kernel wrapper serves multiple compiled variants (prune
+        # variants). Keying only on the wrapper + arg ids lets two variants whose
+        # argument ids collide (allocator address reuse across same-shaped arrays)
+        # reuse each other's cached launch context -> `kernel_ == other.kernel_`
+        # assertion. Fold the compiled-kernel identity into the hash.
+        args_hash: "ArgsHash" = (
+            id(t_kernel),
+            id(compiled_kernel_data),
+            *[arg if type(arg) in _PY_SCALAR_TYPES else id(arg) for arg in args],
+        )
+        # A cached context also binds grad pointers: an ndarray whose .grad was replaced
+        # must miss, even if the stale grad buffer is still alive elsewhere.
+        grad_ids = [id(g) for g in (getattr(arg, "grad", None) for arg in args) if g is not None]
+        if grad_ids:
+            args_hash = (*args_hash, *grad_ids)
+        # A85/A86: launch 期 grad 缓冲身份追踪(QD_LAUNCH_TRACE=1 门控; 追踪 reverse
+        # 链 launch 序/grad 绑定 id/可注册 runtime.a86_watch={id(arr): 名} 看范数流)
+        if os.environ.get("QD_LAUNCH_TRACE") == "1":
+            _adm = str(getattr(self, "autodiff_mode", ""))
+            _nm = getattr(self.func, '__name__', '?')
+            _gi = [(k, id(arg.grad) if getattr(arg, 'grad', None) is not None else None)
+                   for k, arg in zip(range(len(args)), args)
+                   if hasattr(arg, 'grad')]
+            print(f"  [gb] {'REV' if 'REVERSE' in _adm else 'fwd'} {_nm}#{id(self) % 100000}: {_gi}", flush=True)
+            if 'REVERSE' in _adm:
+                import numpy as _np
+                _watch = getattr(impl.get_runtime(), "a86_watch", None)
+                if _watch:
+                    _pre = [(f"{_watch.get(id(a), '?')}@{k}", float(_np.linalg.norm(a.grad.to_numpy())))
+                            for k, a in zip(range(len(args)), args) if getattr(a, 'grad', None) is not None]
+                    print(f"  [gv] PRE  {_nm}: {_pre}", flush=True)
+                    _cb = lambda: print(f"  [gv] POST {_nm}: "
+                                        + str([(f"{_watch.get(id(a), '?')}@{k}", float(_np.linalg.norm(a.grad.to_numpy())))
+                                               for k, a in zip(range(len(args)), args)
+                                               if getattr(a, 'grad', None) is not None]), flush=True)
+                    callbacks.append(_cb)
         # Stale-cache guard for mutable structs containing ndarrays. Frozen dataclass fields cannot be reassigned, so
         # id(struct) in args_hash is already sufficient. For mutable structs, ndarray attributes can change between
         # calls while the struct id stays the same, so we fold the live ndarray id(s) into the hash.
@@ -699,8 +902,9 @@ class Kernel(FuncBase):
         if self._mutable_nd_cached_val:
             args_hash = (
                 *args_hash,
-                *(id(self._resolve_struct_ndarray(args, idx, chain)) for idx, chain in self._mutable_nd_cached_val),
+                *(id(self._get_live_container_member(args, idx, chain)) for idx, chain in self._mutable_nd_cached_val),
             )
+        self._c1_last_ctx_key = args_hash
         if not self.launch_context_buffer_cache.populate_launch_ctx_from_cache(args_hash, launch_ctx):
             launch_ctx_buffer: dict[KernelBatchedArgType, list[tuple]] = defaultdict(list)
             actual_argument_slot = 0
@@ -749,18 +953,38 @@ class Kernel(FuncBase):
                     callbacks,
                 )
                 i_out += num_args_
+                if type(val) in _PY_SCALAR_TYPES:
+                    is_launch_ctx_cacheable_ = True  # value is part of args_hash
                 is_launch_ctx_cacheable &= is_launch_ctx_cacheable_
+
+            if self._launch_infos_for_root_dataclasses_in_data_oriented_by_key:
+                launch_infos = self._launch_infos_for_root_dataclasses_in_data_oriented_by_key.get(key, ())
+                for arg_idx, path, flat_name, dataclass_type in launch_infos:
+                    dataclass_instance = self._get_live_container_member(args, arg_idx, path)
+                    num_args, cacheable = self._recursive_set_args(
+                        self.used_py_dataclass_parameters_by_key_enforcing[key],
+                        flat_name,
+                        launch_ctx,
+                        launch_ctx_buffer,
+                        dataclass_type,
+                        type(dataclass_instance),
+                        dataclass_instance,
+                        i_out - template_num,
+                        actual_argument_slot,
+                        callbacks,
+                    )
+                    i_out += num_args
+                    is_launch_ctx_cacheable &= cacheable
 
             struct_nd_info = self._struct_ndarray_launch_info_by_key.get(key)
             if struct_nd_info:
                 self._set_struct_ndarray_args(struct_nd_info, args, launch_ctx_buffer, is_launch_ctx_cacheable)
 
-            # Empty for every kernel that doesn't use template_primitives=False (the common case), so this guard
-            # short-circuits without hashing ``key`` -- keeping the per-launch hot path free of added overhead.
-            if self._struct_primitive_launch_info_by_key:
-                struct_prim_info = self._struct_primitive_launch_info_by_key.get(key)
-                if struct_prim_info:
-                    self._set_struct_primitive_args(struct_prim_info, args, launch_ctx_buffer)
+            # Kernels without registered scalar members skip the per-key lookup.
+            if self._runtime_scalar_launch_infos_by_compiled_kernel_key:
+                runtime_scalar_launch_infos = self._runtime_scalar_launch_infos_by_compiled_kernel_key.get(key)
+                if runtime_scalar_launch_infos:
+                    self._set_struct_primitive_args(runtime_scalar_launch_infos, args, launch_ctx_buffer)
                     # Lifted primitives are read fresh from the live object on every launch (that is the whole point),
                     # so the prepared launch context must not be cached under ``args_hash`` (the hash keys on object
                     # id, not primitive value, so a cached context would serve stale values when the user mutates the
@@ -882,8 +1106,8 @@ class Kernel(FuncBase):
         raise QuadrantsRuntimeTypeError(f"Invalid return type on index={indices}")
 
     @staticmethod
-    def _resolve_struct_ndarray(args, template_arg_idx, attr_chain):
-        """Walk a struct's attribute chain to find the live ndarray (or Tensor wrapper)."""
+    def _get_live_container_member(args: tuple[Any, ...], template_arg_idx: int, attr_chain: tuple[str, ...]) -> Any:
+        """Read a live member through stored attributes and unwrap a Tensor result."""
         obj = args[template_arg_idx]
         for attr_name in attr_chain:
             obj = getattr(obj, attr_name)
@@ -921,14 +1145,15 @@ class Kernel(FuncBase):
         args: tuple,
         launch_ctx_buffer: dict,
     ) -> None:
-        """Set scalar kernel args lifted from ``@qd.data_oriented(template_primitives=False)`` template-arg primitive
-        members. Walks each recorded attr-chain to read the live value and buckets it by declared dtype kind (``'f'``
-        float, ``'i'`` signed int, ``'u'`` unsigned int), so the value is bound fresh on every launch.
+        """Read current scalar member values and supply them to their declared kernel inputs.
 
-        The dtype kind is frozen at first compile (see ``struct_primitive_predeclarer``). Binding a ``float`` to an
-        arg that was lifted as an integer would silently truncate (``int(1.5) == 1``), so that one lossy direction is
-        rejected here rather than corrupting the value; the lossless directions (``int``/``bool`` -> float, and
-        ``bool`` <-> ``int``) still coerce, matching typed-scalar-arg semantics."""
+        Each attribute chain starts at a data-oriented argument. Values are grouped by dtype kind: ``'f'`` for float,
+        ``'i'`` for signed int, and ``'u'`` for unsigned int.
+
+        The dtype kind is frozen at first compile (see ``data_oriented_runtime_scalar_binder``). Binding a ``float`` to
+        an arg that was lifted as an integer would silently truncate (``int(1.5) == 1``), so that one lossy direction is
+        rejected here rather than corrupting the value; the lossless directions (``int``/``bool`` -> float, and ``bool``
+        <-> ``int``) still coerce, matching typed-scalar-arg semantics."""
         for arg_id, template_arg_idx, attr_chain, kind in launch_info:
             obj = args[template_arg_idx]
             for attr_name in attr_chain:
@@ -938,23 +1163,107 @@ class Kernel(FuncBase):
             else:
                 if type(obj) is float:
                     raise TypeError(
-                        f"Primitive member '{'.'.join(attr_chain)}' of a @qd.data_oriented(template_primitives=False) "
-                        f"object was lifted as an integer kernel argument (its type at first compile), but is now a "
+                        f"Scalar member '{'.'.join(attr_chain)}' of a data-oriented argument "
+                        f"was declared as an integer kernel argument, but is now a "
                         f"float ({obj!r}); coercing it would truncate. Keep the member's type stable across launches, "
-                        f"or use the default template_primitives=True to re-specialise the kernel per type."
+                        f"or declare a floating-point dataclass field if fractional values are needed."
                     )
                 if kind == "u":
                     launch_ctx_buffer[_UINT].append((arg_id, int(obj)))
                 else:
                     launch_ctx_buffer[_INT].append((arg_id, int(obj)))
 
+    def _c1_lane_pop_key(self, key) -> None:
+        # Single drop point for a lane entry so the parallel weakref-guard row
+        # (``_c1_lane_refs``, same keys) can never fall out of lockstep.
+        self._c1_lane.pop(key, None)
+        self._c1_lane_refs.pop(key, None)
+
+    def _c1_lane_pop_oldest(self) -> None:
+        # FIFO bound (QD_C1_LANE_MAX): the evicted guard row dies with the
+        # entry, so no death callback can fire on a newer entry that reused the
+        # same id hash (that requires all old keyed args dead first).
+        old = next(iter(self._c1_lane))
+        self._c1_lane.pop(old, None)
+        self._c1_lane_refs.pop(old, None)
+
+    def _c1_maybe_populate(self, py_args, key, kernel_cpp, compiled_kernel_data):
+        """Fill the C1a fast lane for this args identity, if fully eligible.
+
+        Eligibility (all must hold; any miss simply leaves the lane empty for
+        this key and the full path stays authoritative):
+        - no struct-ndarray guard chain for this key (mutable containers would
+          need the per-call guard re-check);
+        - no tensor-unwrap rewrite happened;
+        - the launch-context cache holds a binding for this identity;
+        - every argument supports weakref (death of any keyed ndarray must
+          drop the entry — id reuse must never alias a dead binding).
+        """
+        if self._mutable_nd_cached_val or self._tensor_unwrap_indices:
+            return
+        if self.graph_do_while_levels or self.use_graph:
+            return  # graph/do-while launches carry per-launch ctx wiring the lane does not replicate
+        if self._struct_ndarray_launch_info_by_key.get(key):
+            return
+        if compiled_kernel_data is None:
+            compiled_kernel_data = self._last_compiled_kernel_data
+            if compiled_kernel_data is None:
+                return
+        t_kernel = self.materialized_kernels[key]
+        # The lane key is the bare arg ids; a ctx key extended by grad or struct-member
+        # ids carries state the lane cannot re-validate on hit, so such keys stay off it.
+        ctx_key = self._c1_last_ctx_key
+        if ctx_key is None or len(ctx_key) != len(py_args) + 2:
+            return
+        cached_ctx = self.launch_context_buffer_cache._launch_ctx_cache.get(ctx_key)
+        if cached_ctx is None:
+            return
+        import weakref as _wk
+        # Scalars are not weakrefable and their ids can be recycled with a
+        # different value: store (id, value) pairs and re-validate on hit.
+        # Ref types are weakref-guarded so entry death tracking is exact.
+        scalars = []
+        for a in py_args:
+            if isinstance(a, (int, float, bool)):
+                scalars.append((id(a), a))
+                continue
+            try:
+                _wk.ref(a)
+            except TypeError:
+                return  # unknown unweakrefable ref type: stay conservative
+            scalars.append((None, None))
+        args_hash = tuple(id(a) for a in py_args)
+        if _C1_LANE_STORE_REF:
+            # New default: plain weakrefs live in the parallel ``_c1_lane_refs``
+            # dict (same key) and pop both dicts via callback on arg death.
+            # Nothing enters the class-level global ``weakref.finalize._registry``,
+            # and FIFO eviction kills the weakrefs together with the entry, so a
+            # callback can never fire on a newer entry that reused the same id
+            # hash (that requires all old keyed args dead first -- live ids are
+            # unique). The lane entry tuple itself keeps its historical 6-slot
+            # layout: downstream consumers unpack it directly (mujoqo plan.py).
+            refs = []
+            for a in py_args:
+                if not isinstance(a, (int, float, bool)):
+                    refs.append(ReferenceType(a, partial(_c1_lane_evict, self._c1_lane, self._c1_lane_refs, args_hash)))
+            self._c1_lane[args_hash] = (t_kernel, cached_ctx, kernel_cpp, compiled_kernel_data, tuple(scalars), impl.get_runtime().prog)
+            self._c1_lane_refs[args_hash] = tuple(refs)
+        else:
+            # Pre-fix rollback: per-arg weakref.finalize in the global registry.
+            self._c1_lane[args_hash] = (t_kernel, cached_ctx, kernel_cpp, compiled_kernel_data, tuple(scalars), impl.get_runtime().prog)
+            for a in py_args:
+                if not isinstance(a, (int, float, bool)):
+                    _wk.finalize(a, _c1_lane_pop, self._c1_lane, args_hash)
+        if _C1_LANE_MAX > 0 and len(self._c1_lane) > _C1_LANE_MAX:
+            self._c1_lane_pop_oldest()
+
     def ensure_compiled(self, *py_args: tuple[Any, ...]) -> tuple[Callable, int, AutodiffMode]:
         try:
-            instance_id, arg_features = self.mapper.lookup(self.raise_on_templated_floats, py_args)
+            instance_id, arg_spec_sigs = self.mapper.lookup(self.raise_on_templated_floats, py_args)
         except Exception as e:
             raise type(e)(f"exception while trying to ensure compiled {self.func}:\n{e}") from e
         key = (self.func, instance_id, self.autodiff_mode)
-        self.materialize(key=key, py_args=py_args, arg_features=arg_features)
+        self.materialize(key=key, py_args=py_args, arg_spec_sigs=arg_spec_sigs)
         return key
 
     # For small kernels (< 3us), the performance can be pretty sensitive to overhead in __call__
@@ -962,6 +1271,56 @@ class Kernel(FuncBase):
     @_shell_pop_print
     def __call__(self, *py_args, **kwargs) -> Any:
         qd_stream = kwargs.pop("qd_stream", None)
+        # C1a fast lane (QD_LAUNCH_FAST, default on): replay a fully-bound
+        # launch for a previously-seen args identity tuple. Eligibility is
+        # decided on the slow path (no struct-ndarray guard chain, no fuse
+        # rewrite, no tensor unwrap, non-checkpoint, autodiff-free) and every
+        # ndarray in the key is weakref-guarded so its death drops the lane
+        # entry, so id reuse can never alias a dead binding. Runtime gates
+        # (tape / fwd_mode / checkpoints / stream) are re-checked here each
+        # call; any miss falls through to the full path below, which remains
+        # the semantic authority.
+        if self._c1_lane is not None and qd_stream is None and not self.use_checkpoints \
+                and not self.graph_do_while_levels and not self.use_graph \
+                and self.autodiff_mode == _NONE \
+                and self.runtime.target_tape is None and not self.runtime.fwd_mode_manager:
+            if _C1DBG2:
+                fn = getattr(self, 'func', None)
+                print('DBG gate PASS:', fn.__name__ if fn else '?', 'ug=', self.use_graph, 'gdl=', self.graph_do_while_levels)
+            lane_get = self._c1_lane.get
+            key_ids = tuple([id(a) for a in py_args])
+            entry = lane_get(key_ids)
+            if entry is not None:
+                if _C1DBG2:
+                    fn2 = getattr(self, 'func', None)
+                    print('DBG fast HIT:', fn2.__name__ if fn2 else '?')
+            if entry is not None:
+                t_kernel, cached_ctx, kernel_cpp, ckd, scalars, entry_prog = entry
+                # Program-swap guard: entries bind raw pointers into the program
+                # that filled them. A hit under a different program (any path
+                # that swaps programs without reset()) must fall through.
+                if entry_prog is not impl.get_runtime().prog:
+                    self._c1_lane_pop_key(key_ids)
+                    entry = None
+            if entry is not None:
+                t_kernel, cached_ctx, kernel_cpp, ckd, scalars, _ = entry
+                for (sid, sval), a in zip(scalars, py_args):
+                    if sid is None:
+                        continue  # ref-type arg, guarded by its weakref death callback
+                    if sid != id(a) or a != sval:
+                        # scalar id recycled with a different value: stale lane
+                        self._c1_lane_pop_key(key_ids)
+                        entry = None
+                        break
+                if entry is not None:
+                    if _C1DBG:
+                        fn = getattr(self, 'func', None)
+                        print('DBG fast hit:', fn.__name__ if fn else '?', 'ntotal_args=', len(py_args))
+                    ctx = t_kernel.make_launch_context()
+                    ctx.copy(cached_ctx)
+                    prog = impl.get_runtime().prog
+                    prog.launch_kernel(ckd, ctx)
+                    return None
         # `use_checkpoints` is the kernel-construction-time flag set by `@qd.kernel(graph=True, checkpoints=True)`. The
         # `_qd_from_checkpoint` kwarg can only be injected by `QuadrantsCallable.resume()`, which is the user-facing
         # entry that requires `use_checkpoints=True`. So for the dominant (non-checkpoint) launch path we can skip the
@@ -989,13 +1348,13 @@ class Kernel(FuncBase):
                 "qd_stream is not compatible with autograd Tape. Launch the kernel outside the Tape "
                 "context, or omit qd_stream."
             )
-        if impl.get_runtime()._arch == _ARCH_PYTHON:
-            return self.func(*py_args, **kwargs)
         config = impl.current_cfg()
 
         self.raise_on_templated_floats = config.raise_on_templated_floats
-        py_args = self.fuse_args(is_func=False, is_pyfunc=False, py_args=py_args, kwargs=kwargs, global_context=None)
-        # Tensor-wrapper unwrap (stork-17). Canonicalize ``qd.Tensor`` slots, plus wrapper positions discovered on
+        py_args = self.fuse_args(
+            is_func=False, is_pyfunc=False, py_args=py_args, kwargs=kwargs, kernel_compile_context=None
+        )
+        # Tensor-wrapper unwrap. Canonicalize ``qd.Tensor`` slots, plus wrapper positions discovered on
         # the first launch, before the autograd tape and identity-keyed caches observe the arg tuple.
         #
         # PERF: On first call, record the candidate arg positions. On subsequent calls, skip entirely (empty
@@ -1025,6 +1384,30 @@ class Kernel(FuncBase):
                 if py_args_l is not None:
                     py_args = tuple(py_args_l)
 
+        # Reject calls using graph=True with unsupported autodiff modes before FwdMode / Tape record the call.
+        # When called inside a `with Tape(...)` block, this check runs inside that context, but before the tape records
+        # the kernel call. This check also runs for kernel calls outside a tape.
+        if self.use_graph and (
+            # Reject a kernel already in an autodiff mode. grad_replaced skips recording this call, but does not
+            # reset an autodiff mode already set on the kernel.
+            self.autodiff_mode != _NONE
+            or (
+                # A gradient-handling wrapper skips automatic recording of inner calls. Check the active autodiff
+                # contexts only when no such wrapper is handling this call.
+                not self.runtime.grad_replaced
+                and (
+                    # Reject an active FwdMode context or a tape with validation enabled. Check that target_tape
+                    # exists before accessing validation; an ordinary tape with validation=False remains allowed.
+                    self.runtime.fwd_mode_manager
+                    or (self.runtime.target_tape and self.runtime.target_tape.validation)
+                )
+            )
+        ):
+            raise RuntimeError(
+                "graph=True kernels do not support qd.ad.FwdMode or qd.ad.Tape(validation=True). "
+                "Only reverse-mode autodiff, via .grad() or qd.ad.Tape, is supported for graph=True kernels."
+            )
+
         # Transform the primal kernel to forward mode grad kernel
         # then recover to primal when exiting the forward mode manager
         if self.runtime.fwd_mode_manager and not self.runtime.grad_replaced:
@@ -1047,6 +1430,13 @@ class Kernel(FuncBase):
         self._last_launch_key = key
         kernel_cpp = self.materialized_kernels[key]
         compiled_kernel_data = self.compiled_kernel_data_by_key.get(key, None)
+        # A86 追踪五十: launch 变体追踪(QD_LAUNCH_TRACE=1 时附加)。key 的
+        # instance_id 段区分编译特征(needs_grad 等)——排查 REV kernel 命中
+        # grad-less 变体(伴随发射被裁)时用。
+        import os as _os
+        if _os.environ.get("QD_LAUNCH_TRACE") == "1" and 'REVERSE' in str(getattr(self, 'autodiff_mode', '')):
+            _nm2 = getattr(getattr(self, 'func', None), '__name__', '?')
+            print(f"  [key] {_nm2}#{id(self) % 100000} key={key}", flush=True)
         self.launch_observations.found_kernel_in_materialize_cache = compiled_kernel_data is not None
         # Hot-path fast lane: for non-checkpoint kernels (`use_checkpoints=False`), skip every piece of checkpoint
         # plumbing -- no label translation, no extra kwarg on `launch_kernel`, no post-launch GraphStatus build. This
@@ -1057,6 +1447,12 @@ class Kernel(FuncBase):
             if compiled_kernel_data is None:
                 assert self._last_compiled_kernel_data is not None
                 self.compiled_kernel_data_by_key[key] = self._last_compiled_kernel_data
+            # Return-value kernels (kernel returning a scalar) are excluded from
+            # the lane: the fast path cannot relay their return value.
+            if _C1DBG and self.name == 'total':
+                print('DBG total ret=', ret, 'lane_n=', len(self._c1_lane) if self._c1_lane else None)
+            if self._c1_lane is not None and ret is None:
+                self._c1_maybe_populate(py_args, key, kernel_cpp, compiled_kernel_data)
             return ret
         # Checkpoint-enabled slow path: translate the user-supplied `from_checkpoint=` label into the dense,
         # source-order internal cp_id the runtime uses. Translation happens here (after `ensure_compiled`) because

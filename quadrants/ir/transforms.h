@@ -31,7 +31,8 @@ void re_id(IRNode *root);
 void flag_access(IRNode *root);
 void eliminate_immutable_local_vars(IRNode *root);
 bool scalarize(IRNode *root, bool half2_optimization_enabled = false);
-void lower_matrix_ptr(IRNode *root, bool force_scalarize = false);
+// `arch_cpu` enables contiguous ext-gather vector memory ops (mujoqo §12.41).
+void lower_matrix_ptr(IRNode *root, bool force_scalarize = false, bool arch_cpu = false);
 bool die(IRNode *root);
 bool simplify(IRNode *root, const CompileConfig &config);
 bool cfg_optimization(const CompileConfig &config,
@@ -87,6 +88,9 @@ void auto_diff(IRNode *root, const CompileConfig &config, AutodiffMode autodiffM
  * access rule
  */
 void differentiation_validation_check(IRNode *root, const CompileConfig &config, const std::string &kernel_name);
+
+// A63: static GDAR scan for ndarray arguments (compile-time diagnostics only).
+void gdar_static_scan(IRNode *root, const std::string &kernel_name);
 /**
  * Determine all adaptive AD-stacks' size. This pass is idempotent, i.e.,
  * there are no side effects if called more than once or called when not needed.

@@ -218,16 +218,29 @@ DataType promoted_primitive_type(DataType x, DataType y) {
 }
 
 DataType promoted_type(DataType a, DataType b) {
-  if (a->is<TensorType>() || b->is<TensorType>()) {
-    QD_ASSERT_INFO(a->is<TensorType>() && b->is<TensorType>(), "a = {}, b = {}, only one of them is a tensor type",
-                   a->to_string(), b->to_string());
+  bool a_is_tensor = a->is<TensorType>();
+  bool b_is_tensor = b->is<TensorType>();
+  if (a_is_tensor && b_is_tensor) {
     auto tensor_ty_a = a->cast<TensorType>();
     auto tensor_ty_b = b->cast<TensorType>();
     auto promoted_dt = promoted_type(tensor_ty_a->get_element_type(), tensor_ty_b->get_element_type());
     return TypeFactory::create_tensor_type(tensor_ty_a->get_shape(), promoted_dt);
-  } else {
-    return promoted_primitive_type(a, b);
   }
+  // A50: standard broadcasting - scalar + tensor promotes to the tensor's
+  // element type and shape. Previously this asserted, which broke func
+  // inlining when a vec4 carrier decomposed into mixed scalar/Tensor
+  // entries in _infer_array_dt's promote reduction (ledger A50).
+  if (a_is_tensor) {
+    auto tensor_a = a->cast<TensorType>();
+    auto promoted = promoted_primitive_type(tensor_a->get_element_type(), b);
+    return TypeFactory::create_tensor_type(tensor_a->get_shape(), promoted);
+  }
+  if (b_is_tensor) {
+    auto tensor_b = b->cast<TensorType>();
+    auto promoted = promoted_primitive_type(a, tensor_b->get_element_type());
+    return TypeFactory::create_tensor_type(tensor_b->get_shape(), promoted);
+  }
+  return promoted_primitive_type(a, b);
 };
 
 }  // namespace quadrants::lang

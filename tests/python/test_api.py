@@ -2,7 +2,7 @@ import pytest
 
 import quadrants as qd
 
-from tests import test_utils
+from tests.helpers import test_utils
 
 
 def _get_matrix_swizzle_apis():
@@ -131,6 +131,7 @@ user_api[qd] = [
     "checkpoint",
     "clock_counter",
     "clock_freq_hz",
+    "copy",
     "cos",
     "cpu",
     "create_event",
@@ -214,7 +215,6 @@ user_api[qd] = [
     "profiler",
     "pure",
     "pyfunc",
-    "python",
     "randn",
     "random",
     "raw_div",
@@ -294,6 +294,8 @@ user_api[qd.algorithms] = [
     "select_scratch_slots",
     "sort",
     "sort_scratch_slots",
+    "sort_segmented",
+    "sort_segmented_scratch_slots",
 ]
 user_api[qd.Field] = [
     "copy_from",

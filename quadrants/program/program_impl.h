@@ -93,6 +93,11 @@ class ProgramImpl {
     return nullptr;
   }
 
+  // Order the copy after pending kernels. The caller must keep both buffers alive until synchronization completes.
+  virtual void buffer_copy(DevicePtr dst, DevicePtr src, size_t size) {
+    dst.device->memcpy_internal(dst, src, size);
+  }
+
   /**
    * Dump Offline-cache data to disk
    */
@@ -114,7 +119,12 @@ class ProgramImpl {
     return kDeviceNullPtr;
   }
 
-  virtual DeviceAllocation allocate_memory_on_device(std::size_t alloc_size, uint64 *result_buffer) {
+  // R5: `host_visible=true` asks for host-mappable backing memory (Metal maps
+  // `host_read` allocations to MTLStorageModeShared). Backends that allocate
+  // host memory anyway may ignore it.
+  virtual DeviceAllocation allocate_memory_on_device(std::size_t alloc_size,
+                                                     uint64 *result_buffer,
+                                                     bool host_visible = false) {
     return kDeviceNullAllocation;
   }
 

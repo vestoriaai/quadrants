@@ -175,7 +175,23 @@ struct TaskAttributes {
     };
     std::vector<ArgShapeRef> end_shape_product;
 
-    QD_IO_DEF(begin, end, const_begin, const_end, end_shape_product);
+    // M-line companion of `end_shape_product`: same extraction, but for range
+    // ends expressed as a product of scalar integer kernel arguments (the
+    // `for __t in range(__n0 * __n1)` launcher-arg pattern mujoco_qd emits for
+    // its materialized kernels, including the reverse-mode grad tasks). Each
+    // ref is one scalar arg load; the launch-time iteration bound is the
+    // product of the referenced values. `width` is the arg slot width in bytes
+    // (4 or 8) and `is_signed` selects the integer family, mirroring the
+    // `ArgLoadStmt` ret_type at capture time.
+    struct ArgScalarRef {
+      std::vector<int> arg_id;
+      int width{4};
+      int is_signed{1};
+      QD_IO_DEF(arg_id, width, is_signed);
+    };
+    std::vector<ArgScalarRef> end_scalar_arg_product;
+
+    QD_IO_DEF(begin, end, const_begin, const_end, end_shape_product, end_scalar_arg_product);
   };
   std::vector<BufferBind> buffer_binds;
   // Only valid when |task_type| is range_for.
@@ -195,8 +211,16 @@ struct TaskAttributes {
     HeapKind heap_kind{HeapKind::Float};
     uint32_t offset_in_elems_compile_time{0};
     uint32_t max_size_compile_time{0};
+    // perf/spirv-vector (+ perf/metal-slotw): f32-elem count one ENTRY of this stack occupies in
+    // the float heap. 1 for scalar slots; 4 for whole-tensor slots of width <=4 (padded vec4);
+    // 4*ceil(n/4) for wider values (one vec4 granule per chunk). Both metadata publishers (the
+    // host fast-path in `runtime/gfx/adstack_sizer_launch.cpp` and the device sizer shader, which
+    // reads it as the `entry_size_bytes` stack-header field) advance the float-heap prefix sum by
+    // `2 * max_size * slot_width_elems` and align vector slots' offsets up to a multiple of 4, so
+    // the vec4 heap view's index arithmetic stays exact.
+    uint32_t slot_width_elems{1};
     SerializedSizeExpr size_expr{};
-    QD_IO_DEF(heap_kind, offset_in_elems_compile_time, max_size_compile_time, size_expr);
+    QD_IO_DEF(heap_kind, offset_in_elems_compile_time, max_size_compile_time, slot_width_elems, size_expr);
   };
   // Captured upper bound on the per-task LCA-block-reaching thread count, derived at codegen time by walking the LCA
   // dominator chain and pattern-matching the gating condition. When set, the runtime dispatches a generic reducer

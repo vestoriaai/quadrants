@@ -276,6 +276,18 @@ int64_t evaluate_node_for_diagnose(const SerializedSizeExpr &expr,
       }
       return read_diagnose_external_tensor(node, resolved, prog, snapshot);
     }
+    case SizeExpr::Kind::ArgScalar: {
+      // §一百二十三 sizer2: scalar trip-count argument, resolved from the launch snapshot's mirrored int-arg
+      // values (same source `evaluate_arg_scalar` reads through the live launch context).
+      if (node.arg_id_path.empty()) {
+        return -1;
+      }
+      auto it = snapshot.scalar_int_args.find(node.arg_id_path.back());
+      if (it == snapshot.scalar_int_args.end()) {
+        return -1;
+      }
+      return it->second;
+    }
   }
   return -1;
 }

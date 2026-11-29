@@ -193,6 +193,35 @@ int64_t evaluate_external_tensor_read(const SerializedSizeExprNode &node,
   return v;
 }
 
+int64_t evaluate_arg_scalar(const SerializedSizeExprNode &node, LaunchContextBuilder *ctx, ReadSink *reads) {
+  QD_ASSERT_INFO(ctx != nullptr,
+                 "SerializedSizeExpr ArgScalar evaluated with no LaunchContextBuilder; the launcher must pass "
+                 "the current launch's context in to resolve scalar kernel arguments");
+  QD_ASSERT_INFO(!node.arg_id_path.empty(), "SerializedSizeExpr ArgScalar has empty arg_id_path");
+  std::vector<int> arg_indices(node.arg_id_path.begin(), node.arg_id_path.end());
+  // Scalar int slots are typed in the launch args struct (`LaunchContextBuilder::set_arg_int` stores i32 as
+  // int32 and i64 as int64), so the width must follow the captured `PrimitiveTypeID`; reading an i64 arg as
+  // int32 would truncate the trip count and undersize the stack.
+  const auto prim_dt = static_cast<PrimitiveTypeID>(node.const_value);
+  int64_t v = 0;
+  if (prim_dt == PrimitiveTypeID::i64) {
+    v = ctx->get_struct_arg_host<int64_t>(arg_indices);
+  } else {
+    v = static_cast<int64_t>(ctx->get_struct_arg_host<int32_t>(arg_indices));
+  }
+  if (reads != nullptr) {
+    AdStackCache::SizeExprReadObservation obs;
+    obs.kind = AdStackCache::SizeExprReadObservation::ArgScalarObs;
+    obs.snode_id = 0;
+    obs.arg_id_path = node.arg_id_path;
+    obs.arg_shape_axis = 0;
+    obs.prim_dt = static_cast<int>(prim_dt);
+    obs.observed_value = v;
+    reads->push_back(std::move(obs));
+  }
+  return v;
+}
+
 int64_t evaluate_external_tensor_shape(const SerializedSizeExprNode &node, LaunchContextBuilder *ctx, ReadSink *reads) {
   QD_ASSERT_INFO(ctx != nullptr,
                  "SerializedSizeExpr ExternalTensorShape evaluated with no LaunchContextBuilder; the launcher "
@@ -280,6 +309,11 @@ void enumerate_static_observations(const SerializedSizeExpr &expr,
       // value-comparison replay path needs since shapes have no gen counter. The shape value depends only on the
       // launch context, not on `bound_vars`, so recording it outside the iteration loop is safe.
       evaluate_external_tensor_shape(node, ctx, reads);
+      break;
+    case SizeExpr::Kind::ArgScalar:
+      // Same rationale as `ExternalTensorShape`: the arg value depends only on the launch context, so record the
+      // value-carrying observation outside any iteration loop.
+      evaluate_arg_scalar(node, ctx, reads);
       break;
     case SizeExpr::Kind::Add:
     case SizeExpr::Kind::Sub:
@@ -382,6 +416,8 @@ int64_t evaluate_node(const SerializedSizeExpr &expr,
       return evaluate_external_tensor_shape(node, ctx, reads);
     case SizeExpr::Kind::ExternalTensorRead:
       return evaluate_external_tensor_read(node, bound_vars, prog, ctx, reads);
+    case SizeExpr::Kind::ArgScalar:
+      return evaluate_arg_scalar(node, ctx, reads);
   }
   QD_ERROR("unreachable SerializedSizeExpr kind {}", node.kind);
   return 0;

@@ -10,6 +10,9 @@
 
 #include "picosha2.h"
 
+#include <dlfcn.h>
+#include <fstream>
+
 #include <vector>
 
 namespace quadrants::lang {
@@ -31,12 +34,112 @@ static std::vector<std::uint8_t> get_offline_cache_key_of_rets(const std::vector
   return serializer.data;
 }
 
+// A28: fingerprint the loaded quadrants shared object into the offline cache
+// key. Cached artifacts are compiled by THIS binary; a different wheel (new
+// codegen, different flags, different build type) must not reuse them even
+// when the Python sources and config are identical. Hashed once per process.
+static std::string get_loaded_lib_fingerprint() {
+  static const std::string fingerprint = [] {
+    Dl_info info{};
+    if (dladdr(reinterpret_cast<void *>(&get_loaded_lib_fingerprint), &info) == 0 ||
+        info.dli_fname == nullptr) {
+      return std::string("unavailable");
+    }
+    std::ifstream lib_file(info.dli_fname, std::ios::binary);
+    if (!lib_file) {
+      return std::string("unavailable");
+    }
+    std::string content((std::istreambuf_iterator<char>(lib_file)),
+                        std::istreambuf_iterator<char>());
+    return picosha2::hash256_hex_string(content);
+  }();
+  return fingerprint;
+}
+
+// Codegen-relevant QD_* environment variables, hashed into the offline cache
+// key. These envs gate IR passes (scalarize exemptions, vector adstack slots,
+// adjoint-SSA collapse, dead-push elimination) that change the compiled kernel
+// for an otherwise identical config, and they are NOT part of CompileConfig.
+// Without them in the key, a cache dir shared across A/B arms silently reuses
+// binaries compiled under a different env combination - the documented
+// "env not in cache key" false-positive class (house history: invalidated
+// verification results twice, and the §84 real-patient NaN handoff traced to
+// the same mechanism). Curated list on purpose: hashing the whole environment
+// would defeat the cache with unrelated vars (shell noise, tmp paths).
+// Runtime-only knobs (QD_DEBUG_ADSTACK diagnostics, QD_ADSTACK_HEAP_BUDGET_MB
+// dispatch footprint, QD_DUMP_IR) are deliberately excluded - they never
+// change the compiled binary.
+//
+// Read per call, NOT cached in a static: most gating sites in the transforms
+// read these envs per compile (transforms/scalarize.cpp QD_VECTOR_ADSTACK /
+// QD_ADJOINT_SSA / QD_VEC_EXEMPT_CMP / QD_VEC_EXEMPT_KEEP_STORE,
+// eliminate_recomputable_pushes.cpp QD_ELIM_MULTIPUSH_DEADPUSH), and the
+// python L1 config_hasher mirror reads them per call too. A static-once
+// snapshot (as introduced in 182f17313) diverges from both whenever an env
+// flips mid-process: the artifact compiled under the *new* value gets stored
+// under the *stale* fingerprint, so a later process that boots with the
+// original env silently loads that wrong binary - the exact cross-env reuse
+// class this fingerprint exists to prevent. Only called per kernel
+// cache-key computation, so the getenv cost is negligible.
+static std::string get_codegen_env_fingerprint() {
+  static const std::vector<std::string> codegen_envs = {
+      "QD_SCALARIZE_VEC_EXEMPT", "QD_VECTOR_ADSTACK",    "QD_ADJOINT_SSA",
+      "QD_VEC_EXEMPT_MAXW",      "QD_VEC_EXEMPT_CMP",    "QD_VEC_EXEMPT_KEEP_STORE",
+      "QD_ELIM_MULTIPUSH_DEADPUSH",
+      // perf/vec-selective (P2a): flips the whole family above per kernel
+      // class, so it changes the compiled binary for an identical config.
+      "QD_VEC_SELECTIVE",
+      // perf/adstack-meta-lift: moves the per-alloca AdStackMetadata loads to
+      // the task entry block in SPIR-V codegen, so it changes the compiled
+      // binary for an identical config.
+      "QD_ADSTACK_META_LIFT",
+      // perf/seg-grid-const: scalar-int-arg range ends skip the global-tmp
+      // device roundtrip (prep serial task + volatile read-back).
+      "QD_SEG_GRID_CONST",
+      // const-LHS logical fold split off after the flaky CPU-side OOB store
+      // incident; controls the fold independently of the demote.
+      "QD_LOGIC_FOLD",
+      // §一百二十二 adfix: saturating adstack push bound check on the release
+      // inline push (LLVM) and the SPIR-V push/pop. Changes the compiled
+      // kernel on both backends; =0 restores the unguarded instruction
+      // sequence.
+      "QD_ADSTACK_GUARD",
+      // P2b LSE-2/LSE-3 (§一百二十八): IR-layer adstack transforms at the tail
+      // of offload_to_executable (push->load-top SSA relay; per-lane stack quad
+      // fusion into Tensor[4] slots). Both change the compiled kernel.
+      "QD_ADSTACK_LSE2",
+      "QD_ADSTACK_LSE3",
+      // M1 tensor-native form gate (素材-tensor-native-迁移评估 §4.1): per-kernel
+      // reverse-compile form channel (stackless make_adjoint + residual plan +
+      // scalarize exempt arm). A different whitelist value is a different
+      // binary for the same config, so the raw env must reach the key.
+      "QD_TN_NATIVE",
+      // [row-map] (§一百六十二⑤①) int atomic claim-counter reset in make_adjoint;
+      // =0 rollback arm compiles a different reverse kernel, so the raw env
+      // must reach the key (§一百五十七 unfingerprinted-arm cache-alias lesson).
+      "QD_ROWMAP",
+  };
+  BinaryOutputSerializer serializer;
+  serializer.initialize();
+  for (const auto &name : codegen_envs) {
+    const char *val = std::getenv(name.c_str());
+    serializer(name);
+    serializer(val == nullptr ? std::string("<unset>") : std::string(val));
+  }
+  serializer.finalize();
+  return picosha2::hash256_hex_string(serializer.data);
+}
+
 static std::vector<std::uint8_t> get_offline_cache_key_of_compile_config(const CompileConfig &config) {
   BinaryOutputSerializer serializer;
   serializer.initialize();
+  serializer(get_loaded_lib_fingerprint());
+  serializer(get_codegen_env_fingerprint());
   serializer(config.arch);
   serializer(config.debug);
   serializer(config.cfg_optimization);
+  serializer(config.cfg_auto_skip_threshold);
+  serializer(config.advanced_optimization_auto_skip_threshold);
   serializer(config.check_out_of_bound);
   serializer(config.opt_level);
   serializer(config.external_optimization_level);
@@ -73,6 +176,8 @@ static std::vector<std::uint8_t> get_offline_cache_key_of_compile_config(const C
   serializer(config.ad_stack_experimental_enabled);
   serializer(config.ad_stack_size);
   serializer(config.ad_stack_sparse_threshold_bytes);
+  serializer(config.spirv_vectorize);
+  serializer(config.reassociate);
   serializer(config.random_seed);
   serializer(config.make_mesh_block_local);
   serializer(config.optimize_mesh_reordered_mapping);

@@ -1,8 +1,12 @@
 // TODO: gradually cppize statements.h
+#include <cstdlib>
+#include <cstring>
+#include <typeinfo>
 #include "quadrants/ir/statements.h"
 #include "quadrants/util/bit.h"
 #include "quadrants/program/kernel.h"
 #include "quadrants/program/function.h"
+#include "quadrants/ir/transforms.h"
 
 namespace quadrants::lang {
 
@@ -96,6 +100,27 @@ MatrixPtrStmt::MatrixPtrStmt(Stmt *origin_input, Stmt *offset_input, const Debug
   origin = origin_input;
   offset = offset_input;
   this->dbg_info = dbg_info;
+  if (const char *a42_dbg = std::getenv("QD_A42_DEBUG")) {
+    if (std::string(a42_dbg) == "1" && !origin->is<AllocaStmt>() && !origin->is<GlobalTemporaryStmt>() &&
+        !origin->is<ExternalPtrStmt>() && !origin->is<MatrixOfGlobalPtrStmt>() &&
+        !origin->is<MatrixOfMatrixPtrStmt>() && !origin->is<ThreadLocalPtrStmt>() &&
+        !origin->is<GlobalPtrStmt>() && !origin->is<GetChStmt>() && !origin->is<AdStackLoadTopStmt>() &&
+        !origin->is<MatrixPtrStmt>()) {
+      std::printf("[A42DBG] MatrixPtrStmt rejected origin=%p RA=%p class=%s\n", (void *)origin,
+                  __builtin_return_address(0),
+                  origin->is<AdStackAccAdjointStmt>() ? "AdStackAccAdjointStmt" : origin->is<AdStackAllocaStmt>() ? "AdStackAllocaStmt" : origin->is<AdStackLoadTopAdjStmt>() ? "AdStackLoadTopAdjStmt" : origin->is<AdStackPopStmt>() ? "AdStackPopStmt" : origin->is<AdStackPushStmt>() ? "AdStackPushStmt" : origin->is<ArgLoadStmt>() ? "ArgLoadStmt" : origin->is<AssertStmt>() ? "AssertStmt" : origin->is<AtomicOpStmt>() ? "AtomicOpStmt" : origin->is<BinaryOpStmt>() ? "BinaryOpStmt" : origin->is<BitStructStoreStmt>() ? "BitStructStoreStmt" : origin->is<BlockCornerIndexStmt>() ? "BlockCornerIndexStmt" : origin->is<BlockLocalPtrStmt>() ? "BlockLocalPtrStmt" : origin->is<ClearListStmt>() ? "ClearListStmt" : origin->is<ConstStmt>() ? "ConstStmt" : origin->is<ContinueStmt>() ? "ContinueStmt" : origin->is<DecorationStmt>() ? "DecorationStmt" : origin->is<ExternalFuncCallStmt>() ? "ExternalFuncCallStmt" : origin->is<ExternalTensorBasePtrStmt>() ? "ExternalTensorBasePtrStmt" : origin->is<ExternalTensorShapeAlongAxisStmt>() ? "ExternalTensorShapeAlongAxisStmt" : origin->is<FuncCallStmt>() ? "FuncCallStmt" : origin->is<GetElementStmt>() ? "GetElementStmt" : origin->is<GetRootStmt>() ? "GetRootStmt" : origin->is<GlobalLoadStmt>() ? "GlobalLoadStmt" : origin->is<GlobalStoreStmt>() ? "GlobalStoreStmt" : origin->is<GlobalThreadIndexStmt>() ? "GlobalThreadIndexStmt" : origin->is<IfStmt>() ? "IfStmt" : origin->is<IntegerOffsetStmt>() ? "IntegerOffsetStmt" : origin->is<InternalFuncStmt>() ? "InternalFuncStmt" : origin->is<LinearizeStmt>() ? "LinearizeStmt" : origin->is<LocalLoadStmt>() ? "LocalLoadStmt" : origin->is<LocalStoreStmt>() ? "LocalStoreStmt" : origin->is<LoopIndexStmt>() ? "LoopIndexStmt" : origin->is<LoopLinearIndexStmt>() ? "LoopLinearIndexStmt" : origin->is<LoopUniqueStmt>() ? "LoopUniqueStmt" : origin->is<MatrixInitStmt>() ? "MatrixInitStmt" : origin->is<MeshForStmt>() ? "MeshForStmt" : origin->is<MeshIndexConversionStmt>() ? "MeshIndexConversionStmt" : origin->is<MeshPatchIndexStmt>() ? "MeshPatchIndexStmt" : origin->is<MeshRelationAccessStmt>() ? "MeshRelationAccessStmt" : origin->is<OffloadedStmt>() ? "OffloadedStmt" : origin->is<PrintStmt>() ? "PrintStmt" : origin->is<RandStmt>() ? "RandStmt" : origin->is<RangeAssumptionStmt>() ? "RangeAssumptionStmt" : origin->is<RangeForStmt>() ? "RangeForStmt" : origin->is<ReferenceStmt>() ? "ReferenceStmt" : origin->is<ReturnStmt>() ? "ReturnStmt" : origin->is<SNodeLookupStmt>() ? "SNodeLookupStmt" : origin->is<SNodeOpStmt>() ? "SNodeOpStmt" : origin->is<StructForStmt>() ? "StructForStmt" : origin->is<TernaryOpStmt>() ? "TernaryOpStmt" : origin->is<UnaryOpStmt>() ? "UnaryOpStmt" : origin->is<WhileControlStmt>() ? "WhileControlStmt" : origin->is<WhileStmt>() ? "WhileStmt" : "TRULY-OTHER");
+    }
+  }
+  if (const char *a42_dbg = std::getenv("QD_A42_DEBUG")) {
+    if (std::string(a42_dbg) == "1" && !origin->is<AllocaStmt>() && !origin->is<GlobalTemporaryStmt>() &&
+        !origin->is<ExternalPtrStmt>() && !origin->is<MatrixOfGlobalPtrStmt>() &&
+        !origin->is<MatrixOfMatrixPtrStmt>() && !origin->is<ThreadLocalPtrStmt>() &&
+        !origin->is<GlobalPtrStmt>() && !origin->is<GetChStmt>() && !origin->is<AdStackLoadTopStmt>() &&
+        !origin->is<MatrixPtrStmt>()) {
+      std::printf("[A42DBG] MatrixPtrStmt rejected origin=%p RA=%p true_type=%s\n", (void *)origin,
+                  __builtin_return_address(0), typeid(*origin).name());
+    }
+  }
 
   if (origin->is<AllocaStmt>() || origin->is<GlobalTemporaryStmt>() || origin->is<ExternalPtrStmt>() ||
       origin->is<MatrixOfGlobalPtrStmt>() || origin->is<MatrixOfMatrixPtrStmt>() || origin->is<ThreadLocalPtrStmt>() ||
@@ -112,10 +137,13 @@ MatrixPtrStmt::MatrixPtrStmt(Stmt *origin_input, Stmt *offset_input, const Debug
     element_type() = origin->ret_type.get_element_type();
     element_type().set_is_pointer(true);
   } else {
+    std::string origin_ir;
+    irpass::print(origin, &origin_ir);
     QD_ERROR(
         "MatrixPtrStmt must be used for AllocaStmt / GlobalTemporaryStmt "
         "(locally) or GlobalPtrStmt / MatrixOfGlobalPtrStmt / ExternalPtrStmt "
-        "(globally).")
+        "(globally). origin subtree:\n{}",
+        origin_ir)
   }
   QD_STMT_REG_FIELDS;
 }
@@ -358,6 +386,63 @@ std::string OffloadedStmt::task_type_name(TaskType tt) {
   return offloaded_task_type_name(tt);
 }
 
+namespace {
+
+// Recursive body walk shared by `OffloadedStmt::uses_block_tier_ops` / `uses_rand_stmt`.
+// `block_tier` is set by a shared alloca (`qd.simt.block.SharedArray` lowers to
+// `AllocaStmt(is_shared=true)`) or by a CPU block barrier / fence internal call; `has_rand` by
+// a `RandStmt`. Container statements are recursed into so barriers nested under `if` / inner
+// loops are still seen.
+void scan_block_tier_facts(const Block *block, bool *block_tier, bool *has_rand) {
+  for (const auto &s : block->statements) {
+    if (const auto *alloca = s->cast<AllocaStmt>(); alloca && alloca->is_shared) {
+      *block_tier = true;
+    } else if (const auto *internal_call = s->cast<InternalFuncStmt>(); internal_call) {
+      if (internal_call->func_name == "cpu_block_barrier" || internal_call->func_name == "cpu_block_mem_fence") {
+        *block_tier = true;
+      }
+    } else if (s->is<RandStmt>()) {
+      *has_rand = true;
+    }
+    if (const auto *if_stmt = s->cast<IfStmt>()) {
+      if (if_stmt->true_statements) {
+        scan_block_tier_facts(if_stmt->true_statements.get(), block_tier, has_rand);
+      }
+      if (if_stmt->false_statements) {
+        scan_block_tier_facts(if_stmt->false_statements.get(), block_tier, has_rand);
+      }
+    } else if (const auto *range_for = s->cast<RangeForStmt>()) {
+      scan_block_tier_facts(range_for->body.get(), block_tier, has_rand);
+    } else if (const auto *while_stmt = s->cast<WhileStmt>()) {
+      scan_block_tier_facts(while_stmt->body.get(), block_tier, has_rand);
+    } else if (const auto *struct_for = s->cast<StructForStmt>()) {
+      scan_block_tier_facts(struct_for->body.get(), block_tier, has_rand);
+    }
+  }
+}
+
+}  // namespace
+
+bool OffloadedStmt::uses_block_tier_ops() const {
+  if (!body) {
+    return false;
+  }
+  bool block_tier = false;
+  bool has_rand = false;
+  scan_block_tier_facts(body.get(), &block_tier, &has_rand);
+  return block_tier;
+}
+
+bool OffloadedStmt::uses_rand_stmt() const {
+  if (!body) {
+    return false;
+  }
+  bool block_tier = false;
+  bool has_rand = false;
+  scan_block_tier_facts(body.get(), &block_tier, &has_rand);
+  return has_rand;
+}
+
 std::unique_ptr<Stmt> OffloadedStmt::clone() const {
   auto new_stmt = std::make_unique<OffloadedStmt>(task_type, device, kernel_);
   new_stmt->snode = snode;
@@ -455,4 +540,21 @@ BitStructType *BitStructStoreStmt::get_bit_struct() const {
   return ptr->as<SNodeLookupStmt>()->snode->dt->as<BitStructType>();
 }
 
+// Sized deallocation is the only usual form declared on Stmt, so every
+// statement free funnels here. Under QD_IR_AUDIT=1 the block is poisoned and
+// deliberately leaked: the address can never be recycled, which turns the IR
+// verifier's address-set operand check into a deterministic dangling-use
+// detector (address-recycled false negatives otherwise swallow exactly the
+// statement-UAF class of ledger A37).
+void Stmt::operator delete(void *ptr, std::size_t size) noexcept {
+  static const bool quarantine = std::getenv("QD_IR_AUDIT") != nullptr;
+  if (quarantine) {
+    std::memset(ptr, 0xDD, size);
+    return;
+  }
+  ::operator delete(ptr, size);
+}
+
 }  // namespace quadrants::lang
+
+
