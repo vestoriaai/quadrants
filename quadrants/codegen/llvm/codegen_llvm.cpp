@@ -704,6 +704,38 @@ void TaskCodeGenLLVM::visit(BinaryOpStmt *stmt) {
   auto op = stmt->op_type;
   auto ret_type = stmt->ret_type;
 
+  // [cuda_bringup K3] Aggregate (struct/array) element-wise arithmetic: the
+  // autodiff tensor-form adjoint emits BinaryOpStmt over vec3 aggregates
+  // (e.g. pos += vel * dt in integrate reverse-grad). The scalar CreateFMul
+  // path below produces `fmul [3 x float] %a, %b`, which the LLVM verifier
+  // rejects ("Floating-point arithmetic operators only work with
+  // floating-point types") and aborts the whole CUDA bring-up. Expand
+  // element-wise: extractvalue -> scalar op -> insertvalue.
+  {
+    auto *lhs_ty = llvm_val[stmt->lhs] ? llvm_val[stmt->lhs]->getType() : nullptr;
+    if (lhs_ty && (lhs_ty->isAggregateType())) {
+      auto *rhs_ty = llvm_val[stmt->rhs]->getType();
+      QD_ASSERT(lhs_ty == rhs_ty);
+      llvm::Value *acc = llvm::UndefValue::get(lhs_ty);
+      auto *st = llvm::cast<llvm::StructType>(lhs_ty);
+      for (unsigned i = 0; i < st->getNumElements(); ++i) {
+        auto *l = builder->CreateExtractValue(llvm_val[stmt->lhs], i);
+        auto *rr = builder->CreateExtractValue(llvm_val[stmt->rhs], i);
+        llvm::Value *e = nullptr;
+        switch (op) {
+          case BinaryOpType::add: e = builder->CreateFAdd(l, rr); break;
+          case BinaryOpType::sub: e = builder->CreateFSub(l, rr); break;
+          case BinaryOpType::mul: e = builder->CreateFMul(l, rr); break;
+          case BinaryOpType::div: e = builder->CreateFDiv(l, rr); break;
+          default: QD_NOT_IMPLEMENTED;
+        }
+        acc = builder->CreateInsertValue(acc, e, i);
+      }
+      llvm_val[stmt] = acc;
+      return;
+    }
+  }
+
   if (op == BinaryOpType::add) {
     if (is_real(stmt->ret_type.get_element_type())) {
       llvm_val[stmt] = builder->CreateFAdd(llvm_val[stmt->lhs], llvm_val[stmt->rhs]);
