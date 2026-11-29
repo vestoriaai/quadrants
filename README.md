@@ -1,5 +1,12 @@
 # What is Quadrants?
 
+> **本仓 fork 分支说明（vestoriaai fork，2026-11-28）**：主开发分支 = **`qd2_main`** ——
+> 基于官方 quadrants（upstream = Genesis-Embodied-AI/quadrants，官方 main 已合并）的
+> **二次开发版本（qd2 线）**，按 qd 开发标准维护（纪律见 simtest 仓
+> `docs/QD_DEV_TEST_FLOW.md`；feature 台账见 `docs/robostudio_features.md`）。
+> `robostudio-main` = P1 阶段历史线存档（内容与 qd2_main @ 6adf2fdf 同值）；
+> `origin`（Genesis-Embodied-AI）仅作上游同步用，**勿向 origin 推送**。
+
 Quadrants is a high-performance multi-platform compiler for physics simulation being continuously developed by [Genesis AI](https://genesis-ai.company/).
 
 It is designed for large-scale physics simulation and robotics workloads. It compiles Python code into highly optimized parallel kernels that run on:
