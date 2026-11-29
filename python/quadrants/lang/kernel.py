@@ -1423,10 +1423,26 @@ class Kernel(FuncBase):
         if self.autodiff_mode in (_NONE, _VALIDATION) and self.runtime.target_tape and not self.runtime.grad_replaced:
             self.runtime.target_tape.insert(self, py_args)
 
+        enforced_opt_level = False
         if self.autodiff_mode != _NONE and impl.current_cfg().opt_level == 0:
             _logging.warn("""opt_level = 1 is enforced to enable gradient computation.""")
             impl.current_cfg().opt_level = 1
+            enforced_opt_level = True
+        # cuda bring-up CPU-10 补充 23: the enforcement above used to mutate the
+        # GLOBAL compile config and never restore it — after the first grad-mode
+        # kernel compiled, every subsequent kernel in the process (including
+        # plain NONE-mode physics-step kernels) silently compiled at
+        # opt_level=1. That changed the solver launch structure (-130 launches
+        # observed on x64) and the numeric form (FMA contraction), so AD=1
+        # eager cycles stopped matching AD=0 eager bitwise — the direct
+        # mechanism behind the plan-AD replay bitwise-gate failures on x64
+        # (arm64 internal wheels default opt_level=1 and never fire this path,
+        # which is why the asymmetry only shows on low-optimization configs).
+        # Scope the bump to THIS compilation: raise -> compile -> restore, so
+        # the global config keeps the caller's semantics after dispatch.
         key = self.ensure_compiled(*py_args)  # type: ignore[arg-type]
+        if enforced_opt_level:
+            impl.current_cfg().opt_level = 0
         self._last_launch_key = key
         kernel_cpp = self.materialized_kernels[key]
         compiled_kernel_data = self.compiled_kernel_data_by_key.get(key, None)
