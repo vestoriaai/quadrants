@@ -30,6 +30,10 @@
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/LegacyPassManager.h"
 #include "llvm/Support/DynamicLibrary.h"
+
+#if defined(__linux__)
+#include <dlfcn.h>
+#endif
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Support/Error.h"
 #include "llvm/Target/TargetMachine.h"
@@ -139,7 +143,8 @@ class JITSessionCPU : public JITSession {
     // once per process so dlsym(RTLD_DEFAULT) resolves it. No-op elsewhere
     // (macOS: libc++ already global via two-level namespace +
     // flat_lookup; static-linked builds don't need it).
-    llvm::sys::DynamicLibrary::loadPermanentLibrary("libstdc++.so.6");
+    // no-op if already loaded; RTLD_GLOBAL promotes symbols to the process scope
+    ::dlopen("libstdc++.so.6", RTLD_LAZY | RTLD_GLOBAL);
 #endif
 #if defined(__linux__) && defined(__aarch64__)
     // On ELF-based targets LLVM's ORC JIT expects the object layer to claim
