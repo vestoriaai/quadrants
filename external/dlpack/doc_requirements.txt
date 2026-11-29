@@ -1,0 +1,4 @@
+Sphinx==8.*
+pydata-sphinx-theme==0.16.*
+breathe>=4.36.0
+pylint==2.17.*

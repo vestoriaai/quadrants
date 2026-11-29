@@ -16,6 +16,8 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdio>
+#include <string>
 #include <cmath>
 #include <cstdarg>
 #include <cstdlib>

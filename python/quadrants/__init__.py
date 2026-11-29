@@ -1,5 +1,19 @@
 # type: ignore
+import ctypes as _ctypes
+import sys as _sys
 from typing import TYPE_CHECKING as _TYPE_CHECKING
+
+# [Linux JIT] Load libstdc++ into the RTLD_GLOBAL group before importing the
+# compiled core. The ORC JIT resolves runtime-module externals through the
+# process symbol table; Python loads extension modules with RTLD_LOCAL, so a
+# locally-loaded libstdc++ is invisible to the JIT and every kernel launch
+# dies with "JIT session error: Symbols not found: _ZNKSt7__cxx11...". ctypes
+# is self-contained (no env vars, no user-side dlopenflag changes).
+if _sys.platform == "linux":
+    try:
+        _ctypes.CDLL("libstdc++.so.6", mode=_ctypes.RTLD_GLOBAL)
+    except OSError:
+        pass  # already global, or a libc++-only environment
 
 from quadrants._lib import core as _qd_core
 
