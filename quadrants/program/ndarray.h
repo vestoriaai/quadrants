@@ -56,6 +56,14 @@ class QD_DLL_EXPORT Ndarray {
   std::vector<int> shape;
   ExternalArrayLayout layout{ExternalArrayLayout::kNull};
   DebugInfo dbg_info;
+  // CPU-10 补充 30: cached D2H staging for `read()`. `read_int` sits on the
+  // solver's per-iteration convergence path; the per-call staging allocation
+  // is MANAGED (host_read param) and allocate_memory() sync-memsets it — a
+  // memset on a GPU-resident managed page costs ~100µs of driver work per
+  // read (CUPTI "Memset (Managed)" on humanoid). Element size is constant
+  // per array, so one cached staging serves every read; released with the
+  // Ndarray (DeviceAllocationGuard frees at program teardown order).
+  mutable DeviceAllocationUnique read_staging_;
 
   std::vector<int> get_element_shape() const;
   DataType get_element_data_type() const;
