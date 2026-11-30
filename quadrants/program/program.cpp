@@ -41,6 +41,9 @@
 #if defined(_M_X64) || defined(__x86_64)
 // For _MM_SET_FLUSH_ZERO_MODE
 #include <xmmintrin.h>
+#if defined(QD_WITH_CUDA)
+#include "quadrants/rhi/cuda/cuda_context.h"
+#endif
 #endif  // defined(_M_X64) || defined(__x86_64)
 
 namespace quadrants::lang {
@@ -181,6 +184,11 @@ void Program::launch_kernel_in_batch(const CompiledKernelData &compiled_kernel_d
 }
 
 void Program::launch_kernel(const CompiledKernelData &compiled_kernel_data, LaunchContextBuilder &ctx) {
+  // CPU-10 补充 26 (capture diag): per-launch current-stream trace
+  if (std::getenv("QD_CAPTURE_BACKTRACE") != nullptr) {
+    std::fprintf(stderr, "[lk] cur_stream=%p\n",
+                 quadrants::lang::CUDAContext::get_instance().get_stream());
+  }
   // Diagnose-snapshot capture strategy depends on when the overflow check fires relative to ctx lifetime:
   //   - SPIR-V backends poll the overflow flag at `synchronize()` time, by which point the launch ctx is
   //     long gone; capture eagerly here, before the CPU launcher's `set_host_accessible_ndarray_ptrs`
@@ -520,6 +528,20 @@ bool program_capture_depth() {
 
 void *program_capture_stream() {
   return g_program_capture_stream;
+}
+
+void Program::reset_current_cuda_stream() {
+  if (std::getenv("QD_CAPTURE_BACKTRACE") != nullptr) {
+    std::fprintf(stderr, "[reset-cur] default_stream_=%p\n", default_stream_);
+  }
+  stream_manager().set_current_stream(reinterpret_cast<uint64>(default_stream_));  // 0 ⇒ legacy null stream
+}
+
+void Program::set_default_cuda_stream(uint64 stream_handle) {
+  default_stream_ = reinterpret_cast<void *>(stream_handle);
+  // the default stream IS the launch stream from this moment (whole-step
+  // stream capture sets it once; every qd_stream=None launch inherits it)
+  stream_manager().set_current_stream(reinterpret_cast<uint64>(stream_handle));
 }
 
 void Program::capture_begin() {

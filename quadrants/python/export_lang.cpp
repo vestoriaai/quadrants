@@ -583,6 +583,9 @@ void export_lang(nb::module_ &m) {
       .def("launch_kernel", &Program::launch_kernel)
       .def("capture_begin", static_cast<void (Program::*)()>(&Program::capture_begin))
       .def("capture_begin", static_cast<void (Program::*)(uint64)>(&Program::capture_begin), nb::arg("stream_handle"))
+      .def("set_default_cuda_stream", [](Program *p, uint64 h) { p->set_default_cuda_stream(h); })
+      .def("reset_current_cuda_stream", [](Program *p) { p->reset_current_cuda_stream(); })
+      .def("capture_active", &Program::capture_active)
       .def("capture_end", &Program::capture_end)
       .def(
           "launch_kernel_batch",

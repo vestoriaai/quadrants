@@ -363,15 +363,13 @@ void KernelLauncher::launch_llvm_kernel(Handle handle, LaunchContextBuilder &ctx
   // (synchronize while capturing). With all-sgid-zero single-stream launches
   // the same-stream ordering already guarantees HtoD→kernel visibility, so
   // the barrier is only load-bearing for the multi-stream group path.
-  const bool capture_guard = [&] {
-    auto *pg = executor->get_program();
-    return pg != nullptr && pg->capture_active();
-  }();
+  // CPU-10 补充 26: 进程级 capture 深度(program.cpp 全局), 不依赖
+  // executor->get_program()(部分 launcher 路径 backref 为空)。
+  const bool capture_guard = quadrants::lang::program_capture_depth() > 0;
   const bool single_stream_explicit = (active_stream != nullptr);
   static std::atomic<int> as_dbg{0};
   if (std::getenv("QD_CAPTURE_BACKTRACE") != nullptr) {
-    auto *pg = executor->get_program();
-    if (pg != nullptr && pg->capture_active() && as_dbg++ < 3) {
+    if (quadrants::lang::program_capture_depth() > 0 && as_dbg++ < 3) {
       std::fprintf(stderr, "[launch-stream] active=%p capture=on\n", (void *)active_stream);
     }
   }

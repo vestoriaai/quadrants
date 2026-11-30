@@ -1072,7 +1072,7 @@ class Kernel(FuncBase):
                 prog.launch_kernel(compiled_kernel_data, launch_ctx)
             finally:
                 if stream_handle:
-                    prog.set_current_cuda_stream(0)
+                    prog.reset_current_cuda_stream()
         except Exception as e:
             e = handle_exception_from_cpp(e)
             if impl.get_runtime().print_full_traceback:

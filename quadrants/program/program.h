@@ -375,6 +375,15 @@ class QD_DLL_EXPORT Program {
   // cpu = direct dispatch); the whole-step graph capture consumes it.
   void capture_begin();
   void capture_begin(uint64 stream_handle);
+  // CPU-10 补充 26: program-level default CUDA stream. The per-launch path
+  // resets the current stream to 0 (legacy) after each launch; with a default
+  // stream set, the reset resolves to it instead — enabling whole-step
+  // stream capture without threading qd_stream through every call site.
+  void set_default_cuda_stream(uint64 stream_handle);
+  uint64 get_default_cuda_stream() const {
+    return reinterpret_cast<uint64>(default_stream_);
+  }
+  void reset_current_cuda_stream();
   void capture_end();
   bool capture_active() const {
     return program_capture_depth() > 0;
@@ -434,6 +443,7 @@ class QD_DLL_EXPORT Program {
   // Once we migrated these implementations to ProgramImpl, lower-level objects could store ProgramImpl rather than
   // Program.
   std::vector<Ndarray *> capture_deferred_erases_;
+  void *default_stream_{nullptr};
 
  private:
   CompileConfig compile_config_;
