@@ -581,6 +581,9 @@ void export_lang(nb::module_ &m) {
       .def("get_graphics_device", [](Program *program) { return program->get_graphics_device(); })
       .def("compile_kernel", &Program::compile_kernel, nb::rv_policy::reference)
       .def("launch_kernel", &Program::launch_kernel)
+      .def("capture_begin", static_cast<void (Program::*)()>(&Program::capture_begin))
+      .def("capture_begin", static_cast<void (Program::*)(uint64)>(&Program::capture_begin), nb::arg("stream_handle"))
+      .def("capture_end", &Program::capture_end)
       .def(
           "launch_kernel_batch",
           [](Program *self, const nb::list &items) {

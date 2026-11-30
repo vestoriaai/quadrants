@@ -1,6 +1,8 @@
 #pragma once
 
 #include <mutex>
+#include <execinfo.h>
+#include <cstdlib>
 
 #include "quadrants/common/dynamic_loader.h"
 #include "quadrants/common/core.h"
@@ -91,6 +93,20 @@ class CUDADriverFunction {
   // Note: CUDA driver API passes everything as value
   void operator()(Args... args) {
     auto err = call(args...);
+    if (err != 0) {
+      // CPU-10 补充 26 (cuda capture line): name the offending host call site
+      // when a launch fails inside stream capture — QD_CAPTURE_BACKTRACE=1.
+      if (std::getenv("QD_CAPTURE_BACKTRACE") != nullptr) {
+        void *bt[32];
+        int n = backtrace(bt, 32);
+        char **syms = backtrace_symbols(bt, n);
+        std::fprintf(stderr, "[capture-bt] %s\n", get_error_message(err).c_str());
+        for (int i = 0; i < n && i < 24; ++i)
+          std::fprintf(stderr, "  bt[%02d] %s\n", i, syms[i]);
+        std::fflush(stderr);
+        free(syms);
+      }
+    }
     QD_ERROR_IF(err, get_error_message(err));
   }
 

@@ -26,6 +26,18 @@ class KernelLauncher : public LLVM::KernelLauncher {
     void *arg_buffer_dev_ptr{nullptr};
     std::size_t arg_buffer_capacity{0};
     void *runtime_context_dev_ptr{nullptr};
+    // CPU-10 补充 26 (cuda bring-up capture line): pinned host staging. During
+    // stream capture, pageable HtoD/DtoH are synchronous and therefore
+    // forbidden — the per-launch arg/result staging used to be plain heap
+    // (pageable), which both blocked capture and serialized every eager launch
+    // (~222 pageable copies/step on the humanoid bench). Per-handle pinned
+    // scratch keyed to ONE stream (stream change ⇒ ephemeral fallback, race
+    // note above still applies). QD_LAUNCHER_PINNED=0 reverts.
+    char *pinned_host_arg{nullptr};
+    std::size_t pinned_host_arg_cap{0};
+    char *pinned_host_result{nullptr};
+    std::size_t pinned_host_result_cap{0};
+    void *scratch_stream{nullptr};
   };
 
  public:

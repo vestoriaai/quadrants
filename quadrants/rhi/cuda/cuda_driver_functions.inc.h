@@ -34,6 +34,7 @@ PER_CUDA_FUNCTION(malloc_managed, cuMemAllocManaged, void **, std::size_t, uint3
 PER_CUDA_FUNCTION(memset, cuMemsetD8_v2, void *, uint8, std::size_t);
 PER_CUDA_FUNCTION(memset_async, cuMemsetD8Async, void *, uint8, std::size_t, void *);
 PER_CUDA_FUNCTION(memsetd32, cuMemsetD32_v2, void *, uint32, std::size_t);
+PER_CUDA_FUNCTION(memsetd32_async, cuMemsetD32Async, void *, uint32, std::size_t, void *);
 PER_CUDA_FUNCTION(mem_free, cuMemFree_v2, void *);
 PER_CUDA_FUNCTION(mem_free_async_impl, cuMemFreeAsync, void *, void *);
 PER_CUDA_FUNCTION(mem_alloc_host, cuMemAllocHost_v2, void **, std::size_t);

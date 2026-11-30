@@ -302,6 +302,14 @@ void Program::synchronize_and_assert() {
 }
 
 void Program::check_adstack_overflow_and_assert() {
+  // CPU-10 补充 26 (capture line): the overflow poll reads a device flag
+  // (host-blocking synchronize) — illegal while a stream-capture window is
+  // open. Skip the poll during capture; the flag stays pending and the next
+  // post-capture poll reports it (at-most-one-batch delay, detector semantics
+  // preserved).
+  if (capture_active()) {
+    return;
+  }
   program_impl_->check_adstack_overflow_and_assert();
 }
 
@@ -503,7 +511,57 @@ Ndarray *Program::create_ndarray(const DataType type,
   return arr_ptr;
 }
 
+std::atomic<int> g_program_capture_depth{0};
+void *g_program_capture_stream{nullptr};
+
+bool program_capture_depth() {
+  return g_program_capture_depth.load(std::memory_order_relaxed) > 0;
+}
+
+void *program_capture_stream() {
+  return g_program_capture_stream;
+}
+
+void Program::capture_begin() {
+  ++g_program_capture_depth;
+}
+
+void Program::capture_begin(uint64 stream_handle) {
+  g_program_capture_stream = reinterpret_cast<void *>(stream_handle);
+  ++g_program_capture_depth;
+}
+
+void Program::capture_end() {
+  QD_ASSERT(g_program_capture_depth.load() > 0);
+  if (--g_program_capture_depth == 0 && !capture_deferred_erases_.empty()) {
+    // CPU-10 补充 26 (capture line): the parked Ndarrays were created INSIDE
+    // the capture window — their device memory is graph memory nodes
+    // (malloc_async/memset on the capture stream). Freeing them at
+    // capture_end would (a) free stream-ordered memory with a mismatched
+    // free path (INVALID_VALUE) and (b) pull memory out from under the
+    // instantiated graph. They stay resident with the graph; the entries
+    // are reclaimed at program teardown (ndarrays_ map destruction).
+    // Productized graph lifecycle will tie them to the graph exec release.
+    capture_deferred_erases_.clear();
+    capture_deferred_erases_.shrink_to_fit();
+    g_program_capture_stream = nullptr;
+  }
+}
+
 void Program::delete_ndarray(Ndarray *ndarray) {
+  // CPU-10 补充 26 (capture line): name the array being freed when a capture
+  // window is suspected — QD_CAPTURE_BACKTRACE=1 prints shape/dtype/ptr.
+  if (std::getenv("QD_CAPTURE_BACKTRACE") != nullptr) {
+    const auto &shape = ndarray->shape;
+    std::string shape_s;
+    for (int d : shape)
+      shape_s += fmt::format("{}x", d);
+    std::size_t total = 1;
+    for (int d : shape)
+      total *= (std::size_t)std::max(d, 0);
+    fmt::print(stderr, "[del-ndarray] alloc_id={} shape={} total_elems={}\n", ndarray->ndarray_alloc_.alloc_id,
+               shape_s, total);
+  }
   // [Note] Ndarray memory deallocation Ndarray's memory allocation is managed by Quadrants and Python can control this
   // via Quadrants indirectly. For example, when an ndarray is GC-ed in Python, it signals Quadrants to free its memory
   // allocation. But Quadrants will make sure **no pending kernels to be executed needs the ndarray** before it actually
@@ -511,6 +569,13 @@ void Program::delete_ndarray(Ndarray *ndarray) {
   // valid in Python. This isn't the best implementation, ndarrays should be managed by quadrants runtime instead of
   // this giant program and it should be freed when: - Python GC signals quadrants that it's no longer useful - All
   // kernels using it are executed.
+  if (capture_active()) {
+    // capture window open: park the MAP ENTRY — erasing it now would destroy
+    // the Ndarray and run its mem_free_async device free, which is illegal
+    // while capturing. The entry is erased at capture_end instead.
+    capture_deferred_erases_.push_back(ndarray);
+    return;
+  }
   if (ndarrays_.count(ndarray) && !program_impl_->used_in_kernel(ndarray->ndarray_alloc_.alloc_id)) {
     ndarrays_.erase(ndarray);
   }

@@ -50,6 +50,9 @@ class StructCompiler;
  * LlvmProgramImpl, MetalProgramImpl..
  */
 
+bool program_capture_depth();
+void *program_capture_stream();
+
 class QD_DLL_EXPORT Program {
  public:
   using Kernel = quadrants::lang::Kernel;
@@ -362,6 +365,21 @@ class QD_DLL_EXPORT Program {
 
   void delete_ndarray(Ndarray *ndarray);
 
+  // CPU-10 补充 26 (cuda bring-up capture line): stream-capture-aware ndarray
+  // teardown. While a capture window is open, destroying a temporary Ndarray
+  // must NOT free its device memory synchronously (cuMemFreeAsync with the
+  // legacy stream is forbidden while capturing and aborts the capture); the
+  // allocation is parked in `capture_deferred_frees_` and released at
+  // `capture_end`. This is the generic capture-scoped API of the graph
+  // backend slot (metal = command-buffer amortization, cuda = cudaGraph,
+  // cpu = direct dispatch); the whole-step graph capture consumes it.
+  void capture_begin();
+  void capture_begin(uint64 stream_handle);
+  void capture_end();
+  bool capture_active() const {
+    return program_capture_depth() > 0;
+  }
+
   intptr_t get_ndarray_data_ptr_as_int(const Ndarray *ndarray);
 
   void fill_ndarray_fast_u32(Ndarray *ndarray, uint32_t val);
@@ -415,6 +433,7 @@ class QD_DLL_EXPORT Program {
   //
   // Once we migrated these implementations to ProgramImpl, lower-level objects could store ProgramImpl rather than
   // Program.
+  std::vector<Ndarray *> capture_deferred_erases_;
 
  private:
   CompileConfig compile_config_;

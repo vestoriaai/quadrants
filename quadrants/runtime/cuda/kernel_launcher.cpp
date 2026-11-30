@@ -1,8 +1,10 @@
 #include <map>
 
+#include <cstring>
 #include "quadrants/runtime/cuda/kernel_launcher.h"
 #include "quadrants/runtime/cuda/cuda_utils.h"
 #include "quadrants/rhi/cuda/cuda_context.h"
+#include "quadrants/rhi/common/host_memory_pool.h"
 #include "quadrants/rhi/cuda/cuda_driver.h"
 #include "quadrants/rhi/cuda/cuda_stream_pin.h"
 #include "quadrants/runtime/llvm/llvm_runtime_executor.h"
@@ -356,6 +358,23 @@ void KernelLauncher::launch_llvm_kernel(Handle handle, LaunchContextBuilder &ctx
   // disengaged and main's sync semantics remain untouched. Closes the cross-stream-visibility break that
   // `cuMemAllocAsync`-pool buffers show on pre-Ampere hardware (Turing T4 faults at `cuLaunchKernel` with
   // `illegal-address` when consumer + producer streams differ) on the default-stream path.
+  // CPU-10 补充 26: during whole-step stream capture the launcher's
+  // cross-stream `stream_synchronize(active_stream)` calls are illegal
+  // (synchronize while capturing). With all-sgid-zero single-stream launches
+  // the same-stream ordering already guarantees HtoD→kernel visibility, so
+  // the barrier is only load-bearing for the multi-stream group path.
+  const bool capture_guard = [&] {
+    auto *pg = executor->get_program();
+    return pg != nullptr && pg->capture_active();
+  }();
+  const bool single_stream_explicit = (active_stream != nullptr);
+  static std::atomic<int> as_dbg{0};
+  if (std::getenv("QD_CAPTURE_BACKTRACE") != nullptr) {
+    auto *pg = executor->get_program();
+    if (pg != nullptr && pg->capture_active() && as_dbg++ < 3) {
+      std::fprintf(stderr, "[launch-stream] active=%p capture=on\n", (void *)active_stream);
+    }
+  }
   const bool all_sgid_zero = std::all_of(offloaded_tasks.begin(), offloaded_tasks.end(),
                                          [](const OffloadedTask &t) { return t.stream_parallel_group_id == 0; });
   const bool default_stream_path = (active_stream == nullptr) && all_sgid_zero;
@@ -368,10 +387,18 @@ void KernelLauncher::launch_llvm_kernel(Handle handle, LaunchContextBuilder &ctx
   const std::size_t needed_result = std::max(ctx.result_buffer_size, sizeof(uint64));
   if (needed_result > persistent_result_buffer_capacity_) {
     if (persistent_result_buffer_dev_ptr_ != nullptr) {
-      CUDADriver::get_instance().mem_free_async(persistent_result_buffer_dev_ptr_, nullptr);
+      // CPU-10 补充 26: free/alloc on the ACTIVE stream (nullptr = legacy
+      // stream, which stream capture rejects outright). Same-stream ordering
+      // still guarantees prior launches finished reading the old buffer.
+      const void *realloc_stream = active_stream;
+      CUDADriver::get_instance().mem_free_async(persistent_result_buffer_dev_ptr_,
+                                                const_cast<void *>(realloc_stream));
     }
     const std::size_t new_cap = std::max(needed_result, 2 * persistent_result_buffer_capacity_);
-    CUDADriver::get_instance().malloc_async(&persistent_result_buffer_dev_ptr_, new_cap, nullptr);
+    if (std::getenv("QD_CAPTURE_BACKTRACE") != nullptr) {
+      std::fprintf(stderr, "[malloc-site] result-realloc stream=%p\n", (void *)active_stream);
+    }
+    CUDADriver::get_instance().malloc_async(&persistent_result_buffer_dev_ptr_, new_cap, active_stream);
     persistent_result_buffer_capacity_ = new_cap;
   }
   device_result_buffer = static_cast<char *>(persistent_result_buffer_dev_ptr_);
@@ -446,7 +473,7 @@ void KernelLauncher::launch_llvm_kernel(Handle handle, LaunchContextBuilder &ctx
   // the subsequent `cuda_module->launch` reads `CUDAContext::stream_` (pinned to nullptr) so the kernel dispatch
   // serialises with the HtoD by null-stream ordering. Outside the fast path the barrier remains load-bearing because
   // HtoD on `active_stream` is async and per-group launches read it from a different stream.
-  if (transfers.size() > 0 && !default_stream_path) {
+  if (transfers.size() > 0 && !default_stream_path && !(capture_guard && single_stream_explicit)) {
     CUDADriver::get_instance().stream_synchronize(active_stream);
   }
   char *host_result_buffer = (char *)ctx.get_context().result_buffer;
@@ -457,40 +484,75 @@ void KernelLauncher::launch_llvm_kernel(Handle handle, LaunchContextBuilder &ctx
   // would race on the shared per-handle arg_buffer: the second call's memcpy can overwrite the buffer while the first
   // kernel is still reading it.  Allocate a per-call ephemeral buffer in that case; the stream-ordered free below
   // ensures the memory stays live until the kernel finishes.
-  const bool use_persistent_scratch = (active_stream == nullptr);
+  static const bool pinned_enabled = [] {
+    const char *v = std::getenv("QD_LAUNCHER_PINNED");
+    return v == nullptr || std::string(v) != "0";
+  }();
+  static const bool persist_explicit_scratch = [] {
+    const char *v = std::getenv("QD_LAUNCHER_PERSISTENT_SCRATCH");
+    return v == nullptr || std::string(v) != "0";
+  }();
+  bool use_persistent_scratch = (active_stream == nullptr) || persist_explicit_scratch;
   char *device_arg_buffer = nullptr;
   void *ephemeral_arg_buffer = nullptr;
-  // CPU-10 补充 25 (CUDA bring-up): the device-staging swap below used to
-  // leave `ctx.get_context().arg_buffer` pointing at the device staging buffer
-  // for the lifetime of the builder. Eager launches never noticed (a fresh
-  // LaunchContextBuilder per `Kernel.__call__`), but the plan-AD replay path
-  // REUSES recorded builders across launches — the second launch then wrote
-  // its ndarray pointers through `set_ndarray_ptrs` into the stale device
-  // staging VA (explicit-stream: freed at end of this launch; default-stream:
-  // launcher-owned scratch, wrong address space) and segfaulted on a PROT_NONE
-  // reservation (observed: `loss_terminal…_reverse_grad` reverse replay,
-  // fault VA 0x3024bfc20 inside the driver's PROT_NONE UVA reservation).
-  // Scope the swap: save the host pointer, launch, restore before returning.
+  // CPU-10 补充 26 (cuda bring-up capture line): stream capture requires all
+  // transfers to be from PINNED host memory (pageable async memcpy
+  // synchronizes and is forbidden while capturing) and disallows the
+  // per-launch ephemeral alloc/free churn for buffers allocated outside the
+  // capture. Per-handle pinned staging + stream-keyed persistent scratch make
+  // the explicit-stream path capture-safe — and convert the eager path's
+  // ~222 pageable copies/step into true async copies. QD_LAUNCHER_PINNED /
+  // QD_LAUNCHER_PERSISTENT_SCRATCH revert.
+  if (use_persistent_scratch && launcher_ctx.scratch_stream != nullptr &&
+      launcher_ctx.scratch_stream != static_cast<void *>(active_stream)) {
+    use_persistent_scratch = false;  // stream change ⇒ ephemeral fallback (multi-stream race safety)
+  }
+  char *host_arg_staging = nullptr;  // pinned host copy of ctx args (may be null ⇒ copy from ctx directly)
   char *host_arg_buffer_saved = nullptr;
   if (ctx.arg_buffer_size > 0) {
+    if (pinned_enabled && (use_persistent_scratch || active_stream != nullptr)) {
+      if (launcher_ctx.pinned_host_arg_cap < ctx.arg_buffer_size) {
+        if (launcher_ctx.pinned_host_arg != nullptr) {
+          HostMemoryPool::get_instance().release(launcher_ctx.pinned_host_arg_cap, launcher_ctx.pinned_host_arg);
+          launcher_ctx.pinned_host_arg = nullptr;
+        }
+        const std::size_t new_cap = std::max<std::size_t>(ctx.arg_buffer_size, 2 * launcher_ctx.pinned_host_arg_cap);
+        launcher_ctx.pinned_host_arg =
+            static_cast<char *>(HostMemoryPool::get_instance().allocate(new_cap, /*alignment=*/128));
+        launcher_ctx.pinned_host_arg_cap = new_cap;
+      }
+      std::memcpy(launcher_ctx.pinned_host_arg, ctx.get_context().arg_buffer, ctx.arg_buffer_size);
+      host_arg_staging = launcher_ctx.pinned_host_arg;
+    }
     if (use_persistent_scratch) {
       if (ctx.arg_buffer_size > launcher_ctx.arg_buffer_capacity) {
         if (launcher_ctx.arg_buffer_dev_ptr != nullptr) {
-          CUDADriver::get_instance().mem_free_async(launcher_ctx.arg_buffer_dev_ptr, nullptr);
+          CUDADriver::get_instance().mem_free_async(launcher_ctx.arg_buffer_dev_ptr, active_stream);
         }
         const std::size_t new_cap = std::max<std::size_t>(ctx.arg_buffer_size, 2 * launcher_ctx.arg_buffer_capacity);
-        CUDADriver::get_instance().malloc_async(&launcher_ctx.arg_buffer_dev_ptr, new_cap, nullptr);
+      if (std::getenv("QD_CAPTURE_BACKTRACE") != nullptr) {
+      std::fprintf(stderr, "[malloc-site] arg-scratch-grow stream=%p\n", (void *)active_stream);
+    }
+      CUDADriver::get_instance().malloc_async(&launcher_ctx.arg_buffer_dev_ptr, new_cap, active_stream);
         launcher_ctx.arg_buffer_capacity = new_cap;
       }
       device_arg_buffer = static_cast<char *>(launcher_ctx.arg_buffer_dev_ptr);
     } else {
+    if (std::getenv("QD_CAPTURE_BACKTRACE") != nullptr) {
+      std::fprintf(stderr, "[malloc-site] arg-ephemeral stream=%p\n", (void *)active_stream);
+    }
       CUDADriver::get_instance().malloc_async(&ephemeral_arg_buffer, ctx.arg_buffer_size, active_stream);
       device_arg_buffer = static_cast<char *>(ephemeral_arg_buffer);
     }
-    CUDADriver::get_instance().memcpy_host_to_device_async(device_arg_buffer, ctx.get_context().arg_buffer,
+    CUDADriver::get_instance().memcpy_host_to_device_async(device_arg_buffer,
+                                                           host_arg_staging != nullptr ? host_arg_staging
+                                                                                       : ctx.get_context().arg_buffer,
                                                            ctx.arg_buffer_size, active_stream);
     host_arg_buffer_saved = ctx.get_context().arg_buffer;
     ctx.get_context().arg_buffer = device_arg_buffer;
+    if (use_persistent_scratch && active_stream != nullptr) {
+      launcher_ctx.scratch_stream = static_cast<void *>(active_stream);
+    }
   }
 
   // Stage a device-side copy of `RuntimeContext` for the adstack sizer kernel on GPUs that cannot dereference plain
@@ -521,10 +583,17 @@ void KernelLauncher::launch_llvm_kernel(Handle handle, LaunchContextBuilder &ctx
   if (needs_sizer_device_ctx) {
     if (use_persistent_scratch) {
       if (launcher_ctx.runtime_context_dev_ptr == nullptr) {
-        CUDADriver::get_instance().malloc_async(&launcher_ctx.runtime_context_dev_ptr, sizeof(RuntimeContext), nullptr);
+    if (std::getenv("QD_CAPTURE_BACKTRACE") != nullptr) {
+      std::fprintf(stderr, "[malloc-site] rtctx-scratch stream=%p\n", (void *)active_stream);
+    }
+        CUDADriver::get_instance().malloc_async(&launcher_ctx.runtime_context_dev_ptr, sizeof(RuntimeContext),
+                                                active_stream);
       }
       device_context_ptr = launcher_ctx.runtime_context_dev_ptr;
     } else {
+    if (std::getenv("QD_CAPTURE_BACKTRACE") != nullptr) {
+      std::fprintf(stderr, "[malloc-site] rtctx-ephemeral stream=%p\n", (void *)active_stream);
+    }
       CUDADriver::get_instance().malloc_async(&ephemeral_context_ptr, sizeof(RuntimeContext), active_stream);
       device_context_ptr = ephemeral_context_ptr;
     }
@@ -547,8 +616,26 @@ void KernelLauncher::launch_llvm_kernel(Handle handle, LaunchContextBuilder &ctx
   // or the launcher-global `result_buffer`. All live until launcher destruction; the dtor handles the final
   // `mem_free_async`.  Ephemeral buffers (explicit-stream path) are freed below.
   if (ctx.result_buffer_size > 0) {
-    CUDADriver::get_instance().memcpy_device_to_host_async(host_result_buffer, device_result_buffer,
-                                                           ctx.result_buffer_size, active_stream);
+    if (pinned_enabled) {
+      // capture-safe + true-async on the device side; the final host-visible
+      // copy out of pinned staging is a blocking DtoH (result kernels are a
+      // tiny minority of launches).
+      if (launcher_ctx.pinned_host_result_cap < ctx.result_buffer_size) {
+        if (launcher_ctx.pinned_host_result != nullptr) {
+          HostMemoryPool::get_instance().release(launcher_ctx.pinned_host_result_cap, launcher_ctx.pinned_host_result);
+          launcher_ctx.pinned_host_result = nullptr;
+        }
+        const std::size_t new_cap = std::max<std::size_t>(ctx.result_buffer_size, 2 * launcher_ctx.pinned_host_result_cap);
+        launcher_ctx.pinned_host_result =
+            static_cast<char *>(HostMemoryPool::get_instance().allocate(new_cap, /*alignment=*/128));
+        launcher_ctx.pinned_host_result_cap = new_cap;
+      }
+      CUDADriver::get_instance().memcpy_device_to_host_async(launcher_ctx.pinned_host_result, device_result_buffer,
+                                                             ctx.result_buffer_size, active_stream);
+    } else {
+      CUDADriver::get_instance().memcpy_device_to_host_async(host_result_buffer, device_result_buffer,
+                                                             ctx.result_buffer_size, active_stream);
+    }
   }
   // Copy data back to host. On the default-stream fast path the kernel ran on the null stream, so a sync
   // `cuMemcpyDtoH` (host-blocking, on null stream) sees the kernel's writes without an explicit cross-stream barrier
@@ -556,7 +643,8 @@ void KernelLauncher::launch_llvm_kernel(Handle handle, LaunchContextBuilder &ctx
   // stream - the explicit `stream_synchronize(nullptr)` calls collapse to no-ops. Outside the fast path the barriers
   // remain load-bearing for cross-stream visibility (per-group kernel writes vs `active_stream` DtoH).
   if (transfers.size() > 0) {
-    if (!default_stream_path) {
+    const bool need_post_sync = !default_stream_path && !(capture_guard && single_stream_explicit);
+    if (need_post_sync) {
       CUDADriver::get_instance().stream_synchronize(active_stream);
     }
     for (auto itr = transfers.begin(); itr != transfers.end(); itr++) {
@@ -569,7 +657,7 @@ void KernelLauncher::launch_llvm_kernel(Handle handle, LaunchContextBuilder &ctx
                                                                ctx.array_runtime_sizes[idx.arg_id], active_stream);
       }
     }
-    if (!default_stream_path) {
+    if (need_post_sync) {
       CUDADriver::get_instance().stream_synchronize(active_stream);
     }
     for (auto itr = transfers.begin(); itr != transfers.end(); itr++) {
@@ -577,6 +665,9 @@ void KernelLauncher::launch_llvm_kernel(Handle handle, LaunchContextBuilder &ctx
     }
   } else if (ctx.result_buffer_size > 0 && !default_stream_path) {
     CUDADriver::get_instance().stream_synchronize(active_stream);
+  }
+  if (ctx.result_buffer_size > 0 && pinned_enabled && launcher_ctx.pinned_host_result != nullptr) {
+    std::memcpy(host_result_buffer, launcher_ctx.pinned_host_result, ctx.result_buffer_size);
   }
   // Free per-call ephemeral buffers (explicit-stream path).  The free is stream-ordered: it won't execute until all
   // preceding work on active_stream (including the kernel reads) has completed.
@@ -610,6 +701,12 @@ KernelLauncher::~KernelLauncher() {
     }
     if (launcher_ctx.runtime_context_dev_ptr != nullptr) {
       CUDADriver::get_instance().mem_free_async(launcher_ctx.runtime_context_dev_ptr, nullptr);
+    }
+    if (launcher_ctx.pinned_host_arg != nullptr) {
+      HostMemoryPool::get_instance().release(launcher_ctx.pinned_host_arg_cap, launcher_ctx.pinned_host_arg);
+    }
+    if (launcher_ctx.pinned_host_result != nullptr) {
+      HostMemoryPool::get_instance().release(launcher_ctx.pinned_host_result_cap, launcher_ctx.pinned_host_result);
     }
   }
   if (persistent_result_buffer_dev_ptr_ != nullptr) {

@@ -71,6 +71,9 @@ static void kernel_printf_via_pybuf(const char *fmt, ...) {
 #endif
 
 namespace quadrants::lang {
+
+bool program_capture_depth();
+void *program_capture_stream();
 namespace {
 void assert_failed_host(const char *msg) {
   // A53/A21: kernel prints now land in py_cout (buffered when a wrapped
@@ -505,7 +508,15 @@ void LlvmRuntimeExecutor::fill_ndarray(const DeviceAllocation &alloc, std::size_
   auto ptr = get_device_alloc_info_ptr(alloc);
   if (config_.arch == Arch::cuda) {
 #if defined(QD_WITH_CUDA)
-    CUDADriver::get_instance().memsetd32((void *)ptr, data, size);
+    // CPU-10 补充 26 (capture line): during a capture window the array's
+    // memory is a capture-stream allocation (graph memory node) — a sync
+    // memset on it is both illegal and premature. Submit the zero as an
+    // async memset on the capture stream → a memset node inside the graph.
+    if (program_capture_depth() > 0) {
+      CUDADriver::get_instance().memsetd32_async((void *)ptr, data, size, program_capture_stream());
+    } else {
+      CUDADriver::get_instance().memsetd32((void *)ptr, data, size);
+    }
 #else
     QD_NOT_IMPLEMENTED
 #endif

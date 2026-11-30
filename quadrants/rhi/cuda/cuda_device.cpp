@@ -4,6 +4,12 @@
 #include "quadrants/jit/jit_module.h"
 
 namespace quadrants::lang {
+#include <atomic>
+bool program_capture_depth();
+void *program_capture_stream();
+}  // namespace quadrants::lang
+
+namespace quadrants::lang {
 
 namespace cuda {
 
@@ -54,7 +60,17 @@ DeviceAllocation CudaDevice::allocate_memory_runtime(const LlvmRuntimeAllocParam
   if (info.size == 0) {
     info.ptr = nullptr;
   } else if (params.use_memory_pool) {
-    CUDADriver::get_instance().malloc_async((void **)&info.ptr, info.size, nullptr);
+    // CPU-10 补充 26 (capture line): nullptr = legacy stream, forbidden while
+    // capturing — route to the capture stream (legal graph memory node).
+    void *cap_stream = quadrants::lang::program_capture_depth() > 0
+                           ? quadrants::lang::program_capture_stream()
+                           : nullptr;
+    static std::atomic<int> dbg{0};
+    if (std::getenv("QD_CAPTURE_BACKTRACE") != nullptr && dbg++ < 3) {
+      std::fprintf(stderr, "[alloc-route] depth=%d stream=%p size=%zu\n",
+                   quadrants::lang::program_capture_depth(), cap_stream, info.size);
+    }
+    CUDADriver::get_instance().malloc_async((void **)&info.ptr, info.size, cap_stream);
   } else {
     info.ptr =
         DeviceMemoryPool::get_instance(Arch::cuda, /*merge_upon_release=*/true).allocate_with_cache(this, params);
@@ -68,8 +84,18 @@ DeviceAllocation CudaDevice::allocate_memory_runtime(const LlvmRuntimeAllocParam
     }
   }
 
-  if (info.ptr)
-    CUDADriver::get_instance().memset((void *)info.ptr, 0, info.size);
+  if (info.ptr) {
+    // CPU-10 补充 26 (capture line): sync memset is forbidden while
+    // capturing — async variant on the capture stream (same arguments).
+    if (void *zs = quadrants::lang::program_capture_depth() > 0
+                       ? quadrants::lang::program_capture_stream()
+                       : nullptr) {
+      // D8 async: byte-count semantics identical to the sync variant above
+      CUDADriver::get_instance().memset_async((void *)info.ptr, 0, info.size, zs);
+    } else {
+      CUDADriver::get_instance().memset((void *)info.ptr, 0, info.size);
+    }
+  }
 
   info.is_imported = false;
   info.use_cached = true;
@@ -132,7 +158,13 @@ void CudaDevice::dealloc_memory(DeviceAllocation handle) {
   }
   QD_ASSERT(!info.is_imported);
   if (info.use_memory_pool) {
-    CUDADriver::get_instance().mem_free_async(info.ptr, nullptr);
+    // CPU-10 补充 26 (capture line): nullptr = legacy stream, forbidden while
+    // capturing — route to the capture stream so the free becomes a legal
+    // graph memory node.
+    CUDADriver::get_instance().mem_free_async(info.ptr,
+                                              quadrants::lang::program_capture_depth() > 0
+                                                  ? quadrants::lang::program_capture_stream()
+                                                  : nullptr);
   } else if (info.use_cached) {
     DeviceMemoryPool::get_instance(Arch::cuda, /*merge_upon_release=*/true)
         .release(info.size, (uint64_t *)info.ptr, false);
