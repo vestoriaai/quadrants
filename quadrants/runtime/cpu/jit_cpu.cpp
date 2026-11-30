@@ -30,6 +30,10 @@
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/LegacyPassManager.h"
 #include "llvm/Support/DynamicLibrary.h"
+
+#if defined(__linux__)
+#include <dlfcn.h>
+#endif
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Support/Error.h"
 #include "llvm/Target/TargetMachine.h"
@@ -128,6 +132,20 @@ class JITSessionCPU : public JITSession {
         mangle_(es_, this->dl_),
         module_counter_(0),
         memory_manager_(nullptr) {
+#if defined(__linux__)
+    // [cuda_bringup K1] Linux bring-up: Python loads extension modules (and
+    // their libstdc++ dependency) with RTLD_LOCAL, so libstdc++ symbols are
+    // absent from the global symbol scope that the ORC process-search
+    // generator (GetForCurrentProcess) below resolves through. Every
+    // runtime-module external then fails to link with
+    // "JIT session error: Symbols not found: __cxa_guard_*/std::__cxx11::*"
+    // and all kernel lookups fail. Promote libstdc++ into the global group
+    // once per process so dlsym(RTLD_DEFAULT) resolves it. No-op elsewhere
+    // (macOS: libc++ already global via two-level namespace +
+    // flat_lookup; static-linked builds don't need it).
+    // no-op if already loaded; RTLD_GLOBAL promotes symbols to the process scope
+    ::dlopen("libstdc++.so.6", RTLD_LAZY | RTLD_GLOBAL);
+#endif
 #if defined(__linux__) && defined(__aarch64__)
     // On ELF-based targets LLVM's ORC JIT expects the object layer to claim
     // responsibility for every symbol emitted by the module. Without this the

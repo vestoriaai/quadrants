@@ -460,6 +460,18 @@ void KernelLauncher::launch_llvm_kernel(Handle handle, LaunchContextBuilder &ctx
   const bool use_persistent_scratch = (active_stream == nullptr);
   char *device_arg_buffer = nullptr;
   void *ephemeral_arg_buffer = nullptr;
+  // CPU-10 补充 25 (CUDA bring-up): the device-staging swap below used to
+  // leave `ctx.get_context().arg_buffer` pointing at the device staging buffer
+  // for the lifetime of the builder. Eager launches never noticed (a fresh
+  // LaunchContextBuilder per `Kernel.__call__`), but the plan-AD replay path
+  // REUSES recorded builders across launches — the second launch then wrote
+  // its ndarray pointers through `set_ndarray_ptrs` into the stale device
+  // staging VA (explicit-stream: freed at end of this launch; default-stream:
+  // launcher-owned scratch, wrong address space) and segfaulted on a PROT_NONE
+  // reservation (observed: `loss_terminal…_reverse_grad` reverse replay,
+  // fault VA 0x3024bfc20 inside the driver's PROT_NONE UVA reservation).
+  // Scope the swap: save the host pointer, launch, restore before returning.
+  char *host_arg_buffer_saved = nullptr;
   if (ctx.arg_buffer_size > 0) {
     if (use_persistent_scratch) {
       if (ctx.arg_buffer_size > launcher_ctx.arg_buffer_capacity) {
@@ -477,6 +489,7 @@ void KernelLauncher::launch_llvm_kernel(Handle handle, LaunchContextBuilder &ctx
     }
     CUDADriver::get_instance().memcpy_host_to_device_async(device_arg_buffer, ctx.get_context().arg_buffer,
                                                            ctx.arg_buffer_size, active_stream);
+    host_arg_buffer_saved = ctx.get_context().arg_buffer;
     ctx.get_context().arg_buffer = device_arg_buffer;
   }
 
@@ -572,6 +585,19 @@ void KernelLauncher::launch_llvm_kernel(Handle handle, LaunchContextBuilder &ctx
   }
   if (ephemeral_context_ptr != nullptr) {
     CUDADriver::get_instance().mem_free_async(ephemeral_context_ptr, active_stream);
+  }
+  // CPU-10 补充 25: restore the builder-visible RuntimeContext to host storage.
+  // The result_buffer swap above has the same lifetime issue (left pointing at
+  // the launcher-global device result buffer), so both fields are restored
+  // here — a LaunchContextBuilder must stay launch-reusable: the plan-AD
+  // replay path re-binds and re-launches recorded builders, and host-side
+  // accessors (`copy()`, adstack size-expression evaluator via
+  // `array_ptrs`, `get_struct_ret_*`) legitimately expect host storage.
+  if (host_arg_buffer_saved != nullptr) {
+    ctx.get_context().arg_buffer = host_arg_buffer_saved;
+  }
+  if (ctx.result_buffer_size > 0) {
+    ctx.get_context().result_buffer = (uint64 *)host_result_buffer;
   }
 }
 

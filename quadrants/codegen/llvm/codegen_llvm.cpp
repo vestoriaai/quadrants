@@ -106,10 +106,17 @@ FunctionCreationGuard::~FunctionCreationGuard() {
       const std::string fname = body->getName().str();
       if (diag) {
         fprintf(diag, "verifyFunction failed in %s:\n%s\n", fname.c_str(), err_str.c_str());
+        // CPU-10 补充 22: the header goes through the FILE* stdio buffer while
+        // the module dump below goes through raw_fd_ostream's own buffer —
+        // without flushing here the QD_ASSERT abort at scope exit discards the
+        // header (observed: dumps whose first line is the module), leaving the
+        // actual verifier error lost.
+        std::fflush(diag);
         if (mb->module) {
           llvm::raw_fd_ostream mod_os(fileno(diag), /*shouldClose=*/false);
           mod_os << "---- full function ----\n";
           mb->module->print(mod_os, nullptr);
+          mod_os.flush();
         }
       }
       QD_ASSERT_INFO(false, "verifyFunction failed in {} (dump at /tmp/quadrants_verify_fail.log)", fname);
@@ -665,7 +672,25 @@ void TaskCodeGenLLVM::visit(UnaryOpStmt *stmt) {
     // ret_type is a TensorType whose LLVM value is a float VectorType;
     // is_real(TensorType) is false and CreateNeg asserts on float vectors.
     if (is_real(stmt->operand->ret_type.get_element_type())) {
-      llvm_val[stmt] = builder->CreateFNeg(input, "neg");
+      // K3b (tn-native aggregate form): the stackless AD tensor form keeps
+      // aggregate adjoints (vec3/vec4 locals lowered to struct/array LLVM
+      // types) whole through scalarize, so `neg` reaches codegen over an
+      // aggregate. LLVM fneg is illegal on aggregate types ("invalid operand
+      // type", observed as `fneg [4 x float]` in the _next_position
+      // reverse_grad CUDA bring-up) — expand element-wise, same class as the
+      // K3 BinaryOp expansion below.
+      if (input_type->isAggregateType()) {
+        const unsigned n = input_type->isStructTy()
+                               ? llvm::cast<llvm::StructType>(input_type)->getNumElements()
+                               : llvm::cast<llvm::ArrayType>(input_type)->getNumElements();
+        llvm::Value *acc = llvm::UndefValue::get(input_type);
+        for (unsigned i = 0; i < n; ++i) {
+          acc = builder->CreateInsertValue(acc, builder->CreateFNeg(builder->CreateExtractValue(input, i)), {i});
+        }
+        llvm_val[stmt] = acc;
+      } else {
+        llvm_val[stmt] = builder->CreateFNeg(input, "neg");
+      }
     } else {
       llvm_val[stmt] = builder->CreateNeg(input, "neg");
     }
@@ -703,6 +728,43 @@ void TaskCodeGenLLVM::create_elementwise_binary(BinaryOpStmt *stmt,
 void TaskCodeGenLLVM::visit(BinaryOpStmt *stmt) {
   auto op = stmt->op_type;
   auto ret_type = stmt->ret_type;
+
+  // [cuda_bringup K3] Aggregate (struct/array) element-wise arithmetic: the
+  // autodiff tensor-form adjoint emits BinaryOpStmt over vec3 aggregates
+  // (e.g. pos += vel * dt in integrate reverse-grad). The scalar CreateFMul
+  // path below produces `fmul [3 x float] %a, %b`, which the LLVM verifier
+  // rejects ("Floating-point arithmetic operators only work with
+  // floating-point types") and aborts the whole CUDA bring-up. Expand
+  // element-wise: extractvalue -> scalar op -> insertvalue.
+  {
+    auto *lhs_ty = llvm_val[stmt->lhs] ? llvm_val[stmt->lhs]->getType() : nullptr;
+    if (lhs_ty && (lhs_ty->isAggregateType())) {
+      auto *rhs_ty = llvm_val[stmt->rhs]->getType();
+      QD_ASSERT(lhs_ty == rhs_ty);
+      // K3b: aggregates reach codegen in both lowered forms — struct types
+      // (vec3/vec4 via StructType) and array types (`[4 x float]`, the form
+      // observed in the _next_position reverse_grad CUDA bring-up dump).
+      const unsigned n = lhs_ty->isStructTy()
+                             ? llvm::cast<llvm::StructType>(lhs_ty)->getNumElements()
+                             : llvm::cast<llvm::ArrayType>(lhs_ty)->getNumElements();
+      llvm::Value *acc = llvm::UndefValue::get(lhs_ty);
+      for (unsigned i = 0; i < n; ++i) {
+        auto *l = builder->CreateExtractValue(llvm_val[stmt->lhs], i);
+        auto *rr = builder->CreateExtractValue(llvm_val[stmt->rhs], i);
+        llvm::Value *e = nullptr;
+        switch (op) {
+          case BinaryOpType::add: e = builder->CreateFAdd(l, rr); break;
+          case BinaryOpType::sub: e = builder->CreateFSub(l, rr); break;
+          case BinaryOpType::mul: e = builder->CreateFMul(l, rr); break;
+          case BinaryOpType::div: e = builder->CreateFDiv(l, rr); break;
+          default: QD_NOT_IMPLEMENTED;
+        }
+        acc = builder->CreateInsertValue(acc, e, i);
+      }
+      llvm_val[stmt] = acc;
+      return;
+    }
+  }
 
   if (op == BinaryOpType::add) {
     if (is_real(stmt->ret_type.get_element_type())) {

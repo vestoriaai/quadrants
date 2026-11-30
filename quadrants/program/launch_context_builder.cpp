@@ -299,7 +299,22 @@ void LaunchContextBuilder::set_arg<TypedConstant>(int arg_id, TypedConstant d) {
 template <typename T, std::size_t N>
 void LaunchContextBuilder::set_struct_arg_impl(const std::array<int, N> &arg_indices, T v) {
   int offset = args_type->get_element_offset(arg_indices);
-  QD_ASSERT(offset + sizeof(T) <= arg_buffer_size);
+  // CPU-10 补充 24: the QD_ASSERT here is compiled out in release builds, so a
+  // metadata-vs-layout mismatch (stale/cross-kernel recorded ctx, grad slot
+  // missing from the compiled variant) degrades to a SILENT OOB write. On the
+  // CUDA bring-up that silent write manifested as an unattributable SIGSEGV
+  // inside the plan-AD reverse replay (`loss_terminal…_reverse_grad`, write
+  // in-bounds per args_size but into freed/reused storage). Keep the check
+  // always-on: the launch path is not hot enough to justify shipping an
+  // unattributable segfault instead of a named diagnostic.
+  if (offset < 0 || offset + (int)sizeof(T) > arg_buffer_size) {
+    const std::string kname = kernel_ != nullptr ? kernel_->name : "<null>";
+    QD_ERROR(
+        "[launch-ctx] set_struct_arg out of bounds: kernel={} arg_indices=({}) offset={} sizeof(T)={} "
+        "arg_buffer_size={} (ctx identity={})",
+        kname, fmt::join(arg_indices, ","), offset, sizeof(T), arg_buffer_size, (const void *)this);
+    QD_ASSERT_INFO(false, "set_struct_arg out of bounds in {}", kname);
+  }
   *(T *)(ctx_->arg_buffer + offset) = v;
 }
 
