@@ -447,6 +447,12 @@ void Program::dump_cache_data_to_disk() {
   program_impl_->dump_cache_data_to_disk();
 }
 
+// CPU-10 补充 28: graph-lifetime private pinned stagings (frozen arg bytes
+// re-read by the replayed memcpy nodes). Declared before first use (finalize).
+namespace {
+std::vector<std::pair<void *, std::size_t>> g_capture_private_pinned;
+}  // namespace
+
 void Program::finalize() {
   if (finalized_) {
     return;
@@ -479,6 +485,13 @@ void Program::finalize() {
       }
     }
     step_graph_execs_.clear();
+    // CPU-10 补充 28: release the graph-lifetime private-args pinned stagings.
+    for (auto &[ptr, bytes] : g_capture_private_pinned) {
+      if (ptr != nullptr) {
+        HostMemoryPool::get_instance().release(bytes, ptr);
+      }
+    }
+    g_capture_private_pinned.clear();
   }
 #endif
 
@@ -606,7 +619,27 @@ namespace {
 // g_program_capture_depth because the launcher's capture guards are
 // process-global too (kernel_launcher.cpp reads program_capture_depth()).
 std::atomic<bool> g_step_capture_poisoned{false};
+// CPU-10 补充 28: per-launch private-args mode for the open window. The
+// Python record layer detects kernels launched MULTIPLE times per step with
+// different args and toggles this around their capture-time launches: the
+// per-HANDLE persistent arg scratch is shared by every node of that kernel,
+// so a graph replay would feed all its nodes the LAST written args (eager is
+// serial-safe; graph nodes all read the frozen content). Private-args launches
+// get their own graph-lifetime pinned+device buffers instead.
+std::atomic<bool> g_capture_private_args{false};
 }  // namespace
+
+void Program::set_capture_private_args(bool on) {
+  g_capture_private_args.store(on, std::memory_order_relaxed);
+}
+
+bool Program::capture_private_args() {
+  return g_capture_private_args.load(std::memory_order_relaxed);
+}
+
+void Program::capture_register_private_pinned(void *ptr, std::size_t bytes) {
+  g_capture_private_pinned.push_back({ptr, bytes});
+}
 
 void Program::step_capture_poison(const std::string &reason) {
   if (!g_step_capture_poisoned.exchange(true, std::memory_order_relaxed)) {

@@ -539,7 +539,25 @@ void KernelLauncher::launch_llvm_kernel(Handle handle, LaunchContextBuilder &ctx
   }
   char *host_arg_staging = nullptr;  // pinned host copy of ctx args (may be null ⇒ copy from ctx directly)
   char *host_arg_buffer_saved = nullptr;
-  if (ctx.arg_buffer_size > 0 && capture_arg_fast) {
+  // CPU-10 补充 28: per-launch PRIVATE args (see Program::capture_private_args).
+  // The kernel was recorded as multi-launch-with-different-args, so the shared
+  // per-handle device scratch cannot simply hold the last capture-time args:
+  // every node of this kernel would read them. Instead, each such launch gets
+  // its own graph-lifetime pinned staging (frozen args) plus a captured H2D
+  // memcpy node into the SHARED per-handle device scratch — replay then
+  // reproduces eager's serial H2D→kernel pairing exactly, with no device
+  // allocation nodes (whose addresses are not stable across replays).
+  char *private_pinned = nullptr;
+  if (ctx.arg_buffer_size > 0 && capture_guard && Program::capture_private_args()) {
+    private_pinned = static_cast<char *>(HostMemoryPool::get_instance().allocate(ctx.arg_buffer_size, /*alignment=*/128));
+    std::memcpy(private_pinned, ctx.get_context().arg_buffer, ctx.arg_buffer_size);
+    Program::capture_register_private_pinned(private_pinned, ctx.arg_buffer_size);
+    CUDADriver::get_instance().memcpy_host_to_device_async(launcher_ctx.arg_buffer_dev_ptr, private_pinned,
+                                                           ctx.arg_buffer_size, active_stream);
+    device_arg_buffer = static_cast<char *>(launcher_ctx.arg_buffer_dev_ptr);
+    host_arg_buffer_saved = ctx.get_context().arg_buffer;
+    ctx.get_context().arg_buffer = device_arg_buffer;
+  } else if (ctx.arg_buffer_size > 0 && capture_arg_fast) {
     device_arg_buffer = static_cast<char *>(launcher_ctx.arg_buffer_dev_ptr);
     host_arg_buffer_saved = ctx.get_context().arg_buffer;
     ctx.get_context().arg_buffer = device_arg_buffer;

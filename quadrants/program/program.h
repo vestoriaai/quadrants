@@ -414,6 +414,17 @@ class QD_DLL_EXPORT Program {
   // enter (or cannot legally run during) a capture. The window still ends
   // cleanly at step_capture_end (which reports -1).
   static void step_capture_poison(const std::string &reason);
+  // CPU-10 补充 28: per-launch private-args mode (see program.cpp). The Python
+  // capture driver toggles this around launches of kernels that run multiple
+  // times per step with different args; the launcher then gives each such
+  // launch its own graph-lifetime pinned staging + device arg buffer instead
+  // of the shared per-handle scratch (whose frozen content all of that
+  // kernel's graph nodes would otherwise read).
+  static void set_capture_private_args(bool on);
+  static bool capture_private_args();
+  // Register a private-args pinned staging allocation (graph-lifetime: the
+  // replayed memcpy nodes re-read its frozen bytes; released at finalize).
+  static void capture_register_private_pinned(void *ptr, std::size_t bytes);
   // Abort without instantiating: discards the capture (recorded ops are
   // never executed) and restores stream state. For exceptions mid-window.
   void step_capture_abort();

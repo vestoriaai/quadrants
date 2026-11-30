@@ -599,6 +599,10 @@ void export_lang(nb::module_ &m) {
       .def("step_graph_destroy", &Program::step_graph_destroy, nb::arg("handle"))
       .def("step_graph_count", &Program::step_graph_count)
       .def(
+          "set_capture_private_args",
+          [](Program * /*self*/, bool on) { Program::set_capture_private_args(on); },
+          nb::arg("on"))
+      .def(
           "launch_kernel_batch",
           [](Program *self, const nb::list &items) {
             // Batch replay entry for the Python-side plan executor (QD_PLAN): one pybind
