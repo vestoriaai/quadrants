@@ -531,8 +531,12 @@ void *program_capture_stream() {
 }
 
 void Program::reset_current_cuda_stream() {
-  if (std::getenv("QD_CAPTURE_BACKTRACE") != nullptr) {
-    std::fprintf(stderr, "[reset-cur] default_stream_=%p\n", default_stream_);
+  // CPU-10 补充 26 (capture line): during a stream-capture window the reset
+  // would yank every launch off the capturing stream (kernel.py's per-launch
+  // finally calls this) — keep launches ON the capture stream so they are
+  // recorded; the window's own teardown restores stream state.
+  if (program_capture_depth() > 0) {
+    return;
   }
   stream_manager().set_current_stream(reinterpret_cast<uint64>(default_stream_));  // 0 ⇒ legacy null stream
 }
