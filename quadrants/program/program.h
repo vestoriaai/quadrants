@@ -389,6 +389,42 @@ class QD_DLL_EXPORT Program {
     return program_capture_depth() > 0;
   }
 
+  // ---- CPU-10 补充 27: whole-step CUDA graph (segment capture) ----
+  //
+  // The step-level graph backend of the graph factory: a recorded launch
+  // segment (the plan recording layer's pre / solver-iteration / post runs)
+  // is re-issued inside a stream-capture window, materialized as one
+  // cudaGraph, and every later step replays the segment with a single
+  // cuGraphLaunch. This is the CUDA sibling of Metal's command-buffer
+  // amortization: N launches per segment collapse to one graph launch.
+  //
+  // begin: creates (once) a dedicated non-blocking capture stream, makes it
+  // the program default launch stream, and starts stream capture (RELAXED
+  // mode so unrelated torch/other-stream activity elsewhere in the process
+  // cannot abort the window). Returns false on non-CUDA archs.
+  bool step_capture_begin();
+  // end: ends capture, instantiates the graph, registers it, restores the
+  // default launch stream, and returns the graph handle (>= 0). Returns -1
+  // when the window was poisoned (an unsupported op ran inside it — e.g. a
+  // stream-parallel group, a host-resident transfer, a synchronous read) or
+  // the driver rejected the capture; the recorded ops were never executed,
+  // so the caller must re-run the segment eagerly.
+  int64 step_capture_end();
+  // Poison the open window: the launcher calls this for ops that must not
+  // enter (or cannot legally run during) a capture. The window still ends
+  // cleanly at step_capture_end (which reports -1).
+  static void step_capture_poison(const std::string &reason);
+  // Abort without instantiating: discards the capture (recorded ops are
+  // never executed) and restores stream state. For exceptions mid-window.
+  void step_capture_abort();
+  // Replay one captured segment: a single cuGraphLaunch on the launch stream.
+  void step_graph_launch(int64 handle);
+  // Destroy one captured graph (session teardown).
+  void step_graph_destroy(int64 handle);
+  std::size_t step_graph_count() const {
+    return step_graph_execs_.size();
+  }
+
   intptr_t get_ndarray_data_ptr_as_int(const Ndarray *ndarray);
 
   void fill_ndarray_fast_u32(Ndarray *ndarray, uint32_t val);
@@ -444,6 +480,11 @@ class QD_DLL_EXPORT Program {
   // Program.
   std::vector<Ndarray *> capture_deferred_erases_;
   void *default_stream_{nullptr};
+  // CPU-10 补充 27: whole-step graph capture state. `step_capture_stream_`
+  // is created lazily on first use and lives for the program; the execs
+  // accumulate one entry per captured segment (pre / iter / post).
+  void *step_capture_stream_{nullptr};
+  std::vector<void *> step_graph_execs_;
 
  private:
   CompileConfig compile_config_;

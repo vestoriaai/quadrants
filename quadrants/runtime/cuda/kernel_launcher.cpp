@@ -182,7 +182,14 @@ void KernelLauncher::launch_offloaded_tasks(LaunchContextBuilder &ctx,
   auto *active_stream = CUDAContext::get_instance().get_stream();
   for (size_t i = 0; i < offloaded_tasks.size();) {
     const auto &task = offloaded_tasks[i];
-    if (task.stream_parallel_group_id == 0) {
+    // CPU-10 补充 27: inside a whole-step capture window the fork/join pool
+    // streams are NOT capturing — in RELAXED capture mode their launches would
+    // run immediately, outside the graph, and a poisoned-window eager re-run
+    // would then execute them twice. Serialize the group on the capture stream
+    // instead: the captured graph keeps exactly-once semantics (serial order
+    // is a superset of the fork/join ordering), at the cost of the section
+    // overlap for this one captured launch.
+    if (task.stream_parallel_group_id == 0 || quadrants::lang::program_capture_depth() > 0) {
       int effective_grid_dim = prepare_task(i, task);
       QD_TRACE("Launching kernel {}<<<{}, {}>>>", task.name, effective_grid_dim, task.block_dim);
       cuda_module->launch(task.name, effective_grid_dim, task.block_dim, task.dynamic_shared_array_bytes,
@@ -471,6 +478,14 @@ void KernelLauncher::launch_llvm_kernel(Handle handle, LaunchContextBuilder &ctx
   // the subsequent `cuda_module->launch` reads `CUDAContext::stream_` (pinned to nullptr) so the kernel dispatch
   // serialises with the HtoD by null-stream ordering. Outside the fast path the barrier remains load-bearing because
   // HtoD on `active_stream` is async and per-group launches read it from a different stream.
+  // CPU-10 补充 27: host-resident transfers bake host pageable pointers into
+  // graph memcpy nodes plus a stream-ordered temp free at the end — poison the
+  // window so the segment re-runs eagerly (which handles them the normal way).
+  if (capture_guard && transfers.size() > 0) {
+    Program::step_capture_poison(fmt::format(
+        "host-resident external-array transfer inside capture window (kernel '{}', {} transfer(s))",
+        offloaded_tasks.empty() ? std::string("<none>") : std::string(offloaded_tasks[0].name), transfers.size()));
+  }
   if (transfers.size() > 0 && !default_stream_path && !(capture_guard && single_stream_explicit)) {
     CUDADriver::get_instance().stream_synchronize(active_stream);
   }
@@ -505,9 +520,30 @@ void KernelLauncher::launch_llvm_kernel(Handle handle, LaunchContextBuilder &ctx
       launcher_ctx.scratch_stream != static_cast<void *>(active_stream)) {
     use_persistent_scratch = false;  // stream change ⇒ ephemeral fallback (multi-stream race safety)
   }
+  // CPU-10 补充 27 (whole-step graph capture): inside a capture window the
+  // per-handle persistent device scratch ALREADY holds this launch's args —
+  // every handle was warmed by eager launches, and graph replay relies on the
+  // step-invariant arg content the plan-layer audit guarantees. Skipping the
+  // pinned staging + H2D upload keeps the captured graph pure kernel nodes
+  // (replay adds zero memcpy traffic per step). A capacity shortfall cannot
+  // be serviced inside the window (malloc_async would bake a graph-owned
+  // allocation into a graph we may then discard): poison the window instead —
+  // the Python capture owner re-runs the whole segment eagerly, and eager
+  // launches grow the scratch normally.
+  const bool capture_arg_fast = capture_guard && launcher_ctx.arg_buffer_dev_ptr != nullptr &&
+                                ctx.arg_buffer_size <= launcher_ctx.arg_buffer_capacity;
+  if (capture_guard && !capture_arg_fast) {
+    Program::step_capture_poison(
+        fmt::format("arg scratch not warm (have={} need={} ptr={})", launcher_ctx.arg_buffer_capacity,
+                    ctx.arg_buffer_size, (void *)launcher_ctx.arg_buffer_dev_ptr));
+  }
   char *host_arg_staging = nullptr;  // pinned host copy of ctx args (may be null ⇒ copy from ctx directly)
   char *host_arg_buffer_saved = nullptr;
-  if (ctx.arg_buffer_size > 0) {
+  if (ctx.arg_buffer_size > 0 && capture_arg_fast) {
+    device_arg_buffer = static_cast<char *>(launcher_ctx.arg_buffer_dev_ptr);
+    host_arg_buffer_saved = ctx.get_context().arg_buffer;
+    ctx.get_context().arg_buffer = device_arg_buffer;
+  } else if (ctx.arg_buffer_size > 0) {
     if (pinned_enabled && (use_persistent_scratch || active_stream != nullptr)) {
       if (launcher_ctx.pinned_host_arg_cap < ctx.arg_buffer_size) {
         if (launcher_ctx.pinned_host_arg != nullptr) {
@@ -613,7 +649,10 @@ void KernelLauncher::launch_llvm_kernel(Handle handle, LaunchContextBuilder &ctx
   // Persistent scratch (default-stream path): no per-launch free for the per-handle `arg_buffer` / `runtime_context`
   // or the launcher-global `result_buffer`. All live until launcher destruction; the dtor handles the final
   // `mem_free_async`.  Ephemeral buffers (explicit-stream path) are freed below.
-  if (ctx.result_buffer_size > 0) {
+  // CPU-10 补充 27: no result readback inside a capture window — kernels
+  // with host-consumed results also hit the synchronize() poison guard, so
+  // the window is discarded and the segment re-run eagerly either way.
+  if (ctx.result_buffer_size > 0 && !capture_guard) {
     if (pinned_enabled) {
       // capture-safe + true-async on the device side; the final host-visible
       // copy out of pinned staging is a blocking DtoH (result kernels are a
@@ -664,7 +703,7 @@ void KernelLauncher::launch_llvm_kernel(Handle handle, LaunchContextBuilder &ctx
   } else if (ctx.result_buffer_size > 0 && !default_stream_path) {
     CUDADriver::get_instance().stream_synchronize(active_stream);
   }
-  if (ctx.result_buffer_size > 0 && pinned_enabled && launcher_ctx.pinned_host_result != nullptr) {
+  if (ctx.result_buffer_size > 0 && pinned_enabled && launcher_ctx.pinned_host_result != nullptr && !capture_guard) {
     std::memcpy(host_result_buffer, launcher_ctx.pinned_host_result, ctx.result_buffer_size);
   }
   // Free per-call ephemeral buffers (explicit-stream path).  The free is stream-ordered: it won't execute until all

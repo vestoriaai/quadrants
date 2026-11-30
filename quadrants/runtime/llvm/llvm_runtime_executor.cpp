@@ -256,6 +256,16 @@ Program *LlvmRuntimeExecutor::get_program() const {
 void LlvmRuntimeExecutor::synchronize() {
   if (config_.arch == Arch::cuda) {
 #if defined(QD_WITH_CUDA)
+    // CPU-10 补充 27: a synchronize inside a whole-step capture window is
+    // illegal (the driver rejects cuStreamSynchronize while capturing and
+    // the error path is fatal). Result-returning kernels reach here via
+    // fetch_result_uint64/runtime_ops.sync(); inside a window, skip the
+    // drain and poison the window — the Python capture owner re-runs the
+    // segment eagerly, which restores the eager sync semantics.
+    if (quadrants::lang::program_capture_depth() > 0) {
+      quadrants::lang::Program::step_capture_poison("synchronize() inside capture window");
+      return;
+    }
     CUDADriver::get_instance().stream_synchronize(nullptr);
 #else
     QD_ERROR("No CUDA support");

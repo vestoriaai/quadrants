@@ -467,6 +467,21 @@ void Program::finalize() {
 
   Stmt::reset_counter();
 
+#ifdef QD_WITH_CUDA
+  if (compile_config_.arch == Arch::cuda) {
+    // CPU-10 补充 27: release captured whole-step graph execs at teardown
+    // (each wraps a cudaGraphExec; the capture stream itself is torn down
+    // with the CUDA context).
+    for (void *exec : step_graph_execs_) {
+      if (exec != nullptr) {
+        CUDAContext::get_instance().make_current();
+        CUDADriver::get_instance().graph_exec_destroy(exec);
+      }
+    }
+    step_graph_execs_.clear();
+  }
+#endif
+
   finalized_ = true;
   num_instances_ -= 1;
   program_impl_->dump_cache_data_to_disk();
@@ -572,6 +587,149 @@ void Program::capture_end() {
     capture_deferred_erases_.shrink_to_fit();
     g_program_capture_stream = nullptr;
   }
+}
+
+// ---------------------------------------------------------------------------
+// CPU-10 补充 27: whole-step CUDA graph (segment capture + replay).
+//
+// A recorded launch segment re-issued inside cuStreamBeginCapture materializes
+// as one cudaGraph; each later step replays it with one cuGraphLaunch. The
+// launcher keeps per-launch host work but routes the dispatches to the capture
+// stream (program default stream) and SKIPS the per-launch H2D arg upload /
+// DtoH result readback: the per-handle persistent device scratch already holds
+// the args (written by the warmup eager steps), and graph replay relies on the
+// step-invariant arg content the plan-layer audit guarantees.
+// ---------------------------------------------------------------------------
+
+namespace {
+// Poison flag for the OPEN capture window. Process-global like
+// g_program_capture_depth because the launcher's capture guards are
+// process-global too (kernel_launcher.cpp reads program_capture_depth()).
+std::atomic<bool> g_step_capture_poisoned{false};
+}  // namespace
+
+void Program::step_capture_poison(const std::string &reason) {
+  if (!g_step_capture_poisoned.exchange(true, std::memory_order_relaxed)) {
+    QD_WARN("step-graph capture poisoned: {}", reason);
+  }
+}
+
+bool Program::step_capture_begin() {
+#ifdef QD_WITH_CUDA
+  if (compile_config_.arch != Arch::cuda) {
+    return false;
+  }
+  if (program_capture_depth() > 0) {
+    step_capture_poison("nested step_capture_begin");
+    return false;
+  }
+  CUDAContext::get_instance().make_current();
+  if (step_capture_stream_ == nullptr) {
+    // Dedicated non-blocking stream: capture forbids the legacy null stream,
+    // and a private stream keeps the window isolated from torch's streams.
+    step_capture_stream_ = reinterpret_cast<void *>(stream_manager().create_stream());
+    if (step_capture_stream_ == nullptr) {
+      return false;
+    }
+  }
+  g_step_capture_poisoned.store(false, std::memory_order_relaxed);
+  // Make every qd_stream=None launch inherit the capture stream, and remember
+  // it as the default so reset_current_cuda_stream() keeps launches on-stream.
+  set_default_cuda_stream(reinterpret_cast<uint64>(step_capture_stream_));
+  capture_begin(reinterpret_cast<uint64>(step_capture_stream_));
+  // RELAXED: an unsafe op on ANOTHER stream (torch allocator etc.) must not
+  // abort our window; ops on the capture stream itself are still all captured.
+  constexpr uint32 CU_STREAM_CAPTURE_MODE_RELAXED = 2;
+  auto err = CUDADriver::get_instance().stream_begin_capture.call(step_capture_stream_, CU_STREAM_CAPTURE_MODE_RELAXED);
+  if (err != 0) {
+    capture_end();
+    default_stream_ = nullptr;
+    stream_manager().set_current_stream(0);
+    QD_WARN("cuStreamBeginCapture failed: {}", CUDADriver::get_instance().stream_begin_capture.get_error_message(err));
+    return false;
+  }
+  return true;
+#else
+  return false;
+#endif
+}
+
+int64 Program::step_capture_end() {
+#ifdef QD_WITH_CUDA
+  QD_ASSERT(step_capture_stream_ != nullptr);
+  CUDAContext::get_instance().make_current();
+  void *graph = nullptr;
+  auto err = CUDADriver::get_instance().stream_end_capture.call(step_capture_stream_, &graph);
+  // Restore stream state before any failure return: the post-window eager
+  // path must launch on the legacy stream again.
+  capture_end();
+  default_stream_ = nullptr;
+  stream_manager().set_current_stream(0);
+  if (err != 0 || graph == nullptr) {
+    QD_WARN("cuStreamEndCapture failed (poisoned window?): {}",
+            CUDADriver::get_instance().stream_end_capture.get_error_message(err));
+    return -1;
+  }
+  if (g_step_capture_poisoned.load(std::memory_order_relaxed)) {
+    CUDADriver::get_instance().graph_destroy(graph);
+    return -1;
+  }
+  void *exec = nullptr;
+  CUDADriver::get_instance().graph_instantiate(&exec, graph, nullptr, nullptr, 0);
+  CUDADriver::get_instance().graph_destroy(graph);
+  if (exec == nullptr) {
+    return -1;
+  }
+  step_graph_execs_.push_back(exec);
+  return static_cast<int64>(step_graph_execs_.size()) - 1;
+#else
+  return -1;
+#endif
+}
+
+void Program::step_capture_abort() {
+#ifdef QD_WITH_CUDA
+  if (program_capture_depth() == 0) {
+    return;
+  }
+  if (step_capture_stream_ != nullptr) {
+    CUDAContext::get_instance().make_current();
+    // End the capture and discard the graph (ops recorded in an aborted
+    // capture are never executed, so the caller re-runs the segment eagerly).
+    void *graph = nullptr;
+    CUDADriver::get_instance().stream_end_capture.call(step_capture_stream_, &graph);
+    if (graph != nullptr) {
+      CUDADriver::get_instance().graph_destroy(graph);
+    }
+  }
+  capture_end();
+  default_stream_ = nullptr;
+  stream_manager().set_current_stream(0);
+#endif
+}
+
+void Program::step_graph_launch(int64 handle) {
+#ifdef QD_WITH_CUDA
+  if (handle < 0 || (std::size_t)handle >= step_graph_execs_.size() || step_graph_execs_[handle] == nullptr) {
+    QD_WARN("step_graph_launch: bad handle {}", handle);
+    return;
+  }
+  CUDAContext::get_instance().make_current();
+  CUDADriver::get_instance().graph_launch(step_graph_execs_[handle], CUDAContext::get_instance().get_stream());
+#endif
+}
+
+void Program::step_graph_destroy(int64 handle) {
+#ifdef QD_WITH_CUDA
+  if (handle < 0 || (std::size_t)handle >= step_graph_execs_.size()) {
+    return;
+  }
+  if (step_graph_execs_[handle] != nullptr) {
+    CUDAContext::get_instance().make_current();
+    CUDADriver::get_instance().graph_exec_destroy(step_graph_execs_[handle]);
+    step_graph_execs_[handle] = nullptr;
+  }
+#endif
 }
 
 void Program::delete_ndarray(Ndarray *ndarray) {

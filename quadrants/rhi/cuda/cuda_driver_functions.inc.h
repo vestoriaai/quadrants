@@ -90,6 +90,11 @@ PER_CUDA_FUNCTION(graph_launch, cuGraphLaunch, void *, void *);
 PER_CUDA_FUNCTION(graph_destroy, cuGraphDestroy, void *);
 PER_CUDA_FUNCTION(graph_exec_destroy, cuGraphExecDestroy, void *);
 PER_CUDA_FUNCTION(graph_conditional_handle_create, cuGraphConditionalHandleCreate, void *, void *, void *, uint32, uint32);
+// Whole-step graph capture (cuda bring-up CPU-10 补充 27): stream capture is
+// how a recorded multi-kernel segment materializes into one cudaGraph that a
+// single cuGraphLaunch replays. mode: 0=Global 1=ThreadLocal 2=Relaxed.
+PER_CUDA_FUNCTION(stream_begin_capture, cuStreamBeginCapture, void *, uint32);
+PER_CUDA_FUNCTION(stream_end_capture, cuStreamEndCapture, void *, void **);
 
 // JIT linker (for loading condition kernel with cudadevrt)
 PER_CUDA_FUNCTION(link_create, cuLinkCreate_v2, uint32, void *, void *, void **);

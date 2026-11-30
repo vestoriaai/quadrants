@@ -587,6 +587,17 @@ void export_lang(nb::module_ &m) {
       .def("reset_current_cuda_stream", [](Program *p) { p->reset_current_cuda_stream(); })
       .def("capture_active", &Program::capture_active)
       .def("capture_end", &Program::capture_end)
+      // CPU-10 补充 27: whole-step graph capture (segment capture + replay).
+      // step_capture_begin/end bracket a recorded launch segment; end
+      // instantiates it as one cudaGraph and returns the handle (or -1 if the
+      // window was poisoned — the caller must re-run the segment eagerly).
+      // step_graph_launch replays the segment with a single cuGraphLaunch.
+      .def("step_capture_begin", &Program::step_capture_begin)
+      .def("step_capture_end", &Program::step_capture_end)
+      .def("step_capture_abort", &Program::step_capture_abort)
+      .def("step_graph_launch", &Program::step_graph_launch, nb::arg("handle"))
+      .def("step_graph_destroy", &Program::step_graph_destroy, nb::arg("handle"))
+      .def("step_graph_count", &Program::step_graph_count)
       .def(
           "launch_kernel_batch",
           [](Program *self, const nb::list &items) {

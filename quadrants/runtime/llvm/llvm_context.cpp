@@ -392,7 +392,19 @@ std::unique_ptr<llvm::Module> QuadrantsLLVMContext::module_from_file(const std::
       patch_runtime_intrinsic(*module, "block_idx", Intrinsic::nvvm_read_ptx_sreg_ctaid_x);
       patch_runtime_intrinsic(*module, "block_dim", Intrinsic::nvvm_read_ptx_sreg_ntid_x);
       patch_runtime_intrinsic(*module, "grid_dim", Intrinsic::nvvm_read_ptx_sreg_nctaid_x);
-      patch_runtime_intrinsic(*module, "block_barrier", Intrinsic::nvvm_barrier_cta_sync_aligned_all, false, {},
+      // cuda bring-up (2026-12-01, cjac_block deadlock root cause): the
+      // NON-aligned barrier is the correct lowering for the qd language
+      // semantics. `barrier.cta.sync.aligned` promises the compiler that all
+      // CTA threads execute THE SAME barrier instruction — a kernel that
+      // reaches equal-count barriers from both arms of a runtime if/else (a
+      // legitimate qd/metal pattern, tolerated by Metal's threadgroup
+      // barrier) violates that promise and hangs on CUDA (proven: humanoid
+      // contact_jac_block, deterministic hang at every nenv >= 64, fixed by
+      // straight-lining the kernel). `barrier.cta.sync` (no .aligned)
+      // completes on equal arrival counts per barrier ID regardless of which
+      // static site each warp reached — a superset of correct uniform flows,
+      // same memory-ordering guarantees.
+      patch_runtime_intrinsic(*module, "block_barrier", Intrinsic::nvvm_barrier_cta_sync_all, false, {},
                               {get_constant(0)});
 
       // barrier0_and/or/popc were replaced with barrier_cta_red variants that
@@ -416,9 +428,9 @@ std::unique_ptr<llvm::Module> QuadrantsLLVMContext::module_from_file(const std::
           builder.CreateRet(result);
         QuadrantsLLVMContext::mark_inline(func);
       };
-      patch_barrier_red("block_barrier_and_i32", Intrinsic::nvvm_barrier_cta_red_and_aligned_all, true);
-      patch_barrier_red("block_barrier_or_i32", Intrinsic::nvvm_barrier_cta_red_or_aligned_all, true);
-      patch_barrier_red("block_barrier_count_i32", Intrinsic::nvvm_barrier_cta_red_popc_aligned_all, false);
+      patch_barrier_red("block_barrier_and_i32", Intrinsic::nvvm_barrier_cta_red_and_all, true);
+      patch_barrier_red("block_barrier_or_i32", Intrinsic::nvvm_barrier_cta_red_or_all, true);
+      patch_barrier_red("block_barrier_count_i32", Intrinsic::nvvm_barrier_cta_red_popc_all, false);
       patch_runtime_intrinsic(*module, "warp_barrier", Intrinsic::nvvm_bar_warp_sync, false);
       patch_runtime_intrinsic(*module, "block_mem_fence", Intrinsic::nvvm_membar_cta, false);
       patch_runtime_intrinsic(*module, "grid_mem_fence", Intrinsic::nvvm_membar_gl, false);
