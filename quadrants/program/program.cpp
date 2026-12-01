@@ -531,7 +531,14 @@ Ndarray *Program::create_ndarray(const DataType type,
   auto arr = std::make_unique<Ndarray>(this, type, shape, layout, dbg_info, host_visible);
   if (zero_fill) {
     Arch arch = compile_config().arch;
-    if (arch_is_cpu(arch) || arch == Arch::cuda || arch == Arch::amdgpu) {
+    // CPU-10 补充 32: on CUDA the allocation path (CudaDevice::allocate_memory) already
+    // sync-memsets every fresh buffer to zero, so the extra fill here was a redundant
+    // second managed-memory memset per creation (~2µs driver work each; the AD twin
+    // pool allocates ~291 buffers/cycle → measurable). Keep the explicit fill on
+    // cpu/amdgpu where the allocation path does not guarantee zeroed memory.
+    if (arch == Arch::cuda) {
+      adstack_cache_->bump_ndarray_data_gen(&arr->ndarray_alloc_);
+    } else if (arch_is_cpu(arch) || arch == Arch::amdgpu) {
       fill_ndarray_fast_u32(arr.get(), /*data=*/0);  // NOLINT
     } else {
       Stream *stream = program_impl_->get_compute_device()->get_compute_stream();

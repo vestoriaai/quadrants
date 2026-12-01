@@ -525,7 +525,13 @@ void LlvmRuntimeExecutor::fill_ndarray(const DeviceAllocation &alloc, std::size_
     if (program_capture_depth() > 0) {
       CUDADriver::get_instance().memsetd32_async((void *)ptr, data, size, program_capture_stream());
     } else {
-      CUDADriver::get_instance().memsetd32((void *)ptr, data, size);
+      // CPU-10 补充 33: async on the launch stream (nullptr = legacy). The sync
+      // variant cost a full driver round trip per fill (~8µs × 162/cycle on the
+      // AD gradient wipe; solver_niter/ctrl fills on the forward path too).
+      // Stream ordering preserves the exact same visibility for all subsequent
+      // same-stream launches and for host reads (which go through read()/
+      // synchronize() first), so semantics are unchanged.
+      CUDADriver::get_instance().memsetd32_async((void *)ptr, data, size, nullptr);
     }
 #else
     QD_NOT_IMPLEMENTED
