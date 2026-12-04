@@ -1,0 +1,194 @@
+# cuda-bringup K1-K6 修复线 — 开发任务书(2026-12-04)
+
+> 上游证据链: mujoqo `docs/cuda_accel_ledger_2026-12-02.md` §76.5-§76.18 +
+> `docs/TODO_卡点与修复点.md` §一(K1-K6)。本任务书 = 该线的开工件(qd 流程:
+> 无任务书不开工)。
+
+## 0. 环境与资产定版(2026-12-04 复验)
+
+- 生产 venv: `repos/simtest/mmjlab/.venv`(py3.13) = **dev20 wheel .so**
+  (md5 72234413…, 从 `/tmp/qd_wheel_out/quadrants-0.1.dev20+g491273581.d20261202-*.whl`
+  重装; 12-04 14:14 前 venv 里装的 backup_good(md5 e0a973e1…)是另一构建,
+  与 wheel 产物不同但行为一致 — 两构建均已 A/B)。
+- 生产基线(该 venv): AD tape-AD 臂 `QD_BPTT_ROLLIFT=0 bench_ad_vs_mjx.py qd 4096 3`
+  = **15.9-16.1ms/cycle** ✓; bench 已 pin 该臂(bench_ad_vs_mjx.py)。
+  **本线一切 A/B 不得动生产 venv** — 实验 .so 一律装 clone venv
+  (`cp -a repos/simtest/mmjlab/.venv /tmp/venv_engine && 安装实验 .so`)。
+- 本 worktree = `mujocoqd/cuda-bringup` @ 4912735 + 未提交 delta(+524 行/16 文件,
+  即"12-02/12-03 delta 集")。**当前 delta 态构建 = 已知坏**(写不可见, §76.18)。
+- git: 本机 git 在 `/home/qwe/gitroot/usr/bin`(export PATH 前置); 无 OS git。
+
+## 1. 判决(问题定义)
+
+| # | 问题 | 已证证据 | 假设根因域 |
+|---|------|----------|-----------|
+| K6 | 4912735 链接坏: `cuda_device.cpp` 调 `init_capture_arena` 但定义未入提交 → HEAD 构建 ImportError | wheelN2(HEAD+回滚)留 dist/; env 字符串盘点 | capture-arena 基础设施(py 侧调用点已提交, C++ 实现只在未提交 delta) |
+| K1 | launch 执行/写回回归: 发射成功但写不可见(H2D + kernel store 全失效); 全配置旋钮穷尽无效 | ctrl-vis 12 行复现器(§76.12); .so 单变量 A/B 铁证; 四旋钮矩阵(§76.13) | delta 的 arg 分发链(arg-SHA/resolve 3-arg/零参/私有 args 交互) |
+| K2 | 标量链族 codegen 坏 store: `_subtree_com_init`/`_subtree_accumulate_vec3`/`_subtree_div` 写零(mega off 口径) | chain_probe 逐内核矩阵(§76.14-76.15); dev20 同探针 ✓ | codegen_llvm 12-03 delta(05:41) |
+| K3 | fresh-JIT 首跑竞态: 首编期发射丢写, 缓存后复跑正常 | chain_probe 二跑对照 | 编译/发射时序(module_load ILLEGAL 同族) |
+| K4 | 显式流 tape-AD 反向数值坏: 非 legacy 流零梯度 + 错误不动点 6.749e+06 | §76.3 四旋钮矩阵 + sanitizer 实录 | 全链确定性归约/流有序分配器可见性(T4) |
+| K5 | 跨测试 tape 记账失效: pytest 3-test 组合 nrec 33→0 | QD_CHAIN_DBG 仪表已备 | tape/发射记账状态残留 |
+
+**判定顺序 = K6 → K1 → K2 → K3 → K4 → K5**(K6 是一切 HEAD 构建的前置;
+K1/K2 同源可能性高——写可见性单一根因可同时解释两卡点)。
+
+## 2. 方案(两阶段 bisect)
+
+**阶段 A(K6): HEAD 可构建性修复**
+1. 只取 delta 中 `init_capture_arena` / `memset_capture_safe` /
+   `malloc_async` 图属缓冲相关 C++ 定义(hunk 级), 不带其余 delta。
+2. ninja 增量构建 → clone venv 装 .so → banner 验 commit 49127358 →
+   ctrl-vis 12 行复现器跑通(|ctrl0|max>0)。
+3. 反证判据: 若 HEAD+arena 定义仍 ImportError/写零, 则 arena 定义不是唯一缺件,
+   扩大 hunk 集合逐个补(每次一步, 记录)。
+
+**阶段 B(K1/K2/K3): delta 二分**
+1. 基线锚 = 阶段 A 产物(好态)。每次 A/B: 从当前态**撤一个文件/hunk 组**
+   (git stash 或手动还原)→ ninja → clone venv → 复现器。
+2. 文件优先级(按 §76.18 嫌疑名单):
+   `kernel_launcher.h`(arg-SHA 影子/私有 args) → `cuda_driver.cpp/.h`(arena/
+   memcpy_htod_capture_safe/malloc_async) → `cuda_device.cpp`(分配器路径) →
+   `jit_cuda.cpp`(module_load) → `offload.cpp`/`statement_usage_replace.cpp`
+   (codegen 侧) → `codegen_cuda.cpp`/`llvm_compiled_data.h`(K2 线) →
+   `program.cpp`/`statements.cpp` → py 侧(`kernel.py` C1 门翻默认/`impl.py`/
+   `_ndarray.py` — py 单独 A/B, 不需重编)。
+3. py 侧先行(零编译成本): 生产 .so + 仅回滚 `kernel.py` 的
+   `QD_LAUNCH_FAST` 默认(翻回 "1")对照 — 已知: 翻回后 770→645ms(仍坏),
+   证明 py C1 门非全因, 但需独立定位 py 侧贡献。
+4. 每定位一个坏 hunk: 修复(不是简单删除 — 需理解其意图, 见各文件头注释)
+   → 验证 → **小步 commit**(纪律: 洋葱式逐层 commit)。
+
+**阶段 C(K2): chain_probe 标量族矩阵** — 用 `_probe/mb_snh_chain_probe.py`
+同款方法论在 clone venv 逐内核对照(`_subtree_com_init` 期望 |s|=7.1544),
+修复后全矩阵绿。
+
+**阶段 D(K4/K5)**: 依赖 A-C 的干净引擎。K4 复现 = mujoqo `probe_stream_grad_split.py`
+/ `probe_rev_graph.py`(会话流 ctrl.grad 4.05e+08 → 错误不动点); K5 复现 =
+pytest 3-test 组合 + QD_CHAIN_DBG=1。修复域: 引擎流语义/归约确定性。
+反证判据: 显式流反向 |ctrl.grad|max 与 legacy 流同量级(5.341e+07 ± 数量级内)
+且跨周期确定。
+
+## 3. 验证方案
+
+- 每步构建后必跑(全部 clone venv, PYTHONPATH=mujoqo):
+  1. ctrl-vis 12 行: `_BpttCase(4)` 一步 |dqvel| ≈ 0.319, `|ctrl0|max ≈ 0.121`
+     (dev20 参考值);
+  2. chain 探针: 标量族三内核非零;
+  3. `QD_BPTT_ROLLIFT=0 bench_ad_vs_mjx.py qd 4096 3` ≤ 17ms 且 FD 门绿
+     (nw=1 rel<2e-3);
+  4. `QD_ARCH=cuda pytest mujoco_qd/_src/forward_test.py -q`(先在 18F 基线,
+     不得新增);
+  5. bptt 门: `pytest mujoco_qd/_src/bptt_test.py -q -k "ctrl_grad_nonzero or t2_t3"`。
+- **反证判据总则**: 修复后若仍写零 → 该 hunk 非根因, 回滚修复继续二分;
+  修复后好但复现器对 dev20 也偶发零 → 复现器本身有环境敏感, 先修探针。
+- GPU 纪律: 全部 GPU 运行持锁 `/tmp/qd_gpu.lock`(flock 独占); 与 L2 线
+  (mujoqo tile_cholesky)共享单卡。
+
+## 4. Footprint 预算(白名单)
+
+- 允许改: 本 worktree 的 delta 16 文件(hunk 级回滚/修复) + 新增
+  `_probe/` 诊断件 + `docs/cuda_k1_k6_development_spec.md`(本件) +
+  ledger 条目回写(mujoqo 侧 docs, 经协调人)。
+- **禁止**: 生产 venv(.venv simtest/mmjlab)任何改动; mujoqo 主树文件
+  (只读参照); `git checkout` 整文件回滚(编辑事故纪律 §A27)。
+- commit 纪律: 每个独立修复/定位一个 commit, message 引用 K# + 证据。
+
+## 5. DoD
+
+- [ ] K6: HEAD+arena 最小集构建 → 复现器绿 → commit。
+- [ ] K1: 写可见性恢复(12 行 + 四旋钮矩阵全绿), 根因 hunk 定位 + 修复 commit。
+- [ ] K2: 标量族 chain_probe 矩阵全绿(mega off 口径)。
+- [ ] K3: fresh-JIT 首跑写可见(QD_OFFLINE_CACHE=0 冷路径复现器绿)。
+- [ ] K4: 显式流反向梯度数值恢复(§76.3 判据)。
+- [ ] K5: pytest 组合 nrec 记账恢复。
+- [ ] 回归门: §3 全套在终态 .so 上绿; 生产基线 15.9-16.1ms 不回退。
+- [ ] ledger/worklog 回写(§76.19+)。
+
+## 6. 结果账(2026-12-04, K1-K6 线收口 + F4/F5; ledger §76.19+ 回写草稿, 经协调人入账)
+
+### §76.19 K6 收口: capture-arena 基础设施入提交 (commit 020454e)
+
+- cuda_driver.cpp/.h(arena bump 分配器 + memset_capture_safe)+ cuda_device.cpp
+  调用 hunks(ctor 64MB 预增长 QD_CUDA_CAPTURE_RESERVE 门 / memset 路由/
+  capture 回退记账)入分支; ninja 增量 + 全引擎对象清洁重编双验证; banner
+  commit 49127358 ✓; ctrl-vis 0.121/0.319 = dev20 参考值逐位一致。
+- **勘误 §76.16**: "提交 4912735 本身 = 链接坏(cuda_device.cpp:37 调
+  init_capture_arena)"与实际 HEAD 不符 — `git grep init_capture_arena 4912735`
+  全树零引用。该描述应为 delta 半应用态(device.cpp delta 已应用而 driver.cpp
+  delta 遗失)的误记; HEAD 本身可构建。
+
+### §76.20 K1 终判: end_stmt demotion 发射半边缺失 = 写不可见根因 (commit 257b704)
+
+- 二分链(ninja 清洁重编排除陈旧对象): capture 三件组无罪(撤后仍红)→
+  transforms 对锁定 → 冷编译单变量: `QD_CUDA_DEMOTE_END=0` 绿 / 默认红。
+- 根因: 12-01 "CUDA end_stmt demote" 特性(默认 ON)只有变换+codegen 序列化半边
+  (offload.cpp / codegen_cuda.cpp range_bound RPN / llvm_compiled_data.h);
+  **消费方(外层函数 prologue 求值 + launcher 紧凑 grid/空区间跳过)全树不存在**
+  (grep 仅产出侧)= §76.16 遗失件家族三号(编号 **F7**, F6 已被占用)。demote
+  生效时内核 prologue 仍读未写入的 global-tmp 端点 → 零迭代 → 全部 store 静默
+  消失(H2D fill 内核亦经 range-for → from_numpy 同死)。
+- 修复 = 特性默认翻 OFF 休眠(`QD_CUDA_DEMOTE_END=1` 显式启用), 代码全保留。
+  K1/K2/K3 验证即"已随 12-03 delta 撤销恢复"态的实证: battery 全绿(下条)。
+- 遗留: +2ms/周期(18.2 vs dev20 同刻交错对照 16.0-16.2, 与 §21.13 demotion
+  收益账 166→84 launches 自洽)— F7 重实现消费方后回收。
+
+### §76.21 K4 终判 + 修复: fill_ndarray 硬编码 legacy 流 = 显式流反向腐蚀 (commit e6ac4bd)
+
+- 复现(探针 QD_BPTT_ROLLIFT=0 tape-AD 臂, nw=4096): default 5.3408700e+07 /
+  explicit 6.7485280e+06 — §76.3 两值逐位复现。
+- 根因: CPU-10 补充 33(4912735, 已在 dev20)把 AD 梯度擦除 fill(~162/cycle)
+  从 sync memset 改为 `memsetd32_async(..., nullptr)` 硬编码 legacy 流; 会话流
+  (CU_STREAM_NON_BLOCKING)与 legacy 无隐式同步 → ad_ift 逐段 `.grad.fill(0.0)`
+  卫生清零与反向原子累加互踩(清零后到→进度抹零→12.6% 不动点; 陈旧段叠加→
+  7.6× 膨胀; 交错时序逐周期变→非确定)。默认流同流有序=正确; FD 反向无链中
+  清零=不受影响 — 与 §76.3 全部观察一致。
+- 修复: fill 走 thread_local 当前发射流(stream_=nullptr 时=legacy, 默认态逐位
+  不变); memset_capture_safe 同族 nullptr→当前流回退。
+- 判据达成: 修复后 **explicit == default 逐位一致**(g[:3] 全等,
+  maxabs=53408700.0, 双进程确定), 错误不动点消失; 默认路径回归门不变。
+
+### §76.22 K5 收口: 当前树不可复现 (6 次尝试全绿)
+
+- 组合: pytest 3-test(ctrl_grad_nonzero+vfd_mass+t1)±(-s)×两代 py(12-03
+  clone-venv / HEAD-era venv_head_py) + 进程内等价探针×2(含 FD 腿逐字复刻) +
+  `QD_LAUNCH_FAST=1`。全部 nrec_mid=33 健康、kmodes 空、fused-vs-chained
+  rel=0.0(T=1 逐位)。
+- 判定: 12-03 wheel 时代 artifact — 现树状态已吸收(候选因: K1 demotion 休眠
+  消除了 launch 侧记账面 / mujoqo 侧 fresh-case 隔离 / C1 默认 OFF)。
+  QD_CHAIN_DBG 仪表(chained_pre/enter/poststep/kmodes)留档健康基线
+  (nrec=33/34, non-NONE {})。
+
+### §76.23 F4 重实现: step-capture 冷槽回落 = 捕获 arena (commit a64fa52)
+
+- 修复 §76.5 追踪七: 冷 scratch 入窗不再 poison — capture_arena_alloc(零
+  driver 调用, 图外预增长块)+ 冻结 pinned staging(g_capture_private_pinned
+  停泊)+ 捕获 H2D 节点; 图重放每周期重灌冻结参数字节; **不写回 launcher_ctx**。
+- **实证修正设计**: ledger 记载的 malloc_async 图属缓冲方案被实验否决 — 窗内
+  malloc_async 烤入图 mem-alloc 节点, CUDA 禁止带活 alloc 节点的 exec 重复发射
+  (第二次 cuGraphLaunch = CUDA_ERROR_INVALID_VALUE, 2026-12-04 复现)。arena
+  提供同等"随图常驻"存储而无 alloc 节点。arena 枯竭→poison(原行为)。
+- 连带修复: 补28 private-args 分支加 warm 门(原冷槽+private 会 memcpy 进
+  null scratch); finalize 的 private-args 释放 mem_free_host→HostMemoryPool::
+  release(pool=mmap 子分配器, cuMemFreeHost 报 INVALID_VALUE, 探针 teardown
+  实录)。
+- 验证: `_probe/k_f4_coldslot.py` F4-COLDSLOT PASS(引擎级 step-capture:
+  handle≥0 无 poison / 重放×2 逐位正确 / 窗后 eager 独立生长)。probe_fwd_graph
+  全量 parity 验证被 §66.4 mega 反向编译坑(>50min 族)阻塞, 留待 F7 后窗口。
+
+### §76.24 F5 重实现: on_cuda_device 探测 sync-retry (commit e3ba962)
+
+- 单次 MEMORY_TYPE 探测与流序 alloc/free 在途竞态(§76.16 sanitizer 病址):
+  仅在探测**报错**(非干净 host 答案)时 cuCtxSynchronize 排空上下文(覆盖
+  NON_BLOCKING 会话流 — legacy NULL 同步不覆盖)后重试一次; 干净答案零开销。
+- 验证: sanitizer memcheck 冒烟 — 重试恰在 driver 报错路径生效(cuda_utils
+  cpp:23 首探→:27 重探栈帧成对), 分类功能正确, dev20 同探针对照 PASS。
+
+### §76.25 终态 battery(clone venv, 冷编译, GPU 持锁)
+
+- ctrl-vis |ctrl0|max=0.121 + |dqvel|=0.319(=dev20 参考值逐位)✓; K1 冒烟
+  H2D/store/tape-grad 全可见 ✓; FD 门 nw=1 rel=1.941e-03(<2e-3)✓; K2 门
+  mega-off ctrl_grad_nonzero+t2_t3 = 2 passed ✓; forward_test 18F = 基线
+  (138 passed)✓; fresh-JIT(QD_OFFLINE_CACHE=0)✓; bench 4096 = 18.2ms
+  (+2ms, F7 回收项)。
+- 提交链: 020454e(K6)→ 257b704(K1)→ e6ac4bd(K4)→ a64fa52(F4)→
+  e3ba962(F5)。生产 venv 全程未触碰(冒烟 A/B 用只读运行)。
