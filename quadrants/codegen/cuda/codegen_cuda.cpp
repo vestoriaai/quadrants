@@ -660,6 +660,81 @@ class TaskCodeGenCUDA : public TaskCodeGenLLVM {
                                                                 : (num_threads / stmt->block_dim) + 1;
           grid_dim = std::max(grid_dim, 1);
           current_task->grid_dim = std::min(stmt->grid_dim, grid_dim);
+        } else if (stmt->end_stmt != nullptr) {
+          std::vector<RangeBoundOp> ops;
+          std::function<bool(Stmt *)> serialize_end = [&](Stmt *s) -> bool {
+            if (!s)
+              return false;
+            if (auto *c = s->cast<ConstStmt>()) {
+              if (!is_integral(c->ret_type))
+                return false;
+              RangeBoundOp op;
+              op.kind = 0;
+              op.val = is_signed(c->ret_type) ? c->val.val_int() : static_cast<int64_t>(c->val.val_uint());
+              ops.push_back(op);
+              return true;
+            }
+            if (auto *arg = s->cast<ArgLoadStmt>()) {
+              if (arg->is_ptr || !arg->create_load || arg->arg_id.size() != 1 || !is_integral(arg->ret_type))
+                return false;
+              RangeBoundOp op;
+              op.kind = 1;
+              op.arg0 = arg->arg_id[0];
+              op.arg1 = static_cast<int32_t>(data_type_size(arg->ret_type));
+              op.val = is_signed(arg->ret_type) ? 1 : 0;
+              ops.push_back(op);
+              return true;
+            }
+            if (auto *sh = s->cast<ExternalTensorShapeAlongAxisStmt>()) {
+              if (sh->arg_id.size() != 1)
+                return false;
+              RangeBoundOp op;
+              op.kind = 2;
+              op.arg0 = sh->arg_id[0];
+              op.arg1 = sh->axis;
+              ops.push_back(op);
+              return true;
+            }
+            if (auto *un = s->cast<UnaryOpStmt>()) {
+              if (un->is_cast() && un->op_type == UnaryOpType::cast_value && is_integral(un->ret_type) &&
+                  is_integral(un->operand->ret_type)) {
+                return serialize_end(un->operand);
+              }
+              return false;
+            }
+            if (auto *bin = s->cast<BinaryOpStmt>()) {
+              int32_t kind = -1;
+              switch (bin->op_type) {
+                case BinaryOpType::mul: kind = 3; break;
+                case BinaryOpType::add: kind = 4; break;
+                case BinaryOpType::sub: kind = 5; break;
+                case BinaryOpType::max: kind = 6; break;
+                case BinaryOpType::min: kind = 7; break;
+                case BinaryOpType::bit_shl: kind = 8; break;
+                case BinaryOpType::bit_shr: kind = 9; break;
+                case BinaryOpType::bit_sar: kind = 10; break;
+                case BinaryOpType::bit_and: kind = 11; break;
+                case BinaryOpType::bit_or: kind = 12; break;
+                case BinaryOpType::div: kind = 13; break;
+                case BinaryOpType::floordiv: kind = 14; break;
+                case BinaryOpType::mod: kind = 15; break;
+                default: return false;
+              }
+              if (!serialize_end(bin->lhs) || !serialize_end(bin->rhs))
+                return false;
+              RangeBoundOp op;
+              op.kind = kind;
+              ops.push_back(op);
+              return true;
+            }
+            return false;
+          };
+          if (serialize_end(stmt->end_stmt)) {
+            current_task->range_bound.valid = true;
+            current_task->range_bound.const_begin = stmt->const_begin;
+            current_task->range_bound.begin_value = stmt->const_begin ? stmt->begin_value : 0;
+            current_task->range_bound.end_ops = std::move(ops);
+          }
         }
       }
       if (stmt->task_type == Type::listgen) {
@@ -692,7 +767,8 @@ class TaskCodeGenCUDA : public TaskCodeGenLLVM {
           current_task->ad_stack.end_const_value = stmt->const_end ? stmt->end_value : 0;
           current_task->ad_stack.begin_offset_bytes =
               stmt->const_begin ? -1 : static_cast<std::int32_t>(stmt->begin_offset);
-          current_task->ad_stack.end_offset_bytes = stmt->const_end ? -1 : static_cast<std::int32_t>(stmt->end_offset);
+          current_task->ad_stack.end_offset_bytes =
+              (stmt->const_end || stmt->end_stmt != nullptr) ? -1 : static_cast<std::int32_t>(stmt->end_offset);
         }
       }
       offloaded_tasks.push_back(*current_task);
