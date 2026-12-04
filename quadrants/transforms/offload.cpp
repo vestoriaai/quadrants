@@ -36,6 +36,69 @@ bool seg_grid_const_enabled() {
   return enabled;
 }
 
+bool cuda_demote_end_enabled() {
+  // K1 修复(2026-12-04, cuda-bringup 线): demotion 的发射侧消费方缺失 —
+  // codegen_cuda 把 end 序列化进 OffloadedTask::range_bound(llvm_compiled_data.h),
+  // 但全树无任何 launcher 读取该字段(grep 仅有产出侧), 内核 prologue 仍读
+  // 未写入的 global-tmp 端点 → 循环零迭代 → 全部 store 静默消失(K1 写不可见,
+  // ctrl-vis |ctrl0|max 0.121→0.0 / smoke h2d-store-grad 全失)。
+  // 冷编译 A/B 铁证: demote-ON = RED, QD_CUDA_DEMOTE_END=0 = GREEN(同 .so)。
+  // 默认翻 OFF 休眠; 发射半边(range_bound 主机求值 + prologue 改载发射参数)
+  // 落地后再翻回 ON。
+  static const bool enabled = [] {
+    const char *env = std::getenv("QD_CUDA_DEMOTE_END");
+    return env != nullptr && std::string(env) == "1";
+  }();
+  return enabled;
+}
+
+// Restrict CUDA end_stmt demotion to pure integer expressions that both LLVM
+// outer-function codegen and the host CUDA launcher can evaluate without any
+// device global-tmp roundtrip or DtoH sync.
+bool cuda_demotable_range_end(Stmt *stmt) {
+  if (!stmt || !cuda_demote_end_enabled())
+    return false;
+  if (auto *c = stmt->cast<ConstStmt>()) {
+    return is_integral(c->ret_type);
+  }
+  if (auto *arg = stmt->cast<ArgLoadStmt>()) {
+    return !arg->is_ptr && arg->create_load && arg->arg_id.size() == 1 && is_integral(arg->ret_type);
+  }
+  if (auto *sh = stmt->cast<ExternalTensorShapeAlongAxisStmt>()) {
+    return sh->arg_id.size() == 1;
+  }
+  if (auto *un = stmt->cast<UnaryOpStmt>()) {
+    if (un->is_cast() && un->op_type == UnaryOpType::cast_value && is_integral(un->ret_type) &&
+        is_integral(un->operand->ret_type)) {
+      return cuda_demotable_range_end(un->operand);
+    }
+    return false;
+  }
+  if (auto *bin = stmt->cast<BinaryOpStmt>()) {
+    if (!is_integral(bin->ret_type))
+      return false;
+    switch (bin->op_type) {
+      case BinaryOpType::mul:
+      case BinaryOpType::add:
+      case BinaryOpType::sub:
+      case BinaryOpType::max:
+      case BinaryOpType::min:
+      case BinaryOpType::bit_shl:
+      case BinaryOpType::bit_shr:
+      case BinaryOpType::bit_sar:
+      case BinaryOpType::bit_and:
+      case BinaryOpType::bit_or:
+      case BinaryOpType::div:
+      case BinaryOpType::floordiv:
+      case BinaryOpType::mod:
+        return cuda_demotable_range_end(bin->lhs) && cuda_demotable_range_end(bin->rhs);
+      default:
+        return false;
+    }
+  }
+  return false;
+}
+
 bool demotable_axis_load(Stmt *stmt) {
   // Stmt involving simple arithmetic of ExternalTensorShapeAlongAxisStmt
   // shouldn't be saved in global tmp, just clone them to each shader
@@ -214,7 +277,8 @@ class Offloader {
           offloaded->const_end = true;
           offloaded->end_value = val->val.val_int32();
         } else {
-          if ((arch == Arch::vulkan || arch == Arch::metal) && demotable_axis_load(s->end)) {
+          if (((arch == Arch::vulkan || arch == Arch::metal) && demotable_axis_load(s->end)) ||
+              (arch == Arch::cuda && cuda_demotable_range_end(s->end))) {
             // TODO: We need to update codegen for each backend gradually
             auto end_copy = s->end->clone();
             offloaded->end_stmt = end_copy.get();
@@ -488,6 +552,8 @@ class IdentifyValuesUsedInOtherOffloads : public BasicStmtVisitor {
         (stmt->is<ArgLoadStmt>() && (stmt->as<ArgLoadStmt>()->is_ptr || !stmt->as<ArgLoadStmt>()->create_load)))
       return;
     if ((config_.arch == Arch::vulkan || config_.arch == Arch::metal) && demotable_axis_load(stmt))
+      return;
+    if (config_.arch == Arch::cuda && cuda_demotable_range_end(stmt))
       return;
     // Not yet allocated
     if (local_to_global_.find(top_level_ptr) == local_to_global_.end()) {
