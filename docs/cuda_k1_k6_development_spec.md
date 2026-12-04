@@ -192,3 +192,27 @@ pytest 3-test 组合 + QD_CHAIN_DBG=1。修复域: 引擎流语义/归约确定�
   (+2ms, F7 回收项)。
 - 提交链: 020454e(K6)→ 257b704(K1)→ e6ac4bd(K4)→ a64fa52(F4)→
   e3ba962(F5)。生产 venv 全程未触碰(冒烟 A/B 用只读运行)。
+
+### §76.26 F7 完成: demotion 消费方两半落地, 默认恢复 ON, 16.1ms 收口 (commit 4dcc376)
+
+- 内核 prologue 半(codegen_llvm.cpp get_range_for_bounds): demoted end 在任务
+  前导直求 — **必须自底向上重发整棵克隆子树**: 克隆驻留在 offloaded body 头部
+  (语句所有权, A37 课), body 发射已把操作数降到 per-thread body 函数内且
+  llvm_val[] 缓存内层值; 单点重访会从外层函数引用内函数值(跨函数 use,
+  verifyFunction 拦截: ext_arr_to_ndarray *_kernel_0_range_for, 实录)。结果
+  i32 带符号 cast。
+- launcher 半(kernel_launcher.cpp): eval_range_bound_ops(range_bound RPN:
+  Const/ArgScalar/ArgShape/13 整数双目, get_struct_arg_host 宿主安全读)→
+  紧凑 grid_dim(ceil(iter/block_dim), 钳到 codegen grid)+ 串行路径空区间
+  跳过(组路径跳一格 grid=1 — 组内跳发会破 fork/join 记账)+ **adstack 堆行数
+  修正**(resolve_num_threads 对 demoted 任务 end_offset=-1 → end 读作常量 0 →
+  0 堆行; 反向任务带 adstack 时会腐坏存取槽 — F7 前该组合不可活)。
+- offload.cpp 默认恢复 ON(QD_CUDA_DEMOTE_END=0 退出), 注释含 K1 全案。
+- 验证(demotion ON 冷编译): K1 冒烟 ✓ / ctrl-vis 0.121/0.319 ✓ / FD 门
+  1.941e-3 ✓ / K2 门 2 passed ✓ / K4 explicit==default 逐位 ✓ / fresh-JIT ✓ /
+  **bench 4096 = 16.1ms**(休眠期 18.2 → dev20 同刻 16.0-16.2; §21.13 收益回收,
+  DoD ≤17ms 达成)。
+- **forward_test 抖动定案(重要)**: DiscreteIntegrator 族本机 run-to-run flaky
+  — 同 build 同 env 连续两跑 = 23F/22F, 失败名单随机漂移; 今日跨多构建读数
+  18-23F; demotion ON(20F) vs OFF(21F) 分布重叠 = 无可归因回归。"18F 基线"
+  是噪声族的单次抽样, mujoqo 侧观察项(阈值边缘族, 非本线引入)。
