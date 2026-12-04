@@ -33,6 +33,26 @@ namespace {
 // backend's heap footprint.
 constexpr std::size_t kAdStackMaxConcurrentThreads = 65536;
 
+// [cap-br] 诊断: 捕获窗内发射的参数缓冲全字 dump(仅 QD_CAPTURE_BACKTRACE).
+// ndarray_to_ndarray 族全字打印, 其余只打前两字(量控).
+inline void _capbr_dump(const char *branch, const char *kernel, std::size_t size, void *dev_ptr,
+                        const void *host_bytes) {
+  if (std::getenv("QD_CAPTURE_BACKTRACE") == nullptr) {
+    return;
+  }
+  const bool full = std::strstr(kernel, "ndarray_to_ndarray") != nullptr || std::strstr(kernel, "_seg_") != nullptr;
+  const std::size_t n = size / 8;
+  std::fprintf(stderr, "[cap-br] %s kernel=%s size=%zu dev=%p words=[", branch, kernel, size, dev_ptr);
+  for (std::size_t i = 0; i < n && (full || i < 2); i++) {
+    std::uint64_t w = 0;
+    if (host_bytes != nullptr) {
+      std::memcpy(&w, reinterpret_cast<const uint8_t *>(host_bytes) + i * 8, 8);
+    }
+    std::fprintf(stderr, "%s%016lx", i ? "," : "", static_cast<unsigned long>(w));
+  }
+  std::fprintf(stderr, "]\n");
+}
+
 // Resolve the tight thread count for a task's adstack sizing. For dynamic-bound range_for the begin / end
 // i32 values live in `runtime->temporaries` on device; the launcher fetches them via a 4-byte DtoH memcpy
 // each (dominated by the kernel-launch overhead that follows and only paid for kernels that actually use an
@@ -680,6 +700,23 @@ void KernelLauncher::launch_llvm_kernel(Handle handle, LaunchContextBuilder &ctx
     const char *v = std::getenv("QD_LAUNCHER_PERSISTENT_SCRATCH");
     return v == nullptr || std::string(v) != "0";
   }();
+  // Shadow maintenance: records `bytes` as the shared scratch's current
+  // content. Call after EVERY upload into launcher_ctx.arg_buffer_dev_ptr.
+  auto update_arg_shadow = [&](const void *bytes, std::size_t size) {
+    if (launcher_ctx.arg_shadow_cap < size) {
+      if (launcher_ctx.arg_shadow != nullptr) {
+        HostMemoryPool::get_instance().release(launcher_ctx.arg_shadow_cap, launcher_ctx.arg_shadow);
+        launcher_ctx.arg_shadow = nullptr;
+      }
+      const std::size_t new_cap = std::max<std::size_t>(size, 2 * launcher_ctx.arg_shadow_cap);
+      launcher_ctx.arg_shadow =
+          static_cast<char *>(HostMemoryPool::get_instance().allocate(new_cap, /*alignment=*/64));
+      launcher_ctx.arg_shadow_cap = new_cap;
+    }
+    std::memcpy(launcher_ctx.arg_shadow, bytes, size);
+    launcher_ctx.arg_shadow_valid = true;
+  };
+  auto invalidate_arg_shadow = [&]() { launcher_ctx.arg_shadow_valid = false; };
   bool use_persistent_scratch = (active_stream == nullptr) || persist_explicit_scratch;
   char *device_arg_buffer = nullptr;
   void *ephemeral_arg_buffer = nullptr;
@@ -694,6 +731,7 @@ void KernelLauncher::launch_llvm_kernel(Handle handle, LaunchContextBuilder &ctx
   if (use_persistent_scratch && launcher_ctx.scratch_stream != nullptr &&
       launcher_ctx.scratch_stream != static_cast<void *>(active_stream)) {
     use_persistent_scratch = false;  // stream change ⇒ ephemeral fallback (multi-stream race safety)
+    invalidate_arg_shadow();  // shadow describes the old stream-keyed scratch
   }
   // CPU-10 补充 27 (whole-step graph capture): inside a capture window the
   // per-handle persistent device scratch ALREADY holds this launch's args —
@@ -712,8 +750,27 @@ void KernelLauncher::launch_llvm_kernel(Handle handle, LaunchContextBuilder &ctx
   // before the kernel node every replay — identical to eager's serial
   // H2D→kernel pairing. launcher_ctx is deliberately NOT written back: the
   // per-handle scratch keeps its cold semantics and grows on eager launches.
-  const bool capture_arg_fast = capture_guard && launcher_ctx.arg_buffer_dev_ptr != nullptr &&
-                                ctx.arg_buffer_size <= launcher_ctx.arg_buffer_capacity;
+  // F7/缺陷E fix (2026-12-04, cuda-bringup; ledger §81.2): fast reuse is now
+  // gated on BYTE IDENTITY between this launch's args and the shared
+  // scratch's last-uploaded content (host-side shadow, maintained below by
+  // every path that uploads into the scratch). The previous warm-only gate
+  // baked stale pointers into the graph whenever an in-window launch's args
+  // differed from the last eager upload of the same handle (batched-copy seg
+  // tables hold per-cycle twin pointers -> exactly one ndarray_to_ndarray
+  // family node per graph read a stale table: euler_qacc snapshot copied
+  // nothing and a stale-dst write trashed the warp scratch, probe_fg_twinprobe
+  // 实录). A mismatching launch is serviced by the F4 per-launch path below
+  // (graph-lifetime arena buffer + frozen pinned staging + captured H2D node
+  // — replay-correct, self-contained).
+  // The shadow doubles as the recovered arg-skip bookkeeping (kernel_launcher.h
+  // arg_shadow fields, §76.16 lost feature): bytes equal ⇒ the skip is proven,
+  // bytes differ ⇒ fall through instead of silently reusing.
+  const bool capture_arg_fast =
+      capture_guard && launcher_ctx.arg_buffer_dev_ptr != nullptr &&
+      ctx.arg_buffer_size <= launcher_ctx.arg_buffer_capacity &&
+      launcher_ctx.arg_shadow_valid && launcher_ctx.arg_shadow != nullptr &&
+      launcher_ctx.arg_shadow_cap >= ctx.arg_buffer_size &&
+      std::memcmp(launcher_ctx.arg_shadow, ctx.get_context().arg_buffer, ctx.arg_buffer_size) == 0;
   char *host_arg_staging = nullptr;  // pinned host copy of ctx args (may be null ⇒ copy from ctx directly)
   char *host_arg_buffer_saved = nullptr;
   // CPU-10 补充 28: per-launch PRIVATE args (see Program::capture_private_args).
@@ -726,11 +783,16 @@ void KernelLauncher::launch_llvm_kernel(Handle handle, LaunchContextBuilder &ctx
   // allocation nodes (whose addresses are not stable across replays).
   char *private_pinned = nullptr;
   if (ctx.arg_buffer_size > 0 && capture_guard && capture_arg_fast && Program::capture_private_args()) {
+    if (std::getenv("QD_CAPTURE_BACKTRACE") != nullptr) {
+      _capbr_dump("p28", offloaded_tasks.empty() ? "<none>" : offloaded_tasks[0].name.c_str(),
+                  ctx.arg_buffer_size, launcher_ctx.arg_buffer_dev_ptr, ctx.get_context().arg_buffer);
+    }
     private_pinned = static_cast<char *>(HostMemoryPool::get_instance().allocate(ctx.arg_buffer_size, /*alignment=*/128));
     std::memcpy(private_pinned, ctx.get_context().arg_buffer, ctx.arg_buffer_size);
     Program::capture_register_private_pinned(private_pinned, ctx.arg_buffer_size);
     CUDADriver::get_instance().memcpy_host_to_device_async(launcher_ctx.arg_buffer_dev_ptr, private_pinned,
                                                            ctx.arg_buffer_size, active_stream);
+    update_arg_shadow(private_pinned, ctx.arg_buffer_size);
     device_arg_buffer = static_cast<char *>(launcher_ctx.arg_buffer_dev_ptr);
     host_arg_buffer_saved = ctx.get_context().arg_buffer;
     ctx.get_context().arg_buffer = device_arg_buffer;
@@ -757,8 +819,8 @@ void KernelLauncher::launch_llvm_kernel(Handle handle, LaunchContextBuilder &ctx
                       launcher_ctx.arg_buffer_capacity, ctx.arg_buffer_size, (void *)launcher_ctx.arg_buffer_dev_ptr));
     } else {
       if (std::getenv("QD_CAPTURE_BACKTRACE") != nullptr) {
-        std::fprintf(stderr, "[cold-slot] arg-scratch arena alloc size=%zu stream=%p\n", ctx.arg_buffer_size,
-                     active_stream);
+        _capbr_dump("f4", offloaded_tasks.empty() ? "<none>" : offloaded_tasks[0].name.c_str(),
+                    ctx.arg_buffer_size, cold_dev, ctx.get_context().arg_buffer);
       }
       char *cold_pinned =
           static_cast<char *>(HostMemoryPool::get_instance().allocate(ctx.arg_buffer_size, /*alignment=*/128));
@@ -770,6 +832,10 @@ void KernelLauncher::launch_llvm_kernel(Handle handle, LaunchContextBuilder &ctx
       ctx.get_context().arg_buffer = device_arg_buffer;
     }
   } else if (ctx.arg_buffer_size > 0 && capture_arg_fast) {
+    if (std::getenv("QD_CAPTURE_BACKTRACE") != nullptr) {
+      _capbr_dump("fast", offloaded_tasks.empty() ? "<none>" : offloaded_tasks[0].name.c_str(),
+                  ctx.arg_buffer_size, launcher_ctx.arg_buffer_dev_ptr, ctx.get_context().arg_buffer);
+    }
     device_arg_buffer = static_cast<char *>(launcher_ctx.arg_buffer_dev_ptr);
     host_arg_buffer_saved = ctx.get_context().arg_buffer;
     ctx.get_context().arg_buffer = device_arg_buffer;
@@ -812,6 +878,12 @@ void KernelLauncher::launch_llvm_kernel(Handle handle, LaunchContextBuilder &ctx
                                                            host_arg_staging != nullptr ? host_arg_staging
                                                                                        : ctx.get_context().arg_buffer,
                                                            ctx.arg_buffer_size, active_stream);
+    if (use_persistent_scratch && device_arg_buffer == launcher_ctx.arg_buffer_dev_ptr) {
+      // Shared-scratch upload: refresh the byte shadow the capture-window
+      // fast-reuse gate compares against. The staged bytes == ctx bytes by
+      // construction (staging copy or direct), so shadow from ctx directly.
+      update_arg_shadow(ctx.get_context().arg_buffer, ctx.arg_buffer_size);
+    }
     host_arg_buffer_saved = ctx.get_context().arg_buffer;
     ctx.get_context().arg_buffer = device_arg_buffer;
     if (use_persistent_scratch && active_stream != nullptr) {

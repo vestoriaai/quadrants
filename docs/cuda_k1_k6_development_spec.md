@@ -216,3 +216,28 @@ pytest 3-test 组合 + QD_CHAIN_DBG=1。修复域: 引擎流语义/归约确定�
   — 同 build 同 env 连续两跑 = 23F/22F, 失败名单随机漂移; 今日跨多构建读数
   18-23F; demotion ON(20F) vs OFF(21F) 分布重叠 = 无可归因回归。"18F 基线"
   是噪声族的单次抽样, mujoqo 侧观察项(阈值边缘族, 非本线引入)。
+
+### §81.2 缺陷E 修复草稿(2026-12-04 二召): 捕获窗 fast-reuse 影子字节门
+
+- **根因**(deviceptr 映射 + 全字 dump 实证): 桥捕获窗(LIVE raw capture)内
+  多发射异参 kernel(批拷贝 seg 核/ndarray_to_ndarray 族)全部走 fast-reuse
+  (补27 跳上传)—— 图节点读共享 scratch 的**上一 eager 上传内容**(陈旧段表)。
+  warmup→capture 周期孪生换新(池地址复用使 M/qLD/qLDiagInv 恰同址而潜伏,
+  qacc/damp 新址暴露): qacc 段 dst/src 过期 → 拷贝未达 DRY 孪生(零)+ 陈旧
+  dst 错址写(= scratch 图尾 6.8006e20; 修复后反演确认 scratch 垃圾为 restore
+  期反向写, 非图内)。caller 侧 private_ids 标记(step_graph 路径)不在桥路径
+  生效 → 引擎侧必须自证。
+- **修复**(kernel_launcher.cpp + .h arg_shadow 字段 = §76.16 遗失 arg-skip
+  影子结构的正确性用途): fast-reuse 门加**字节恒等**要求
+  (arg_shadow vs ctx 逐字节 memcmp); 一切写共享 scratch 的路径(eager 持久
+  上传/补28 private H2D)维护影子; 流换轨失效; 字节不等 → F4 每发射独立
+  arena + 冻结 H2D 节点(replay 正确自洽)。字节相等 ⇒ 跳上传被证明安全。
+- **验证**: probe_fg_twinprobe qacc 孪生 == scratch 逐位(781.73e0, nnz
+  1728/1728)+ grads 有限物理量级(2.59e1/3.61/6.82e4; 前 3.19e38/nan);
+  probe_fwd_graph parity **nw=64 T=1 与 nw=4096 T=3 全周期 rel=0.000e+00**
+  (4096 |g|=5.341e+07 = 规范参考值); 回归门: K1 冒烟/ctrl-vis/F4 探针/
+  K4 双臂逐位(53408476)/FD 门 1.952e-03/fresh-JIT/K2 门 2 passed/
+  bench 4096 = 16.3ms 全绿。
+- 诊断件: _probe/k_e_deviceptr_map.py(设备指针对齐)/ k_e_copyspy.py(拷贝核
+  spy); QD_CAPTURE_BACKTRACE [cap-br] 捕获窗分支+全字 dump 留档(拷贝/seg 核
+  全字, 其余两字)。
