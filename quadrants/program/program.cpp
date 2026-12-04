@@ -486,6 +486,11 @@ void Program::finalize() {
     }
     step_graph_execs_.clear();
     // CPU-10 补充 28: release the graph-lifetime private-args pinned stagings.
+    // F4 fix (2026-12-04): the stagings come from HostMemoryPool (mmap-backed
+    // sub-allocator), NOT cuMemAllocHost — releasing them via
+    // CUDADriver::mem_free_host fails with CUDA_ERROR_INVALID_VALUE (observed
+    // at finalize in the F4 cold-slot probe). Use the pool's own release,
+    // matching the allocate() call site in kernel_launcher.cpp.
     for (auto &[ptr, bytes] : g_capture_private_pinned) {
       if (ptr != nullptr) {
         HostMemoryPool::get_instance().release(bytes, ptr);

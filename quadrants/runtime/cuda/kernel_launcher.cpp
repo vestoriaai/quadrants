@@ -525,18 +525,20 @@ void KernelLauncher::launch_llvm_kernel(Handle handle, LaunchContextBuilder &ctx
   // every handle was warmed by eager launches, and graph replay relies on the
   // step-invariant arg content the plan-layer audit guarantees. Skipping the
   // pinned staging + H2D upload keeps the captured graph pure kernel nodes
-  // (replay adds zero memcpy traffic per step). A capacity shortfall cannot
-  // be serviced inside the window (malloc_async would bake a graph-owned
-  // allocation into a graph we may then discard): poison the window instead —
-  // the Python capture owner re-runs the whole segment eagerly, and eager
-  // launches grow the scratch normally.
+  // (replay adds zero memcpy traffic per step).
+  // F4 (2026-12-04, cuda-bringup; ledger §76.5 追踪七 re-implementation): a
+  // COLD slot (scratch absent or undersized, e.g. a fresh arg signature first
+  // seen inside the window) no longer poisons the capture. The launch is
+  // serviced in-window: a graph-lifetime pinned staging (frozen arg bytes,
+  // parked in g_capture_private_pinned) + a malloc_async graph-owned device
+  // buffer on the capture stream (bakes a graph memory node; address is
+  // stable across replays, storage is released when the graph exec is
+  // destroyed) + a captured H2D memcpy node re-broadcasting the frozen bytes
+  // before the kernel node every replay — identical to eager's serial
+  // H2D→kernel pairing. launcher_ctx is deliberately NOT written back: the
+  // per-handle scratch keeps its cold semantics and grows on eager launches.
   const bool capture_arg_fast = capture_guard && launcher_ctx.arg_buffer_dev_ptr != nullptr &&
                                 ctx.arg_buffer_size <= launcher_ctx.arg_buffer_capacity;
-  if (capture_guard && !capture_arg_fast) {
-    Program::step_capture_poison(
-        fmt::format("arg scratch not warm (have={} need={} ptr={})", launcher_ctx.arg_buffer_capacity,
-                    ctx.arg_buffer_size, (void *)launcher_ctx.arg_buffer_dev_ptr));
-  }
   char *host_arg_staging = nullptr;  // pinned host copy of ctx args (may be null ⇒ copy from ctx directly)
   char *host_arg_buffer_saved = nullptr;
   // CPU-10 补充 28: per-launch PRIVATE args (see Program::capture_private_args).
@@ -548,7 +550,7 @@ void KernelLauncher::launch_llvm_kernel(Handle handle, LaunchContextBuilder &ctx
   // reproduces eager's serial H2D→kernel pairing exactly, with no device
   // allocation nodes (whose addresses are not stable across replays).
   char *private_pinned = nullptr;
-  if (ctx.arg_buffer_size > 0 && capture_guard && Program::capture_private_args()) {
+  if (ctx.arg_buffer_size > 0 && capture_guard && capture_arg_fast && Program::capture_private_args()) {
     private_pinned = static_cast<char *>(HostMemoryPool::get_instance().allocate(ctx.arg_buffer_size, /*alignment=*/128));
     std::memcpy(private_pinned, ctx.get_context().arg_buffer, ctx.arg_buffer_size);
     Program::capture_register_private_pinned(private_pinned, ctx.arg_buffer_size);
@@ -557,6 +559,41 @@ void KernelLauncher::launch_llvm_kernel(Handle handle, LaunchContextBuilder &ctx
     device_arg_buffer = static_cast<char *>(launcher_ctx.arg_buffer_dev_ptr);
     host_arg_buffer_saved = ctx.get_context().arg_buffer;
     ctx.get_context().arg_buffer = device_arg_buffer;
+  } else if (ctx.arg_buffer_size > 0 && capture_guard && !capture_arg_fast) {
+    // F4 cold-slot fallback (see the 补27 comment above): service the launch
+    // inside the window with a capture-arena device buffer (zero driver calls
+    // in-window) + frozen pinned staging + captured H2D node. Deliberately no
+    // launcher_ctx write-back — the handle scratch stays cold for eager
+    // growth.
+    //
+    // Why the arena and not malloc_async on the capture stream: an in-capture
+    // malloc_async bakes a graph MEMORY ALLOC node into the exec, and CUDA
+    // forbids re-launching an exec with live alloc nodes (second
+    // cuGraphLaunch = CUDA_ERROR_INVALID_VALUE, empirical 2026-12-04). The
+    // capture arena (CudaDevice ctor pre-growth, cuMemAlloc outside any
+    // window) is plain device memory: the graph records only the memcpy +
+    // kernel nodes and re-launches freely; storage lives for the device's
+    // lifetime (QD_CUDA_CAPTURE_RESERVE budget). Arena exhaustion (or arena
+    // disabled) → poison, the pre-F4 behavior.
+    void *cold_dev = CUDADriver::get_instance().capture_arena_alloc(ctx.arg_buffer_size);
+    if (cold_dev == nullptr) {
+      Program::step_capture_poison(
+          fmt::format("arg scratch not warm (have={} need={} ptr={}) and capture arena short",
+                      launcher_ctx.arg_buffer_capacity, ctx.arg_buffer_size, (void *)launcher_ctx.arg_buffer_dev_ptr));
+    } else {
+      if (std::getenv("QD_CAPTURE_BACKTRACE") != nullptr) {
+        std::fprintf(stderr, "[cold-slot] arg-scratch arena alloc size=%zu stream=%p\n", ctx.arg_buffer_size,
+                     active_stream);
+      }
+      char *cold_pinned =
+          static_cast<char *>(HostMemoryPool::get_instance().allocate(ctx.arg_buffer_size, /*alignment=*/128));
+      std::memcpy(cold_pinned, ctx.get_context().arg_buffer, ctx.arg_buffer_size);
+      Program::capture_register_private_pinned(cold_pinned, ctx.arg_buffer_size);
+      CUDADriver::get_instance().memcpy_host_to_device_async(cold_dev, cold_pinned, ctx.arg_buffer_size, active_stream);
+      device_arg_buffer = static_cast<char *>(cold_dev);
+      host_arg_buffer_saved = ctx.get_context().arg_buffer;
+      ctx.get_context().arg_buffer = device_arg_buffer;
+    }
   } else if (ctx.arg_buffer_size > 0 && capture_arg_fast) {
     device_arg_buffer = static_cast<char *>(launcher_ctx.arg_buffer_dev_ptr);
     host_arg_buffer_saved = ctx.get_context().arg_buffer;
