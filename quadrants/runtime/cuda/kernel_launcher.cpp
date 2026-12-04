@@ -13,6 +13,9 @@
 #include "quadrants/program/program.h"
 
 #include <vector>
+#include <optional>
+#include <limits>
+#include <algorithm>
 
 namespace quadrants::lang {
 namespace cuda {
@@ -35,7 +38,8 @@ constexpr std::size_t kAdStackMaxConcurrentThreads = 65536;
 // each (dominated by the kernel-launch overhead that follows and only paid for kernels that actually use an
 // adstack under a dynamic iteration range). Const-bound range_for and non-range_for tasks use the codegen-
 // computed `static_num_threads`.
-std::size_t resolve_num_threads(const AdStackSizingInfo &info, LlvmRuntimeExecutor *executor) {
+std::size_t resolve_num_threads(const AdStackSizingInfo &info, LlvmRuntimeExecutor *executor,
+                               const std::optional<std::int64_t> &demoted_end = std::nullopt) {
   std::size_t base = info.static_num_threads;
   if (info.dynamic_gpu_range_for) {
     std::int32_t begin = info.begin_const_value;
@@ -52,18 +56,142 @@ std::size_t resolve_num_threads(const AdStackSizingInfo &info, LlvmRuntimeExecut
                                                                sizeof(std::int32_t), active_stream);
       }
       CUDADriver::get_instance().stream_synchronize(active_stream);
+    } else if (demoted_end.has_value()) {
+      // F7: demoted dynamic end - the gtmp slots were never allocated, so
+      // both offsets are -1; the host-evaluated RPN end (range_bound) is the
+      // authority. Without this the heap sizing collapses to zero rows and
+      // adstack-bearing reverse tasks corrupt their save/restore slots.
+      end = static_cast<std::int32_t>(std::clamp<std::int64_t>(*demoted_end, std::numeric_limits<std::int32_t>::min(),
+                                                               std::numeric_limits<std::int32_t>::max()));
     }
     // Clamp the logical iteration count to the launched thread count: adstack slices are indexed by
     // `linear_thread_idx()` (`block_idx * block_dim + thread_idx`), so only `static_num_threads = grid_dim * block_dim`
-    // slices can ever be touched concurrently. A logical range much larger than the launch size does not need more heap
-    // than `static_num_threads * per_thread_stride`; allocating the logical count would over-commit memory and trip OOM
-    // paths for no gain.
+    // slices can ever be touched concurrently. A logical range much larger than the launch size does not need more
+    // heap than `static_num_threads * per_thread_stride`; allocating the logical count would over-commit memory and
+    // trip OOM paths for no gain.
     std::size_t iter = end > begin ? static_cast<std::size_t>(end - begin) : 0;
     base = std::min(iter, info.static_num_threads);
   }
   // Match the SPIR-V advisory cap on adstack-bearing kernels so the heap footprint scales with
   // `kAdStackMaxConcurrentThreads * stride` instead of `saturating_grid_dim * block_dim * stride`.
   return std::min(base, kAdStackMaxConcurrentThreads);
+}
+
+// F7 (2026-12-04, cuda-bringup): host-evaluate the demoted dynamic range end
+// (OffloadedTask::range_bound, post-order RPN serialized by codegen_cuda,
+// see ledger §76.20) from the launch args. Sources mirror the SPIR-V
+// launcher's end_shape_product / end_scalar_arg_product resolution: scalar
+// kernel args and ndarray shape slots, read via get_struct_arg_host (host
+// backing buffer - safe after the arg_buffer device swap in
+// launch_llvm_kernel). Returns ok=false when the RPN cannot be evaluated
+// (stack anomaly, div-by-zero, arg lookup failure) - the caller keeps the
+// codegen grid and skips nothing.
+std::int64_t eval_range_bound_ops(const std::vector<RangeBoundOp> &ops, LaunchContextBuilder &ctx, bool *ok) {
+  std::vector<std::int64_t> stk;
+  *ok = true;
+  for (const auto &op : ops) {
+    if (op.kind == 0) {  // Const
+      stk.push_back(op.val);
+      continue;
+    }
+    if (op.kind == 1) {  // ArgScalar(arg0 = arg id, arg1 = width bytes, val = is_signed)
+      try {
+        if (op.arg1 == 8) {
+          stk.push_back(op.val ? ctx.get_struct_arg_host<std::int64_t>({op.arg0})
+                               : static_cast<std::int64_t>(ctx.get_struct_arg_host<std::uint64_t>({op.arg0})));
+        } else {
+          stk.push_back(op.val ? static_cast<std::int64_t>(ctx.get_struct_arg_host<std::int32_t>({op.arg0}))
+                               : static_cast<std::int64_t>(ctx.get_struct_arg_host<std::uint32_t>({op.arg0})));
+        }
+      } catch (...) {
+        *ok = false;
+        return 0;
+      }
+      continue;
+    }
+    if (op.kind == 2) {  // ArgShape(arg0 = arg id, arg1 = axis)
+      try {
+        stk.push_back(static_cast<std::int64_t>(ctx.get_struct_arg_host<std::int32_t>(
+            {op.arg0, TypeFactory::SHAPE_POS_IN_NDARRAY, op.arg1})));
+      } catch (...) {
+        *ok = false;
+        return 0;
+      }
+      continue;
+    }
+    // Binary op (kind-3: Mul Add Sub Max Min Shl Shr Sar And Or Div Floordiv Mod)
+    if (stk.size() < 2) {
+      *ok = false;
+      return 0;
+    }
+    const std::int64_t r = stk.back();
+    stk.pop_back();
+    const std::int64_t l = stk.back();
+    stk.pop_back();
+    std::int64_t v = 0;
+    switch (op.kind) {
+      case 3:
+        v = l * r;
+        break;
+      case 4:
+        v = l + r;
+        break;
+      case 5:
+        v = l - r;
+        break;
+      case 6:
+        v = std::max(l, r);
+        break;
+      case 7:
+        v = std::min(l, r);
+        break;
+      case 8:
+        v = r >= 0 && r < 64 ? l << r : 0;
+        break;
+      case 9:
+        v = r >= 0 && r < 64 ? static_cast<std::int64_t>(static_cast<std::uint64_t>(l) >> r) : 0;
+        break;
+      case 10:
+        v = r >= 0 && r < 64 ? l >> r : 0;
+        break;
+      case 11:
+        v = l & r;
+        break;
+      case 12:
+        v = l | r;
+        break;
+      case 13:
+        if (r == 0) {
+          *ok = false;
+          return 0;
+        }
+        v = l / r;
+        break;
+      case 14:  // floordiv (floor semantics)
+        if (r == 0) {
+          *ok = false;
+          return 0;
+        }
+        v = l / r - ((l % r) != 0 && ((l < 0) != (r < 0)) ? 1 : 0);
+        break;
+      case 15:  // mod (floordiv-consistent remainder)
+        if (r == 0) {
+          *ok = false;
+          return 0;
+        }
+        v = l - (l / r - ((l % r) != 0 && ((l < 0) != (r < 0)) ? 1 : 0)) * r;
+        break;
+      default:
+        *ok = false;
+        return 0;
+    }
+    stk.push_back(v);
+  }
+  if (stk.size() != 1) {
+    *ok = false;
+    return 0;
+  }
+  return stk.back();
 }
 
 }  // namespace
@@ -104,10 +232,48 @@ void KernelLauncher::launch_offloaded_tasks(LaunchContextBuilder &ctx,
   }
 
   // Per-task adstack setup + grid-dim capping. Shared by serial and stream-parallel paths.
-  auto prepare_task = [&](std::size_t task_index, const OffloadedTask &task) -> int {
+  // F7: `demoted_end` (out) reports the host-evaluated dynamic range end and
+  // `demoted_empty` whether the evaluated range is empty (serial path skips
+  // the launch; group paths launch a single block - the prologue loop guard
+  // makes that a no-op, and skipping mid-group would break fork/join
+  // bookkeeping).
+  auto prepare_task = [&](std::size_t task_index, const OffloadedTask &task,
+                          std::optional<std::int64_t> *demoted_end = nullptr,
+                          bool *demoted_empty = nullptr) -> int {
     int effective_grid_dim = task.grid_dim;
+    if (demoted_empty != nullptr) {
+      *demoted_empty = false;
+    }
+    std::optional<std::int64_t> f7_end;
+    if (task.range_bound.valid && !task.range_bound.end_ops.empty() && task.range_bound.const_begin) {
+      bool ok = false;
+      const std::int64_t end = eval_range_bound_ops(task.range_bound.end_ops, ctx, &ok);
+      if (ok) {
+        f7_end = end;
+        if (demoted_end != nullptr) {
+          *demoted_end = end;
+        }
+        if (task.block_dim > 0) {
+          // F7: compact grid from the host-evaluated iteration count (§21.13
+          // 宿主紧凑 grid_dim). The prologue loop guard makes any grid >= 1
+          // correct; this only right-sizes the dispatch.
+          const std::int64_t iter = end - task.range_bound.begin_value;
+          if (iter <= 0) {
+            if (demoted_empty != nullptr) {
+              *demoted_empty = true;
+            }
+            effective_grid_dim = 1;
+          } else {
+            const std::int64_t blocks = (iter + task.block_dim - 1) / task.block_dim;
+            effective_grid_dim =
+                static_cast<int>(std::min<std::int64_t>(static_cast<std::int64_t>(task.grid_dim),
+                                                        std::max<std::int64_t>(1, blocks)));
+          }
+        }
+      }
+    }
     if (!task.ad_stack.allocas.empty()) {
-      std::size_t n = resolve_num_threads(task.ad_stack, executor);
+      std::size_t n = resolve_num_threads(task.ad_stack, executor, f7_end);
       // Pass the device-side `RuntimeContext` pointer through to the adstack sizer kernel. Without it the sizer
       // launches with a host pointer and the next DtoH sync trips `CUDA_ERROR_ILLEGAL_ADDRESS ...
       // memcpy_device_to_host` on GPUs whose driver + kernel cannot coherently access pageable host memory (the HMM
@@ -190,7 +356,16 @@ void KernelLauncher::launch_offloaded_tasks(LaunchContextBuilder &ctx,
     // is a superset of the fork/join ordering), at the cost of the section
     // overlap for this one captured launch.
     if (task.stream_parallel_group_id == 0 || quadrants::lang::program_capture_depth() > 0) {
-      int effective_grid_dim = prepare_task(i, task);
+      std::optional<std::int64_t> f7_demoted_end;
+      bool f7_demoted_empty = false;
+      int effective_grid_dim = prepare_task(i, task, &f7_demoted_end, &f7_demoted_empty);
+      // F7 空区间跳过 (§21.13): host-evaluated empty range - the task has no
+      // work; skip the dispatch entirely. Deterministic per launch args, so
+      // capture-time and replay-time sequences stay identical.
+      if (f7_demoted_empty) {
+        i++;
+        continue;
+      }
       QD_TRACE("Launching kernel {}<<<{}, {}>>>", task.name, effective_grid_dim, task.block_dim);
       cuda_module->launch(task.name, effective_grid_dim, task.block_dim, task.dynamic_shared_array_bytes,
                           {&ctx.get_context()}, {});

@@ -2744,6 +2744,41 @@ std::tuple<llvm::Value *, llvm::Value *> TaskCodeGenLLVM::get_range_for_bounds(O
   }
   if (stmt->const_end) {
     end = tlctx->get_constant(stmt->end_value);
+  } else if (stmt->end_stmt != nullptr) {
+    // F7 (2026-12-04, cuda-bringup): demoted dynamic end - evaluate the
+    // cloned pure-integer expression (ConstStmt / scalar ArgLoadStmt /
+    // ExternalTensorShapeAlongAxisStmt / integral cast / integer binops,
+    // see offload.cpp cuda_demotable_range_end) right here in the task
+    // prologue instead of loading the global tmp that no preceding task
+    // wrote (the demotion transform skips that gtmp allocation). This is
+    // the consumer half of the demotion; without it the loop bound is
+    // garbage and every store of the task silently vanishes (K1,
+    // cuda_accel_ledger §76.20).
+    //
+    // The clone sits at the head of the offloaded body (statement ownership,
+    // A37 lesson), so the body emission above has already lowered its
+    // operand subtree INSIDE the per-thread body function - and llvm_val[]
+    // caches those inner-function values. Re-visiting the node alone would
+    // reference them from the outer task function (cross-function use,
+    // verifyFunction failure: ext_arr_to_ndarray *_kernel_0_range_for).
+    // Re-emit the whole subtree bottom-up so every operand is (re)created at
+    // the current outer insertion point; the stale inner subtree is dead and
+    // LLVM's DCE removes it.
+    std::function<void(Stmt *)> reemit_bottom_up = [&](Stmt *s) {
+      if (auto *bin = s->cast<BinaryOpStmt>()) {
+        reemit_bottom_up(bin->lhs);
+        reemit_bottom_up(bin->rhs);
+      } else if (auto *un = s->cast<UnaryOpStmt>()) {
+        if (un->operand != nullptr && un->is_cast()) {
+          reemit_bottom_up(un->operand);
+        }
+      }
+      s->accept(this);
+    };
+    reemit_bottom_up(stmt->end_stmt);
+    end = llvm_val[stmt->end_stmt];
+    end = builder->CreateIntCast(end, tlctx->get_data_type(PrimitiveType::i32),
+                                 is_signed(stmt->end_stmt->ret_type));
   } else {
     auto end_stmt = Stmt::make<GlobalTemporaryStmt>(stmt->end_offset, PrimitiveType::i32);
     end_stmt->accept(this);

@@ -37,17 +37,17 @@ bool seg_grid_const_enabled() {
 }
 
 bool cuda_demote_end_enabled() {
-  // K1 修复(2026-12-04, cuda-bringup 线): demotion 的发射侧消费方缺失 —
-  // codegen_cuda 把 end 序列化进 OffloadedTask::range_bound(llvm_compiled_data.h),
-  // 但全树无任何 launcher 读取该字段(grep 仅有产出侧), 内核 prologue 仍读
-  // 未写入的 global-tmp 端点 → 循环零迭代 → 全部 store 静默消失(K1 写不可见,
-  // ctrl-vis |ctrl0|max 0.121→0.0 / smoke h2d-store-grad 全失)。
-  // 冷编译 A/B 铁证: demote-ON = RED, QD_CUDA_DEMOTE_END=0 = GREEN(同 .so)。
-  // 默认翻 OFF 休眠; 发射半边(range_bound 主机求值 + prologue 改载发射参数)
-  // 落地后再翻回 ON。
+  // K1 修复(2026-12-04, cuda-bringup 线)+ F7 完成件(同日): demotion 曾因
+  // 发射侧消费方缺失(12-01 遗失件三号)而默认 OFF 休眠 — F7 重实现两半后
+  // 恢复默认 ON: (a) 内核 prologue 半 = get_range_for_bounds 的 end_stmt 分支
+  // (codegen_llvm.cpp, 克隆表达式在任务前导直求); (b) launcher 半 =
+  // eval_range_bound_ops(range_bound RPN 主机求值 → 紧凑 grid_dim + 空区间
+  // 跳过 + adstack 堆行数修正, kernel_launcher.cpp)。
+  // A/B 记录: 消费方缺失时 demote-ON = 全设备写静默失效(K1); 两半落地后
+  // demote-ON 恢复 §21.13 收益(166→84 launches/step)。
   static const bool enabled = [] {
     const char *env = std::getenv("QD_CUDA_DEMOTE_END");
-    return env != nullptr && std::string(env) == "1";
+    return !(env != nullptr && std::string(env) == "0");
   }();
   return enabled;
 }
