@@ -531,7 +531,17 @@ void LlvmRuntimeExecutor::fill_ndarray(const DeviceAllocation &alloc, std::size_
       // Stream ordering preserves the exact same visibility for all subsequent
       // same-stream launches and for host reads (which go through read()/
       // synchronize() first), so semantics are unchanged.
-      CUDADriver::get_instance().memsetd32_async((void *)ptr, data, size, nullptr);
+      // K4 fix (2026-12-04, cuda-bringup): "launch stream" must be the CURRENT
+      // launch stream (thread_local CUDAContext::stream_), not hardcoded
+      // legacy. With a session stream (CU_STREAM_NON_BLOCKING — no implicit
+      // legacy sync, §76.3) the legacy-async wipe races tape-AD reverse atomics
+      // on the session stream: ad_ift's per-segment `.grad.fill(0.0)` wipes
+      // landed after/partially-during accumulation → magnitude drift +
+      // non-determinism + wrong fixed point 6.749e+06 (ctrl.grad |max| 4.05e8
+      // → 6.749e6 vs correct 5.341e+07). stream_ == nullptr (default setup)
+      // keeps legacy ⇒ bit-identical to the previous behavior.
+      CUDADriver::get_instance().memsetd32_async(
+          (void *)ptr, data, size, CUDAContext::get_instance().get_stream());
     }
 #else
     QD_NOT_IMPLEMENTED

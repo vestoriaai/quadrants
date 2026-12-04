@@ -214,6 +214,13 @@ void CUDADriver::memset_capture_safe(void *dst, uint8 value, std::size_t size, C
       s = reinterpret_cast<CUstream>(cap);
     }
   }
+  // K4 fix (2026-12-04, cuda-bringup): 窗外 nullptr 回退当前发射流(thread_local
+  // CUDAContext::stream_), 而非硬编码 legacy — 会话流(NON_BLOCKING, 与 legacy
+  // 无隐式同步)上分配清零必须与该流上的后续写有序。stream_ == nullptr(默认
+  // 态)⇒ legacy, 行为逐位不变。
+  if (s == nullptr) {
+    s = reinterpret_cast<CUstream>(CUDAContext::get_instance().get_stream());
+  }
   memset_async.call(dst, value, size, s);
 }
 
