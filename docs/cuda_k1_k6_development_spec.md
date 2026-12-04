@@ -241,3 +241,25 @@ pytest 3-test 组合 + QD_CHAIN_DBG=1。修复域: 引擎流语义/归约确定�
 - 诊断件: _probe/k_e_deviceptr_map.py(设备指针对齐)/ k_e_copyspy.py(拷贝核
   spy); QD_CAPTURE_BACKTRACE [cap-br] 捕获窗分支+全字 dump 留档(拷贝/seg 核
   全字, 其余两字)。
+
+### §83.2 三召工单草稿(2026-12-04): per-step 快照目的地 — 负结果收口 + 引擎基础认证 + T-instance 设计交递
+
+- **测量(4096, replay min-of-5, 本线 .so)**: CLONE=1 T=1 = 10.68ms / CLONE=0 T=1 =
+  5.69ms(克隆成本 4.99ms);CLONE=1 T=3 = 25.36ms / **CLONE=0 T=3 = 13.01ms**
+  (克隆成本 12.35ms, ~4.1ms/step)。**CLONE=0 已在 13.5ms 杆下** = 杆可达性证明;
+  净负的全部来源 = 克隆协议(host py ~90 项/step + D2D)。
+- **架构性限制(负结果判定)**: 桥 = DRY 记录 **1 个 step 段** + `sess.replay` 同图
+  replay T 次(快照 dst = DRY 孪生地址, 图节点冻结)。per-step 私有目的地要求
+  per-step 图实例或 per-step 孪生对象——**两者皆 mujoqo 域**(ad_step_bridge.py
+  超本线白名单);引擎单独无法解除(节点 dst 冻结 = 无 per-replay 重映射面;
+  dst 语义引擎不可识别)。
+- **引擎基础认证(_probe/k_e_multigraph.py, MULTI-WINDOW-GRAPH PASS)**: 引擎原生
+  step_capture 双窗、同柄异参(= seg 表跨窗漂移同型)——影子门逐窗 F4(arena 槽
+  0x00/18/30/48 逐发射独立)、双图 exec 共存、交错 replay(2,1,2,1+1,2)窗私有
+  逐位稳定、捕获期 exactly-once(全零)。**T-instance 协议的引擎前提全部就绪**。
+- **T-instance 协议设计(桥侧交递, L1/mujoqo)**: ①DRY 逐 step 记录 T 份事件表
+  (每 step 池孪生新检出 = 天然异址);②每 step 一个 step_capture 窗 → T 个图
+  exec;③replay k = launch exec_k + 脚本绑定 step-k 孪生;④克隆协议整体退役。
+  引擎侧零新依赖(F4/影子门/多窗共存已认证)。
+- **附带杠杆留账**(§一百五十 C++ 侧注记落实项): 孪生池分配的零填 memset 族
+  (~582 发/cycle @4096)可由 C++ 分配路径合并——独立于本工单的后续性能项。
