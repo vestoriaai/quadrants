@@ -151,6 +151,27 @@ class CUDADriver : protected CUDADriverBase {
 
   void malloc_async(void **ptr, size_t size, CUstream stream);
 
+  // graph-capture-external (2026-12-02): cuMemAllocHost 是 capture-unsafe API
+  // (隐式同步)。回退 = HostMemoryPool 堆分配(pageable — 后续 HtoDAsync 于
+  // 非阻塞流上合法; 语义 = 旧 pageable 时代同款)。QD_CUDA_CAPTURE_RESERVE 无关。
+  void mem_alloc_host_capture_safe(void **ptr, std::size_t size);
+  void mem_free_host_capture_safe(void *ptr, std::size_t size);
+
+  // graph-capture-external 共享回退: 非阻塞回退流(惰性创建)+ 捕获安全包装
+  // (legacy async 撞捕获类错误 → fb 流重试)。
+  static CUstream capture_fallback_stream();
+  void memcpy_htod_capture_safe(void *dst, const void *src, std::size_t size, CUstream stream);
+  void memcpy_dtoh_capture_safe(void *dst, const void *src, std::size_t size, CUstream stream);
+  void memset_capture_safe(void *dst, uint8 value, std::size_t size, CUstream stream);
+  void mem_free_capture_safe(void *ptr, CUstream stream);
+
+  // graph-capture-external: 捕获专用 bump arena(ctor 预增长; 捕获期分配
+  // 从 arena 挖, 单指针释放 = no-op, 生命周期 = 设备/上下文)。
+  static void init_capture_arena(std::size_t bytes);
+  static bool capture_arena_active();
+  static bool is_capture_arena_ptr(void *ptr);
+  static void *capture_arena_alloc(std::size_t size);
+
   void mem_free_async(void *ptr, CUstream stream);
 
   bool detected();

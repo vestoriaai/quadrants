@@ -5,6 +5,8 @@
 
 namespace quadrants::lang {
 #include <atomic>
+#include <vector>
+#include <utility>
 bool program_capture_depth();
 void *program_capture_stream();
 }  // namespace quadrants::lang
@@ -18,7 +20,22 @@ CudaDevice::CudaDevice() : CudaDevice(/*skip_initialize_memory_pool=*/false) {
 
 CudaDevice::CudaDevice(bool skip_initialize_memory_pool) {
   if (!skip_initialize_memory_pool) {
-    DeviceMemoryPool::get_instance(Arch::cuda, /*merge_upon_release=*/true);
+    // graph-capture-external (2026-12-02, TODO §九 "step-graph 默认 ON 恢复"):
+    // 预增长捕获专用 arena(64MB, ctor 期 cuMemAlloc 合法) — 外源流捕获
+    // (warp wp.ScopedCapture)期间 cuMemAlloc/cuMemAllocAsync 全被禁
+    // (capture-unsafe), 此时的小分配从 arena bump 挖(零 driver 调用), 使
+    // 外源捕获窗内的冷路径分配存活。单指针释放 = no-op(is_capture_arena_ptr
+    // 门), arena 生命周期 = 设备。QD_CUDA_CAPTURE_RESERVE=0 退出。
+    static const std::size_t capture_reserve = [] {
+      const char *v = std::getenv("QD_CUDA_CAPTURE_RESERVE");
+      if (v != nullptr) {
+        return static_cast<std::size_t>(std::atoll(v));
+      }
+      return static_cast<std::size_t>(64) << 20;
+    }();
+    if (capture_reserve > 0) {
+      CUDADriver::get_instance().init_capture_arena(capture_reserve);
+    }
   }
 }
 
@@ -44,7 +61,13 @@ RhiResult CudaDevice::allocate_memory(const AllocParams &params, DeviceAllocatio
   info.use_cached = false;
   info.use_preallocated = false;
 
-  CUDADriver::get_instance().memset((void *)info.ptr, 0, info.size);
+  // graph-capture-external: sync memset banned inside capture — async on the
+  // non-blocking fallback stream (ordering caveat: scratch arrays are fully
+  // written before use; documented in TODO §九).
+  CUDADriver::get_instance().memset_capture_safe((void *)info.ptr, 0, info.size,
+                                                   quadrants::lang::program_capture_depth() > 0
+                                                       ? quadrants::lang::program_capture_stream()
+                                                       : nullptr);
 
   *out_devalloc = DeviceAllocation{};
   out_devalloc->alloc_id = allocations_.size();
@@ -56,6 +79,8 @@ RhiResult CudaDevice::allocate_memory(const AllocParams &params, DeviceAllocatio
 
 DeviceAllocation CudaDevice::allocate_memory_runtime(const LlvmRuntimeAllocParams &params) {
   AllocInfo info;
+  bool capture_pool_fallback_memset_done = false;
+  bool capture_pool_fallback = false;
   info.size = quadrants::iroundup(params.size, quadrants_page_size);
   if (info.size == 0) {
     info.ptr = nullptr;
@@ -70,7 +95,38 @@ DeviceAllocation CudaDevice::allocate_memory_runtime(const LlvmRuntimeAllocParam
       std::fprintf(stderr, "[alloc-route] depth=%d stream=%p size=%zu\n",
                    quadrants::lang::program_capture_depth(), cap_stream, info.size);
     }
-    CUDADriver::get_instance().malloc_async((void **)&info.ptr, info.size, cap_stream);
+    // graph-capture-external (2026-12-02): 外源捕获(程序级 capture_depth==0,
+    // warp ScopedCapture 等)期间 cuMemAlloc/cuMemAllocAsync 全为 capture-unsafe
+    // (900/906)。回退 = caching pool 宿主级子分配 — ctor 预增长的 64MB 空闲块
+    // 使其零 driver 调用(见 ctor 注)。dealloc: mem_free_async 在捕获窗关闭后
+    // 执行(ndarray 生存期 ≫ 捕获窗), 合法。
+    try {
+      CUDADriver::get_instance().malloc_async((void **)&info.ptr, info.size, cap_stream);
+    } catch (const std::string &) {
+      // QD_ERROR 路径抛 std::string(Logger::error `throw s`), 非 std::exception。
+      // malloc_async 内部已回退 arena; arena 枯竭才抛到这里。
+      DeviceAllocation fail_alloc;
+      fail_alloc.alloc_id = kDeviceAllocationFailed;
+      fail_alloc.device = this;
+      return fail_alloc;
+    }
+    if (CUDADriver::is_capture_arena_ptr(info.ptr)) {
+      capture_pool_fallback = true;
+    }
+    // 捕获回退分配的清零: sync memset 被禁(隐式同步), 走非阻塞回退流的
+    // async memset(不同步, THREAD_LOCAL 捕获下合法; 图外执行, 时序 = 分配
+    // 后任何捕获图重放前 — CUDA 同一设备流序保证)。零后跳过尾部 sync memset。
+    bool capture_pool_fallback_memset_done = false;
+    if (capture_pool_fallback) {
+      static CUstream fb_stream = nullptr;
+      if (fb_stream == nullptr) {
+        CUDADriver::get_instance().stream_create(&fb_stream, 0x1 /*CU_STREAM_NON_BLOCKING*/);
+      }
+      if (fb_stream != nullptr) {
+        CUDADriver::get_instance().memset_async((void *)info.ptr, 0, info.size, fb_stream);
+        capture_pool_fallback_memset_done = true;
+      }
+    }
   } else {
     info.ptr =
         DeviceMemoryPool::get_instance(Arch::cuda, /*merge_upon_release=*/true).allocate_with_cache(this, params);
@@ -84,7 +140,7 @@ DeviceAllocation CudaDevice::allocate_memory_runtime(const LlvmRuntimeAllocParam
     }
   }
 
-  if (info.ptr) {
+  if (info.ptr && !capture_pool_fallback_memset_done) {
     // CPU-10 补充 26 (capture line): sync memset is forbidden while
     // capturing — async variant on the capture stream (same arguments).
     if (void *zs = quadrants::lang::program_capture_depth() > 0
@@ -93,7 +149,12 @@ DeviceAllocation CudaDevice::allocate_memory_runtime(const LlvmRuntimeAllocParam
       // D8 async: byte-count semantics identical to the sync variant above
       CUDADriver::get_instance().memset_async((void *)info.ptr, 0, info.size, zs);
     } else {
-      CUDADriver::get_instance().memset((void *)info.ptr, 0, info.size);
+      // graph-capture-external: 外源捕获下 sync memset 被禁(隐式同步) —
+      // 回退非阻塞回退流 async(图外执行; 使用方先写后读纪律, TODO §九)。
+      CUDADriver::get_instance().memset_capture_safe((void *)info.ptr, 0, info.size,
+                                                   quadrants::lang::program_capture_depth() > 0
+                                                       ? quadrants::lang::program_capture_stream()
+                                                       : nullptr);
     }
   }
 
@@ -101,6 +162,12 @@ DeviceAllocation CudaDevice::allocate_memory_runtime(const LlvmRuntimeAllocParam
   info.use_cached = true;
   info.use_preallocated = true;
   info.use_memory_pool = params.use_memory_pool;
+  // graph-capture-external: 回退分配实际来自 caching pool(非 mem pool) —
+  // dealloc 必须走 use_cached 分支(release 回 free list), 否则
+  // cuMemFreeAsync 对非池指针报 INVALID_VALUE。
+  if (capture_pool_fallback) {
+    info.use_memory_pool = false;
+  }
 
   DeviceAllocation alloc;
   alloc.alloc_id = allocations_.size();
@@ -157,14 +224,35 @@ void CudaDevice::dealloc_memory(DeviceAllocation handle) {
     QD_ERROR("the DeviceAllocation is already deallocated");
   }
   QD_ASSERT(!info.is_imported);
+  if (CUDADriver::is_capture_arena_ptr(info.ptr)) {
+    // graph-capture-external: arena 指针单指针释放 = no-op(生命周期 = 设备)。
+    info.ptr = nullptr;
+    return;
+  }
   if (info.use_memory_pool) {
     // CPU-10 补充 26 (capture line): nullptr = legacy stream, forbidden while
     // capturing — route to the capture stream so the free becomes a legal
     // graph memory node.
-    CUDADriver::get_instance().mem_free_async(info.ptr,
-                                              quadrants::lang::program_capture_depth() > 0
-                                                  ? quadrants::lang::program_capture_stream()
-                                                  : nullptr);
+    // graph-capture-external: 外源捕获(程序级 depth==0)期间 legacy free 亦禁
+    // — 推迟: 入 g_pending_deallocs_, 程序级 depth==0 的下一次 dealloc/alloc
+    // 时清(捕获窗关闭后 mem_free_async legacy 合法; 未清即泄漏, 窗口尺度小)。
+    static std::vector<std::pair<void *, std::size_t>> g_pending_deallocs;
+    if (quadrants::lang::program_capture_depth() > 0) {
+      CUDADriver::get_instance().mem_free_async(
+          info.ptr, quadrants::lang::program_capture_stream());
+    } else {
+      if (!g_pending_deallocs.empty()) {
+        for (auto [p, sz] : g_pending_deallocs) {
+          CUDADriver::get_instance().mem_free_async(p, nullptr);
+        }
+        g_pending_deallocs.clear();
+      }
+      try {
+        CUDADriver::get_instance().mem_free_async(info.ptr, nullptr);
+      } catch (const std::string &) {
+        g_pending_deallocs.emplace_back(info.ptr, info.size);
+      }
+    }
   } else if (info.use_cached) {
     DeviceMemoryPool::get_instance(Arch::cuda, /*merge_upon_release=*/true)
         .release(info.size, (uint64_t *)info.ptr, false);

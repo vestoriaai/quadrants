@@ -6,6 +6,9 @@
 
 namespace quadrants::lang {
 
+bool program_capture_depth();
+void *program_capture_stream();
+
 std::string get_cuda_error_message(uint32 err) {
   const char *err_name_ptr;
   const char *err_string_ptr;
@@ -151,6 +154,67 @@ CUDADriver &CUDADriver::get_instance() {
   // initialize the CUDA context so that the driver APIs can be called later
   CUDAContext::get_instance();
   return get_instance_without_context();
+}
+
+// graph-capture-external arena(重建 2026-12-04, §76 追踪十六: 原实现随
+// 工作树未提交件遗失 — 依使用语义重建: 设备 bump 分配器, 外源捕获窗内的
+// 冷路径分配从 arena 挖(零 driver 调用), 单指针释放 = no-op
+// (is_capture_arena_ptr 门), arena 生命周期 = 设备)。
+namespace {
+struct CaptureArena {
+  std::mutex mut;
+  void *base{nullptr};
+  std::size_t size{0};
+  std::size_t used{0};
+};
+CaptureArena g_capture_arena;
+}  // namespace
+
+bool CUDADriver::capture_arena_active() {
+  std::lock_guard<std::mutex> _(g_capture_arena.mut);
+  return g_capture_arena.base != nullptr && g_capture_arena.used > 0;
+}
+
+bool CUDADriver::is_capture_arena_ptr(void *ptr) {
+  std::lock_guard<std::mutex> _(g_capture_arena.mut);
+  if (g_capture_arena.base == nullptr) {
+    return false;
+  }
+  auto *p = static_cast<uint8 *>(ptr);
+  auto *b = static_cast<uint8 *>(g_capture_arena.base);
+  return p >= b && p < b + g_capture_arena.size;
+}
+
+void *CUDADriver::capture_arena_alloc(std::size_t size) {
+  std::lock_guard<std::mutex> _(g_capture_arena.mut);
+  if (g_capture_arena.base == nullptr || g_capture_arena.used + size > g_capture_arena.size) {
+    return nullptr;
+  }
+  void *p = static_cast<uint8 *>(g_capture_arena.base) + g_capture_arena.used;
+  g_capture_arena.used += size;
+  return p;
+}
+
+void CUDADriver::init_capture_arena(std::size_t bytes) {
+  std::lock_guard<std::mutex> _(g_capture_arena.mut);
+  if (g_capture_arena.base != nullptr) {
+    return;
+  }
+  CUDAContext::get_instance().make_current();
+  CUDADriver::get_instance().malloc(&g_capture_arena.base, bytes);
+  g_capture_arena.size = bytes;
+}
+
+void CUDADriver::memset_capture_safe(void *dst, uint8 value, std::size_t size, CUstream stream) {
+  // 捕获窗内: memset 入捕获流(图节点); 窗外: 原流 async(与
+  // memcpy_htod_capture_safe 对称)。
+  CUstream s = stream;
+  if (quadrants::lang::program_capture_depth() > 0) {
+    if (void *cap = quadrants::lang::program_capture_stream()) {
+      s = reinterpret_cast<CUstream>(cap);
+    }
+  }
+  memset_async.call(dst, value, size, s);
 }
 
 void CUDADriver::malloc_async(void **dev_ptr, size_t size, CUstream stream) {
