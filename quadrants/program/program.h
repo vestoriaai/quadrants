@@ -2,6 +2,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include <functional>
 #include <mutex>
 #include <optional>
@@ -436,6 +437,60 @@ class QD_DLL_EXPORT Program {
     return step_graph_execs_.size();
   }
 
+  // ---- D6: in-graph conditional iteration (step-graph while wrapper) ----
+  //
+  // step_graph_wrap_while takes a RETAINED iteration-segment graph (captured
+  // via step_capture_end_retained) and builds an explicit conditional-WHILE
+  // wrapper graph around it:
+  //
+  //   [reset node] -> [cond_init node] -> WHILE(handle)
+  //                                        body: [child node(iter segment)]
+  //                                              -> [cond_tail node]
+  //
+  // - cond_init / cond_tail are 1-thread kernels from the pre-built
+  //   graph_step_while_cond fatbin; the tail re-evaluates the device-side
+  //   convergence flag (`nsolving`, atomic decrement counter written by the
+  //   solver iteration body, same semantics as the eager host loop's
+  //   `read_int([0]) == 0 -> break`) and enforces the device-side iteration
+  //   cap `max_iterations` (dead-loop guard; the eager loop's
+  //   `for _ in range(iterations)` bound). The decision surface
+  //   (solver_niter / overflow) is written by the iteration body exactly as
+  //   in eager mode; only the loop control domain moves host -> device.
+  // - The wrapper handle replays with step_graph_launch (or the
+  //   step_graph_launch_while alias) — one cuGraphLaunch per solve replaces
+  //   the eager `k * (graph launch + convergence read + Python glue)`.
+  // - Single-instance protocol (CUDA docs + prototype test6/test7): a graph
+  //   containing a conditional node cannot be cloned and allows exactly one
+  //   instantiated exec at a time. The wrapper is therefore rebuilt by
+  //   destroying the old handle first (step_graph_destroy). The consumed
+  //   iter segment handle is drained by the wrap (its exec and graph are
+  //   destroyed; the child node clones the graph content), so the caller
+  //   must not reuse it afterwards.
+  //
+  // Returns the wrapper handle (>= 0), or -1 on any failure (unsupported SM
+  // / driver, fatbin load failure, driver rejection) with the retained iter
+  // graph cleaned up; nothing has executed at that point, so the caller
+  // falls back to the eager loop for exactly-once semantics.
+  int64 step_graph_wrap_while(int64 iter_handle, void *cond_array_dev, int32_t max_iterations);
+  // Alias of step_graph_launch for the while wrapper (explicit call-site
+  // documentation; the replay path is identical — one cuGraphLaunch).
+  void step_graph_launch_while(int64 handle);
+  // Whether `handle` is a while wrapper (test introspection).
+  bool step_graph_is_while(int64 handle) const;
+  // Device address of the while wrapper's debug scratch (8 x int32: init-runs,
+  // entry-iters, max, *nsolving, tail-runs, last-done, last-*nsolving, pad) or
+  // 0. Test-introspection only.
+  intptr_t step_graph_while_dbg(int64 handle);
+  // Synchronous host readback of the debug scratch (empty vector when the
+  // handle is not a while wrapper). Test-introspection only.
+  std::vector<int32_t> step_graph_while_dbg_read(int64 handle);
+  // Like step_capture_end, but additionally retains the materialized cuGraph
+  // so step_graph_wrap_while can inject it as a child graph node. The handle
+  // is launchable as usual (step_graph_launch). Must be paired with
+  // step_graph_wrap_while or step_graph_destroy (the retained graph lives
+  // until the handle is destroyed or consumed by a wrap).
+  int64 step_capture_end_retained();
+
   intptr_t get_ndarray_data_ptr_as_int(const Ndarray *ndarray);
 
   void fill_ndarray_fast_u32(Ndarray *ndarray, uint32_t val);
@@ -496,6 +551,27 @@ class QD_DLL_EXPORT Program {
   // accumulate one entry per captured segment (pre / iter / post).
   void *step_capture_stream_{nullptr};
   std::vector<void *> step_graph_execs_;
+  // D6: parallel slots to step_graph_execs_. `step_graph_defs_[h]` holds the
+  // retained cuGraph when segment h was ended via step_capture_end_retained
+  // (nullptr otherwise), and `step_graph_while_[h]` is non-null iff handle h
+  // is a while wrapper produced by step_graph_wrap_while.
+  std::vector<void *> step_graph_defs_;
+  struct StepWhileMeta {
+    void *graph{nullptr};      // wrapper root cuGraph
+    void *iters_dev{nullptr};  // device int32 iteration counter (owned)
+    void *dbg_dev{nullptr};    // device debug scratch (owned; 8 x int32)
+  };
+  std::vector<StepWhileMeta> step_graph_while_;
+  // D6: lazily loaded step-while condition kernels (graph_step_while_cond
+  // fatbin). `step_while_module_` is the CUmodule; the three CUfunctions are
+  // the reset / entry-condition / tail-condition kernels. Null until the
+  // first step_graph_wrap_while call; a failed load stays null and every
+  // wrap attempt re-warns once and reports -1 (caller falls back to eager).
+  void *step_while_module_{nullptr};
+  void *step_while_reset_func_{nullptr};
+  void *step_while_cond_init_func_{nullptr};
+  void *step_while_cond_tail_func_{nullptr};
+  void ensure_step_while_kernels_loaded();
 
  private:
   CompileConfig compile_config_;

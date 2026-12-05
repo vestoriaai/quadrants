@@ -598,6 +598,18 @@ void export_lang(nb::module_ &m) {
       .def("step_graph_launch", &Program::step_graph_launch, nb::arg("handle"))
       .def("step_graph_destroy", &Program::step_graph_destroy, nb::arg("handle"))
       .def("step_graph_count", &Program::step_graph_count)
+      // D6 (step-graph conditional iteration): wrap a retained segment graph
+      // in a device-side conditional-WHILE (QD_SOLVER_GRAPH_WHILE).
+      .def("step_capture_end_retained", &Program::step_capture_end_retained)
+      .def("step_graph_wrap_while",
+           [](Program *self, int64 iter_handle, intptr_t cond_array_dev, int32_t max_iterations) {
+             return self->step_graph_wrap_while(iter_handle, reinterpret_cast<void *>(cond_array_dev),
+                                                max_iterations);
+           },
+           nb::arg("iter_handle"), nb::arg("cond_array_dev"), nb::arg("max_iterations"))
+      .def("step_graph_launch_while", &Program::step_graph_launch_while, nb::arg("handle"))
+      .def("step_graph_is_while", &Program::step_graph_is_while, nb::arg("handle"))
+      .def("step_graph_while_dbg_read", &Program::step_graph_while_dbg_read, nb::arg("handle"))
       .def(
           "set_capture_private_args",
           [](Program * /*self*/, bool on) { Program::set_capture_private_args(on); },

@@ -938,17 +938,24 @@ class TaskCodeGenCUDA : public TaskCodeGenLLVM {
       return emit_cuda_shuffle_scalar(value, dt, arg, kind);
     }
     auto *vec_ty = llvm::dyn_cast<llvm::FixedVectorType>(value->getType());
-    QD_ERROR_IF(vec_ty == nullptr, "subgroup shuffle: unsupported type {} (non-vector aggregate)",
-                data_type_name(dt));
-    const unsigned n = vec_ty->getNumElements();
-    llvm::Type *elem_ty = vec_ty->getElementType();
+    // 八召(D6 线, 2026-12-05): mujoco 步核(gjk/nearpos 族)的 Tensor(3) f32 以
+    // LLVM 数组聚合 [3 x float](extractvalue/insertvalue 域)到达本函数 —
+    // 5ca5285 只覆盖了 FixedVectorType(extractelement 域) = partial。补齐:
+    // 数组聚合走同一逐分量分解(extractvalue → 分量标量 shuffle →
+    // insertvalue), 元素类型取自数组元素。
+    auto *arr_ty = llvm::dyn_cast<llvm::ArrayType>(value->getType());
+    QD_ERROR_IF(vec_ty == nullptr && arr_ty == nullptr,
+                "subgroup shuffle: unsupported type {} (non-aggregate)", data_type_name(dt));
+    const unsigned n = vec_ty ? vec_ty->getNumElements() : arr_ty->getNumElements();
+    llvm::Type *elem_ty = vec_ty ? vec_ty->getElementType() : arr_ty->getElementType();
     const bool i32_fam = elem_ty->isIntegerTy(32);
     const bool f32_fam = elem_ty->isFloatTy();
     const bool f64_fam = elem_ty->isDoubleTy();
     const bool i64_fam = elem_ty->isIntegerTy(64);
-    llvm::Value *result = llvm::PoisonValue::get(vec_ty);
+    llvm::Value *result = llvm::PoisonValue::get(value->getType());
     for (unsigned i = 0; i < n; ++i) {
-      auto *comp = builder->CreateExtractElement(value, i);
+      auto *comp = vec_ty ? static_cast<llvm::Value *>(builder->CreateExtractElement(value, i))
+                          : static_cast<llvm::Value *>(builder->CreateExtractValue(value, {i}));
       llvm::Value *shuffled = nullptr;
       if (i32_fam) {
         if (kind == 0) shuffled = call("cuda_shuffle_i32", arg, comp);
@@ -970,7 +977,8 @@ class TaskCodeGenCUDA : public TaskCodeGenLLVM {
         QD_ERROR("subgroup shuffle: unsupported vector element type");
         return nullptr;
       }
-      result = builder->CreateInsertElement(result, shuffled, i);
+      result = vec_ty ? static_cast<llvm::Value *>(builder->CreateInsertElement(result, shuffled, i))
+                      : static_cast<llvm::Value *>(builder->CreateInsertValue(result, shuffled, {i}));
     }
     return result;
   }
