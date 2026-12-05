@@ -497,3 +497,22 @@ pytest 3-test 组合 + QD_CHAIN_DBG=1。修复域: 引擎流语义/归约确定�
     (组合矩阵)/k_e_linkdiff.py(单/批量对照)。
   - **D-B1 结算: 正收口**。剩余 = ④quad 构建注入门控 + ⑤全量 tile-op
     lowering(独立工单, 集成期)。
+
+- **§84.1 终录续(八召复召, 2026-12-05): SDK 头路径复核 = 物料缺失如实收口; D-B1 正收口结论(cd76edc)不变**。
+  协调人以 "SDK 头已到手(23MB nvidia-mathdx 25.6.0 tsinghua 轮) → 走真头 NVRTC 正路" 复召。复核结果:
+  ① **物料代差确证**: 重拉同款轮(23013087B)解包 96MB 头树至 /tmp/mathdx_sdk/..., 但 **cusolverdx 设备
+    database 整目录缺失** — solver_execution.hpp 要求 cusolverdx/database/{cholesky,geqrs,lu_np,lu_pp,qr,
+    trs,unmqr}.cuh 七件, 轮内 0 件(对照: cublasdx/database/ 在轮内存在 → 结构性证据该轮 = 运行时组件,
+    非完整 SDK; 完整 SDK = 七召超时的 499MB dev-site 包, 本机网络不可达 NVIDIA 域)。NVRTC 实测编译级联
+    失败(cuda/std 需 cccl -I / cutlass 非墙内轮为 host-leaning 非双空间注记 / database 缺失致命)。
+  ② pyPI/tsinghua 无同族 sibling 轮(mathdx-offline/tools/cusolverdx/device 均 404) → 镜像网络内物料
+    到顶, 完整 SDK 不可得。
+  ③ **D-B1 判定不依赖该路径**: cd76edc 已正收口 — 批量 NaN 四误判全翻案(探针侧), 正解 = C API
+    (wp_cuda_compile_solver, 头已内嵌 warp core) + NVRTC wrapper + nvJitLink 五输入合链, 单 cubin 双
+    入口 resid 2.07e-7; 测速矩阵(nw=4096 真实 M27): 桥路 0.2327/0.3697ms(BS35/48 f32), f64 1.25/1.67ms
+    (resid 5.1e-16/3.8e-16); warp launch_tiled 生产路 0.1506/0.2267ms f32(f64 1.41/1.58)。
+  ④ **判据对照(≤0.15ms/launch @nw=4096)**: warp 生产路 0.1506ms ≈ 0.15 线上(vs 锚 0.1299 差 16%,
+    vs coop_rl 0.226 = 1.5× 快) — mathdx 态正典整合结论维持; 本轮 SDK 头路径 = 等效性确认实验, 非前置
+    依赖(C API 内部即 mathdx 代码生成)。
+  - 附注: 八召环境重建后 venv_engine 内 warp = 1.19(supermimic 系, 服务 mujoco_warp 4.0.1, 勿动);
+    mathdx 探针运行基线 = 七召的 1.21-dev 系(cd76edc 数字以该基线为准)。
