@@ -42,7 +42,8 @@ inline void _capbr_dump(const char *branch, const char *kernel, std::size_t size
   }
   const bool full = std::strstr(kernel, "ndarray_to_ndarray") != nullptr || std::strstr(kernel, "_seg_") != nullptr;
   const std::size_t n = size / 8;
-  std::fprintf(stderr, "[cap-br] %s kernel=%s size=%zu dev=%p words=[", branch, kernel, size, dev_ptr);
+  std::fprintf(stderr, "[cap-br] %s kernel=%s size=%zu dev=%p launch_stream=%p words=[", branch, kernel, size,
+               dev_ptr, (void *)CUDAContext::get_instance().get_stream());
   for (std::size_t i = 0; i < n && (full || i < 2); i++) {
     std::uint64_t w = 0;
     if (host_bytes != nullptr) {
@@ -64,7 +65,20 @@ std::size_t resolve_num_threads(const AdStackSizingInfo &info, LlvmRuntimeExecut
   if (info.dynamic_gpu_range_for) {
     std::int32_t begin = info.begin_const_value;
     std::int32_t end = info.end_const_value;
-    if (info.begin_offset_bytes >= 0 || info.end_offset_bytes >= 0) {
+    if (quadrants::lang::program_capture_depth() > 0 &&
+        (info.begin_offset_bytes >= 0 || info.end_offset_bytes >= 0)) {
+      // R-DEF-1 fix (2026-12-04, cuda-bringup; ledger §83.1.5): the DtoH +
+      // stream_synchronize below is capture-illegal on the window stream
+      // (CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED — aborts the whole capture,
+      // probe_rev_graph3 launch 140/140 kern ws-reset grad: dynamic begin +
+      // adstack). In-window, skip the fetch entirely and fall back to the
+      // conservative static sizing: heap rows are clamped to the launched
+      // thread count anyway (`min(iter, static_num_threads)`), so skipping
+      // the refinement is always memory-safe, never correctness-affecting.
+      // Outside capture windows the DtoH refinement runs exactly as before.
+      begin = 0;
+      end = std::numeric_limits<std::int32_t>::max();
+    } else if (info.begin_offset_bytes >= 0 || info.end_offset_bytes >= 0) {
       auto *active_stream = CUDAContext::get_instance().get_stream();
       auto *temp_dev_ptr = reinterpret_cast<uint8_t *>(executor->get_runtime_temporaries_device_ptr());
       if (info.begin_offset_bytes >= 0) {
@@ -792,7 +806,14 @@ void KernelLauncher::launch_llvm_kernel(Handle handle, LaunchContextBuilder &ctx
     Program::capture_register_private_pinned(private_pinned, ctx.arg_buffer_size);
     CUDADriver::get_instance().memcpy_host_to_device_async(launcher_ctx.arg_buffer_dev_ptr, private_pinned,
                                                            ctx.arg_buffer_size, active_stream);
-    update_arg_shadow(private_pinned, ctx.arg_buffer_size);
+    // R-DEF-3 fix (2026-12-04; ledger §83.1.5): deliberately NO shadow
+    // update here. This H2D is a GRAPH NODE - deferred execution. Recording
+    // the bytes as "already uploaded" while an ABORTED window's node never
+    // runs desyncs the shadow from the scratch's real content -> the first
+    // post-abort eager cycle fast-reuses against stale scratch bytes
+    // (rel=1.653e-02 one-cycle corruption, R-line §83.1). The shadow keeps
+    // tracking eager/serial-truth only; the one extra eager re-upload after
+    // a replay cycle is the cost of that guarantee.
     device_arg_buffer = static_cast<char *>(launcher_ctx.arg_buffer_dev_ptr);
     host_arg_buffer_saved = ctx.get_context().arg_buffer;
     ctx.get_context().arg_buffer = device_arg_buffer;

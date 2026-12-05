@@ -263,3 +263,48 @@ pytest 3-test 组合 + QD_CHAIN_DBG=1。修复域: 引擎流语义/归约确定�
   引擎侧零新依赖(F4/影子门/多窗共存已认证)。
 - **附带杠杆留账**(§一百五十 C++ 侧注记落实项): 孪生池分配的零填 memset 族
   (~582 发/cycle @4096)可由 C++ 分配路径合并——独立于本工单的后续性能项。
+
+### §83.1.5 四召工单草稿(2026-12-04 深夜): R-DEF-1/2/3 修复 — 反向图化生产配置解阻
+
+- **R-DEF-1(kern grad 窗内 sync)**: 位点 = resolve_num_threads 的 DtoH +
+  stream_synchronize(动态 begin/end gtmp 取值, adstack 堆整定), kern 的
+  **grad 任务**(adstack + 动态 begin 边界)触发 — [capture-bt] 栈帧
+  kernel_launcher.cpp:303 publish_adstack_metadata 调用点实系列联。
+  修复 = 捕获窗感知: 窗内跳过 DtoH 取值整段, 保守 static 满额定堆
+  (begin=0/end=INT32_MAX → min(iter, static) = static; 堆行数本就钳到
+  已发射线程数, 跳过精化恒内存安全, 非正确性影响); 窗外 DtoH 精化逐位不变。
+  实证: probe_rev_graph3(64/3, FUSION=1)abort@kern(140/140)消失 →
+  end res SUCCESS + instantiate SUCCESS + replay×2 launch SUCCESS
+  **rel=0.000e+00** + 重实例化 ok=3/3(rel=0)。
+- **R-DEF-2(nw≥512 六 MEM_ALLOC 节点 → exec 单发)**: 中央闸 =
+  `CUDADriver::malloc_async` 捕获窗深度>0 时先走 capture_arena_alloc
+  (零 driver 调用 = 零 MEM_ALLOC 节点, arena 设备生命周期 = replay 地址
+  稳定; 枯竭回退 pool = 原单发行为); `mem_free_async`/`mem_free` 加
+  is_capture_arena_ptr no-op 卫兵(arena 指针 cuMemFreeAsync =
+  INVALID_VALUE)。一处闸覆盖全部 6 个窗内 malloc_async 位点(runtime alloc/
+  result-realloc/arg-scratch grow/ephemeral/rtctx×2)。
+- **R-DEF-3(abort 后首 eager 周期 rel=1.653e-02)**: 根因 = 48928fd 的
+  update_arg_shadow 在窗内补28 H2D 上调用 — 该 H2D 是图节点(延迟执行),
+  abort 后永不运行, 影子却已记"已上传" → 影子与 scratch 实态脱钩 → 首
+  eager 周期 fast-reuse 误命中陈旧字节。修复 = 窗内上传**不更新影子**
+  (影子只记 eager/流序真实态; 成功 replay 后的首 eager 每柄一次补上传
+  = 该保证的代价)。abort 后影子 = 窗前 eager 态 = scratch 实态 → 判定
+  恢复正确。
+- **验证**: probe_rev_graph3 CAPTURE-OK + rel=0(上);probe_rev_graph 全协议
+  与回归门(本线标准 + twinprobe + F4 探针 + K4 双臂)见续录。
+
+- **续录(OOM 恢复后完成)**: probe_rev_graph 全协议三宽度全绿(生产 FUSION=1):
+  - nw=64: capture 完成(314 KERNEL+143 MEMCPY+16 MEMSET, **0 MEM_ALLOC**),
+    replay×4 PARITY-OK(md5 73ca26b69de7 = R 线参考逐位), determinism OK,
+    post-graph eager 健康 OK(R-DEF-3 毒化周期消失), Δcycle −4.74ms。
+  - nw=512: 320+155+22 节点 **0 MEM_ALLOC**, replay×3 PARITY-OK + determinism
+    OK(修复前: 6 MEM_ALLOC → exec 单发, 第二次 cuGraphLaunch INVALID_VALUE),
+    post-eager OK, Δcycle −6.11ms。
+  - nw=4096: **0 MEM_ALLOC**, replay×3 PARITY-OK, md5 b4a0d516f929 = R 线使命 1
+    显式流基线参考值逐位, determinism OK, post-eager OK。
+  - 本线回归门: K1 冒烟 ✓ / ctrl-vis ✓ / F4 探针 ✓ / twinprobe 等价
+    (qacc 孪生 == scratch 781.73 维持)✓ / multigraph ✓ / FD 门 1.952e-03 ✓ /
+    K2 门 2 passed ✓ / fresh-JIT ✓ / K4 双臂逐位 53408476 ✓。
+  - **观察留档(mujoqo 域)**: euler.qLDiagInv DRY 孪生读零(nnz 0/1728)——FD
+    (物理)与 K2(AD)双仲裁绿 = 非物理腐蚀; 判读为快照相位语义/池孪生读侧
+    现象, mujoqo 侧复核(非本线引入, eager 同象)。

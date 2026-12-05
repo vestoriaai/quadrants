@@ -225,6 +225,20 @@ void CUDADriver::memset_capture_safe(void *dst, uint8 value, std::size_t size, C
 }
 
 void CUDADriver::malloc_async(void **dev_ptr, size_t size, CUstream stream) {
+  // R-DEF-2 fix (2026-12-04, cuda-bringup; ledger §83.1.5): an in-window
+  // cuMemAllocAsync bakes a graph MEMORY ALLOC node into the captured graph -
+  // the exec then rejects its second cuGraphLaunch
+  // (CUDA_ERROR_INVALID_VALUE, single-shot; 6 MEM_ALLOC nodes at nw>=512,
+  // R-line _scan_nodes). Route in-window allocations through the capture
+  // arena instead: zero driver calls (no nodes), device-lifetime storage,
+  // replay-stable addresses. Arena exhausted -> fall back to the pool path
+  // (rare overflow keeps the pre-fix single-shot behavior).
+  if (program_capture_depth() > 0) {
+    if (void *p = capture_arena_alloc(size)) {
+      *dev_ptr = p;
+      return;
+    }
+  }
   if (CUDAContext::get_instance().supports_mem_pool()) {
     malloc_async_impl(dev_ptr, size, stream);
   } else {
@@ -233,6 +247,11 @@ void CUDADriver::malloc_async(void **dev_ptr, size_t size, CUstream stream) {
 }
 
 void CUDADriver::mem_free_async(void *dev_ptr, CUstream stream) {
+  // R-DEF-2: arena-derived pointers are never freed (device-lifetime arena,
+  // F4/malloc_async routing) - a cuMemFreeAsync on them is INVALID_VALUE.
+  if (is_capture_arena_ptr(dev_ptr)) {
+    return;
+  }
   if (CUDAContext::get_instance().supports_mem_pool()) {
     mem_free_async_impl(dev_ptr, stream);
   } else {
