@@ -187,11 +187,20 @@ bool CUDADriver::is_capture_arena_ptr(void *ptr) {
 
 void *CUDADriver::capture_arena_alloc(std::size_t size) {
   std::lock_guard<std::mutex> _(g_capture_arena.mut);
-  if (g_capture_arena.base == nullptr || g_capture_arena.used + size > g_capture_arena.size) {
+  // R-DEF-5 fix (2026-12-05, cuda-bringup; ledger §83.1.9): bump allocations
+  // MUST be 128-byte aligned - kernel arg buffers are read by kernels whose
+  // ABI/vectorized loads assume launcher-staging alignment (the pinned
+  // staging path is 128-aligned), and a raw-size bump produces offsets like
+  // 0x18/0x98 -> misaligned vector loads -> CUDA_ERROR_ILLEGAL_ADDRESS that
+  // surfaces on the next driver call (cuModuleLoadDataEx/GetFunction, R-line
+  // observation). 128 matches the pinned staging alignment.
+  constexpr std::size_t kArenaAlign = 128;
+  const std::size_t aligned_used = (g_capture_arena.used + (kArenaAlign - 1)) & ~(kArenaAlign - 1);
+  if (g_capture_arena.base == nullptr || aligned_used + size > g_capture_arena.size) {
     return nullptr;
   }
-  void *p = static_cast<uint8 *>(g_capture_arena.base) + g_capture_arena.used;
-  g_capture_arena.used += size;
+  void *p = static_cast<uint8 *>(g_capture_arena.base) + aligned_used;
+  g_capture_arena.used = aligned_used + size;
   return p;
 }
 
