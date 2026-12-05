@@ -459,3 +459,41 @@ pytest 3-test 组合 + QD_CHAIN_DBG=1。修复域: 引擎流语义/归约确定�
   UV_HTTP_TIMEOUT=600 后仍在下载中, 499MB 大包)。
   **结算**: mathdx 判据 = 负收口(SDK 不可得前, 集成不推进); D-B1 桥原型
   管线三层(编译直调/合链/加载发射)+ 符号矩阵系统扫描已证通。
+
+- **§84.1 终录(D-B1 完整收口, 七召三/同日): 全链路绿, 三项历史负结论全部翻案**。
+  SDK 到位(/tmp/mathdx_sdk)后系统对照复查发现: 前述"批量 NaN"、"warp BS=35
+  奇数尺寸异常"、"BS=48 合链失败"三项均为**探针侧缺陷**, 非 mathdx/warp/
+  链接层缺陷。翻案证据与根因清单:
+  ① **wp.launch ≠ wp.launch_tiled**: tile 核为块协作语义, dim=NW 发射只激活
+    NW 个线程(每线程独跑不完整的协作序列 → 每块仅写 1 元素, resid≈1.0,
+    "x 仅首元非零")。生产正确形态 = `wp.launch_tiled(k, dim=NW,
+    block_dim=128)`(mjwarp 同款)。修正后 warp 生产路全尺寸全绿。
+  ② **整 slab asfortranarray ≠ 逐块列-major**: `asfortranarray(A.reshape(-1).
+    reshape(NW*BS, BS))` 转置的是整个大 slab, 各块连续 1225 元素≠本块矩阵。
+    正确形态 = `ascontiguousarray(np.transpose(A_all, (0,2,1)))`。
+  ③ **数值校验须在新鲜解上**: potrf 为 in-place 因子化, 计时循环重复对已
+    因子化矩阵再因子化会退化 → NaN。校验位置从计时后移至计时前(新鲜上传 +
+    单次 potrf+potrs), 并加 INFO 断言。
+  ④ **f64 "随机块 inf" = 探针读回尺寸硬编码 *4**: DtoH 读回 NW*BS*4 字节只填
+    x_chk 前半, 后半为未初始化堆内存 → 坏块恰从网格半程起、逐进程随机
+    (4/40/66 块), info 全 0, CPU cond=111.5 排除病态。修复为 *TS 后 f64
+    全 4096 块 resid≈5e-16。原 "universal fatbin 第三方不可消费" 结论
+    同时翻案: 5 输入合链(w_p+s_p+w_s+s_s+fatbin)单 cubin 双入口完全正确
+    (对照实验 _probe/k_batch_diag.py: 合链 resid 2.07e-7, 分链亦通)。
+  - **测速矩阵(nw=4096, humanoid M27 真实 SPD, RTX 3090 sm_86, 50 轮中位)**:
+    | 路径 | BS=35 f32 | BS=48 f32 | BS=35 f64 | BS=48 f64 |
+    | warp launch_tiled(生产同构) | 0.1506ms | 0.2267ms | 1.4098ms | 1.5832ms |
+    | 桥路 raw cuLaunchKernel | 0.2327ms | 0.3697ms | 1.2531ms | 1.6667ms |
+    数值: f32 resid 1.6-2.1e-7, f64 resid 2.6-5.1e-16, info 全 0。
+    对照: coop_rl 0.226 / M5 锚 0.1299 — warp 路落在锚包络内(0.15 vs 0.13,
+    差值 = 本探针额外 tile_load gmem + x 回存, 非纯 solve); 桥路略慢
+    (potrf/potrs 两发射不融合 + 每块全局内存往返)。
+  - **SDK 头直接消费路径(D-B0 目标)裁定**: warp wp_cuda_compile_solver
+    C API 已完成 mathdx 代码生成(头内嵌), SDK 头文件直用(header-only
+    NVRTC)与 C API 产物等价且无需绕开混淆 fatbin — 桥路定型 = C API +
+    NVRTC wrapper + nvJitLink(本次全绿形态)。SDK 物料保留作对照件。
+  - 工件终态: _probe/k_mathdx_warpbench.py(生产路)/k_mathdx_batched.py(桥路,
+    PREC=5/6, THREADS 可调)/k_mathdx_bridge.py(单块桥)/k_mathdx_linkmatrix.py
+    (组合矩阵)/k_e_linkdiff.py(单/批量对照)。
+  - **D-B1 结算: 正收口**。剩余 = ④quad 构建注入门控 + ⑤全量 tile-op
+    lowering(独立工单, 集成期)。
