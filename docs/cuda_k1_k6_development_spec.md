@@ -308,3 +308,37 @@ pytest 3-test 组合 + QD_CHAIN_DBG=1。修复域: 引擎流语义/归约确定�
   - **观察留档(mujoqo 域)**: euler.qLDiagInv DRY 孪生读零(nnz 0/1728)——FD
     (物理)与 K2(AD)双仲裁绿 = 非物理腐蚀; 判读为快照相位语义/池孪生读侧
     现象, mujoqo 侧复核(非本线引入, eager 同象)。
+
+### §83.1.7 五召工单草稿(2026-12-05): R-DEF-4 根修 — 捕获窗发射流统一(线程本地漂移免疫)
+
+- **根因**: 发射流解析 = thread_local CUDAContext::stream_(任意组件可写的漂移
+  态)。R 线采用构建的进程历史中 thread_local 漂移(0x357dfd00 ≠ 窗流 sh)→
+  RAW 窗内发射全部逃逸 → memset-only 22 节点静默图(replay 零梯度, 签名过/
+  发射成功 = 静默危险)。我线 §83.1.5 三宽度验证通过 = 验证进程会话新鲜
+  (ad_rev_graph _session_stream 迁移后无漂移源)—— 环境敏感确认, 非数字矛盾。
+- **根修**(cuda_context.h/cpp): `CUDAContext::get_stream()` 捕获窗覆写 —
+  program_capture_depth()>0 且窗流非空 → 返回 g_program_capture_stream
+  (program.cpp 全局, capture_begin 已置), 否则 thread_local 原值。
+  发射/上传/拷贝全链(单点 get_stream)自动统一到窗流; set_stream 仍服务
+  建立/拆除; 窗外(深度=0)行为逐位不变(多流工作保持)。
+- **连带修复**(根修暴露的依赖 eager 逃逸的宿主复用模式):
+  adstack metadata 发布(publish_metadata_pinned_async)共享 pinned scratch +
+  event 等待——窗内 event_synchronize = CUDA_ERROR_CAPTURED_EVENT(实测),
+  且宿主覆写会污染早前 H2D 节点。修复 = 窗内**每发布新鲜 pinned staging**
+  (mem_alloc_host, 进程级停放), 无等待无 event record; 每节点读自己的
+  冻结字节 = eager 串行契约的图化等价。
+- **可退役证明(_probe/k_e_driftinject.py, DRIFT-INJECTION PASS)**: 三臂
+  thread_local 漂移注入(基线/漂移 legacy 0/漂移第三方流)—— 三窗全捕获
+  (6 发射全落窗流 launch_stream=sh 逐发射独立 arena 槽)、交错 replay 窗私有
+  逐位稳定 ×2 轮。**R 线缓解(窗前重申 set_default)可退役**。
+- **复验(根修 build, 生产 FUSION=1, 全协议)**:
+  - nw=64: CAPTURE-OK, 314K+**340M**+16S(metadata 发布 H2D 现正确入图,
+    修复前逃逸), 0 MEM_ALLOC, replay×3 PARITY-OK(md5 73ca26b69de7),
+    determinism OK, post-eager OK。
+  - nw=512: 320K+346M+22S, **0 MEM_ALLOC**, replay×3 PARITY-OK
+    (md5 30a30c18cffd), determinism OK, post-eager OK。
+  - nw=4096: 同构 **0 MEM_ALLOC**, replay×3 PARITY-OK(md5 b4a0d516f929 =
+    R 线使命 1 显式流基线逐位), post-eager OK。
+  - 回归门: MULTIGRAPH PASS / DRIFT-INJECTION PASS / F4 COLDSLOT PASS /
+    K1 冒烟 ✓ / ctrl-vis 0.121/0.319 ✓ / FD 门 1.952e-03 ✓ / K2 门 2 passed ✓ /
+    fresh-JIT ✓ / K4 双臂逐位 53408476 ✓。
