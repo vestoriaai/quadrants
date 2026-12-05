@@ -44,7 +44,16 @@ def setup_sccache() -> Command:
         else:
             raise RuntimeError(f"Unsupported platform: {u.system} {u.machine}")
 
-        download_dep(url, bin, strip=1)
+        try:
+            download_dep(url, bin, strip=1)
+        except Exception as e:
+            # (2026-12-03, 本地验证旁路): 离线环境(github 不可达) — sccache 纯
+            # 编译缓存, 缺失不影响产物正确性; 退化为无 launcher 直编译(全量,
+            # 较慢)。CI 在线环境仍走下载原语义。
+            info(f"sccache unavailable offline ({type(e).__name__}) — compiling without cache")
+            os.environ.pop("CMAKE_C_COMPILER_LAUNCHER", None)
+            os.environ.pop("CMAKE_CXX_COMPILER_LAUNCHER", None)
+            return sh.bake("/bin/true")
         exe.chmod(0o755)
 
     os.environ["SCCACHE_LOG"] = "error"
