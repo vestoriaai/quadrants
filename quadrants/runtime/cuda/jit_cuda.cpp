@@ -164,8 +164,27 @@ JITModule *JITSessionCUDA::add_module(std::unique_ptr<llvm::Module> M, int max_r
   void *option_values[max_num_options];
 
   // Insert options
+  if (max_reg == 0) {
+    // perf/chol-regcap (2026-12-02): 80-register cap for Cholesky SIMD kernels.
+    // nvcc native A/B showed 0.0635 -> 0.0580 ms (RTX 3090, 4096x27x27), but the
+    // cap measured NEUTRAL on the qd-codegen kernel (0.175 ms both arms) — the
+    // qd PTX spills at 80 regs, eating the occupancy gain. Default OFF; set
+    // QD_CUDA_CHOL_MAX_REG=80 to opt in for experimentation.
+    static const int chol_max_reg = [] {
+      const char *v = std::getenv("QD_CUDA_CHOL_MAX_REG");
+      if (v != nullptr) return std::atoi(v);
+      return 0;
+    }();
+    if (chol_max_reg > 0 && ptx.find("cholesky") != std::string::npos) {
+      max_reg = chol_max_reg;
+    }
+  }
   if (max_reg != 0) {
     options[num_options] = CU_JIT_MAX_REGISTERS;
+    // Driver contract (cuda.h CU_JIT_MAX_REGISTERS "Option type: unsigned int",
+    // consumed via cuModuleLoadDataEx): optionValues entries are POINTERS to the
+    // values (upstream Taichi semantics). A previous round passed the value as
+    // the pointer, which the driver silently ignored — keep &max_reg.
     option_values[num_options] = &max_reg;
     num_options++;
   }
