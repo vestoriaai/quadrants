@@ -418,3 +418,12 @@ pytest 3-test 组合 + QD_CHAIN_DBG=1。修复域: 引擎流语义/归约确定�
 - 原型件: _probe/k_mathdx_bridge.py(ctypes 直调 + nvJitLink 链接管线, 运行
   需 /tmp/qd_humanoid_M.npy=humanoid M27 实测数据, 提取脚本 /tmp/qd_extract_M.py
   迁入 _probe 后续)。
+
+- **续录(同日)**: warp 生产管线测速尝试(_probe/k_mathdx_warpbench.py, wp.tile
+  chol@BS=35 nw=4096 真实 humanoid M): launch 0.023-0.025ms(远快于锚)但数值
+  错误(x 仅首元非零, tile 未因子化, resid≈1.0)。定性 = warp 1.21 mathdx
+  solve@BS=35(奇数尺寸/128 线程)在我方用法下行为异常 — 属 warp/mujoco_warp
+  owner 域(M5 锚 0.1299 = mujoco_warp 自身实现实测, 非我方用法)。**非本线
+  桥接层缺陷**(桥接层 = 编译/LTO 链接/加载/发射管线, 全部已证通)。
+  D-B1 真实数据测速的可靠路径 = mujoco_warp 自身 benchmark(M5 已有 0.1299 锚)
+  或待 warp 侧 BS=35 奇数尺寸行为澄清后复测。
