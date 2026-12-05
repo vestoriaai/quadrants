@@ -824,6 +824,29 @@ void KernelLauncher::launch_llvm_kernel(Handle handle, LaunchContextBuilder &ctx
   // memcpy node into the SHARED per-handle device scratch — replay then
   // reproduces eager's serial H2D→kernel pairing exactly, with no device
   // allocation nodes (whose addresses are not stable across replays).
+  // D6-R2(十一召): while-body 冻结模式 — 条件体拒绝 H2D memcpy 节点
+  // (instantiate CUDA error 1, 实测)。字节不匹配的捕获发射改为: 同步 H2D
+  // (非 async, 不进图; 构建期立即执行一次)+ shadow 刷新 + kernel 节点直读
+  // scratch。同步上传即已执行(非延迟节点)→ shadow 刷新与 R-DEF-3 纪律一致。
+  if (ctx.arg_buffer_size > 0 && capture_guard && !capture_arg_fast &&
+      launcher_ctx.arg_buffer_dev_ptr != nullptr &&
+      ctx.arg_buffer_size <= launcher_ctx.arg_buffer_capacity &&
+      Program::step_while_body_capture()) {
+    // R2 body freeze: 同步上传(H2D 不进图 — 条件体拒绝 memcpy 节点)。shadow
+    // 容量不足时仅上传不刷 shadow(cold 语义保留, shadow 由后续 eager 补齐)。
+    void *freeze_stream = Program::freeze_upload_stream();
+    CUDADriver::get_instance().memcpy_host_to_device_async.call(launcher_ctx.arg_buffer_dev_ptr,
+                                                                ctx.get_context().arg_buffer,
+                                                                ctx.arg_buffer_size, freeze_stream);
+    CUDADriver::get_instance().stream_synchronize.call(freeze_stream);
+    if (launcher_ctx.arg_shadow != nullptr && launcher_ctx.arg_shadow_cap >= ctx.arg_buffer_size) {
+      std::memcpy(launcher_ctx.arg_shadow, ctx.get_context().arg_buffer, ctx.arg_buffer_size);
+      launcher_ctx.arg_shadow_valid = true;
+    }
+    device_arg_buffer = static_cast<char *>(launcher_ctx.arg_buffer_dev_ptr);
+    host_arg_buffer_saved = ctx.get_context().arg_buffer;
+    ctx.get_context().arg_buffer = device_arg_buffer;
+  }
   char *private_pinned = nullptr;
   if (ctx.arg_buffer_size > 0 && capture_guard && capture_arg_fast && Program::capture_private_args()) {
     if (std::getenv("QD_CAPTURE_BACKTRACE") != nullptr) {

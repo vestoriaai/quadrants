@@ -666,6 +666,15 @@ std::atomic<bool> g_step_capture_poisoned{false};
 std::atomic<bool> g_capture_private_args{false};
 }  // namespace
 
+// D6-R2: while-body 捕获 pending 状态(进程全局 — 与捕获窗口 poison 同纪律;
+// 单线程求解会话下等价于 per-program 语义)。
+Program::StepWhilePending Program::step_while_pending_{};
+void *Program::freeze_upload_stream_{nullptr};
+
+void *Program::freeze_upload_stream() {
+  return freeze_upload_stream_;
+}
+
 void Program::set_capture_private_args(bool on) {
   g_capture_private_args.store(on, std::memory_order_relaxed);
 }
@@ -798,6 +807,30 @@ int64 Program::step_capture_end_retained() {
 
 void Program::step_capture_abort() {
 #ifdef QD_WITH_CUDA
+  if (step_while_pending_.active) {
+    // D6-R2: 异常路径(except → abort)丢弃 body 捕获 + 暂停中的 G_main, 释放
+    // R2 资源; 其后通用 abort 逻辑关闭窗口簿记。
+    auto &p = step_while_pending_;
+    CUDAContext::get_instance().make_current();
+    auto &driver = CUDADriver::get_instance();
+    if (step_capture_stream_ != nullptr && program_capture_depth() > 0) {
+      void *discard = nullptr;
+      driver.stream_end_capture.call(step_capture_stream_, &discard);
+      if (discard != nullptr) {
+        driver.graph_destroy.call(discard);
+      }
+    }
+    if (p.main_graph != nullptr) {
+      driver.graph_destroy.call(p.main_graph);
+    }
+    if (p.iters_dev != nullptr) {
+      driver.mem_free.call(p.iters_dev);
+    }
+    if (p.dbg_dev != nullptr) {
+      driver.mem_free.call(p.dbg_dev);
+    }
+    step_while_pending_ = {};
+  }
   if (program_capture_depth() == 0) {
     return;
   }
@@ -874,6 +907,262 @@ std::vector<int32_t> Program::step_graph_while_dbg_read(int64 handle) {
   int32_t host[8] = {0, 0, 0, 0, 0, 0, 0, 0};
   CUDADriver::get_instance().memcpy_device_to_host.call(host, reinterpret_cast<void *>(ptr), sizeof(host));
   return std::vector<int32_t>(host, host + 8);
+}
+
+bool Program::step_while_body_capture() {
+  return step_while_pending_.active;
+}
+
+bool Program::step_while_capture_begin(void *cond_array_dev, int32_t max_iterations) {
+#ifdef QD_WITH_CUDA
+  if (step_while_pending_.active) {
+    QD_WARN("step_while_capture_begin: previous R2 capture not closed");
+    return false;
+  }
+  if (compile_config_.arch != Arch::cuda) {
+    return false;
+  }
+  if (program_capture_depth() > 0) {
+    return false;  // 拒绝不 poison 外层窗口(M 线套件安全纪律)
+  }
+  if (max_iterations <= 0 || cond_array_dev == nullptr) {
+    QD_WARN("step_while_capture_begin: bad args (max={} cond={})", max_iterations, cond_array_dev != nullptr);
+    return false;
+  }
+  CUDAContext::get_instance().make_current();
+  if (freeze_upload_stream_ == nullptr) {
+    freeze_upload_stream_ = reinterpret_cast<void *>(stream_manager().create_stream());
+  }
+  ensure_step_while_kernels_loaded();
+  if (step_while_reset_func_ == nullptr) {
+    return false;
+  }
+  auto &driver = CUDADriver::get_instance();
+  void *iters_dev = nullptr;
+  if (driver.malloc.call(&iters_dev, sizeof(int32_t)) != CUDA_SUCCESS || iters_dev == nullptr) {
+    return false;
+  }
+  void *dbg_dev = nullptr;
+  if (driver.malloc.call(&dbg_dev, 8 * sizeof(int32_t)) != CUDA_SUCCESS || dbg_dev == nullptr) {
+    driver.mem_free.call(iters_dev);
+    return false;
+  }
+  // dbg 清零必须在捕获开始前(sync H2D 在捕获流上是非法节点)
+  int32_t dbg_zero[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+  driver.memcpy_host_to_device.call(dbg_dev, dbg_zero, 8 * sizeof(int32_t));
+
+  // ---- 窗口簿记(与 step_capture_begin 同款) ----
+  if (step_capture_stream_ == nullptr) {
+    step_capture_stream_ = reinterpret_cast<void *>(stream_manager().create_stream());
+    if (step_capture_stream_ == nullptr) {
+      driver.mem_free.call(iters_dev);
+      driver.mem_free.call(dbg_dev);
+      return false;
+    }
+  }
+  g_step_capture_poisoned.store(false, std::memory_order_relaxed);
+  set_default_cuda_stream(reinterpret_cast<uint64>(step_capture_stream_));
+  capture_begin(reinterpret_cast<uint64>(step_capture_stream_));
+  constexpr uint32 CU_STREAM_CAPTURE_MODE_RELAXED = 2;
+  if (driver.stream_begin_capture.call(step_capture_stream_, CU_STREAM_CAPTURE_MODE_RELAXED) != CUDA_SUCCESS) {
+    capture_end();
+    default_stream_ = nullptr;
+    stream_manager().set_current_stream(0);
+    driver.mem_free.call(iters_dev);
+    driver.mem_free.call(dbg_dev);
+    QD_WARN("step_while_capture_begin: cuStreamBeginCapture failed");
+    return false;
+  }
+
+  auto fail_mid = [&](const char *why, bool capture_open) {
+    if (capture_open) {
+      void *discard = nullptr;
+      driver.stream_end_capture.call(step_capture_stream_, &discard);
+      if (discard != nullptr) {
+        driver.graph_destroy.call(discard);
+      }
+      capture_end();
+      default_stream_ = nullptr;
+      stream_manager().set_current_stream(0);
+    }
+    driver.mem_free.call(iters_dev);
+    driver.mem_free.call(dbg_dev);
+    QD_WARN("step_while_capture_begin: {}", why);
+    return false;
+  };
+
+  // 节点 1: reset(captured → G_main root)。句柄值还未创建, reset 不需要。
+  void *reset_arg = &iters_dev;
+  void *reset_args[1] = {reset_arg};
+  if (driver.launch_kernel.call(step_while_reset_func_, 1, 1, 1, 1, 1, 1, 0, step_capture_stream_,
+                                reset_args, nullptr) != CUDA_SUCCESS) {
+    return fail_mid("reset kernel capture failed", true);
+  }
+  // GetCaptureInfo → G_main + frontier=[reset]
+  uint32_t cap_status = 0;
+  unsigned long long cap_id = 0;
+  void *g_main = nullptr;
+  void **deps = nullptr;
+  std::size_t ndeps = 0;
+  if (driver.stream_get_capture_info_v2.call(step_capture_stream_, &cap_status, &cap_id, &g_main, &deps,
+                                             &ndeps) != CUDA_SUCCESS ||
+      g_main == nullptr) {
+    return fail_mid("GetCaptureInfo failed (no graph)", true);
+  }
+  // 句柄: default=1 + ASSIGN_DEFAULT(八召 relaunch-stability 判定)
+  void *cu_ctx = CUDAContext::get_instance().get_context();
+  unsigned long long cond_handle = 0;
+  if (driver.graph_conditional_handle_create.call(&cond_handle, g_main, cu_ctx,
+                                                  /*defaultLaunchValue=*/1,
+                                                  /*flags=*/1) != CUDA_SUCCESS ||
+      cond_handle == 0) {
+    return fail_mid("conditional handle create failed", true);
+  }
+  // 节点 2: cond_init(captured, dep=frontier)。参数句柄值已就绪。
+  void *handle_arg = &cond_handle;
+  void *nsolving_arg = &cond_array_dev;
+  void *iters_arg = &iters_dev;
+  int32_t max_it = max_iterations;
+  void *max_arg = &max_it;
+  void *dbg_arg = &dbg_dev;
+  void *init_args[5] = {handle_arg, nsolving_arg, iters_arg, max_arg, dbg_arg};
+  if (driver.launch_kernel.call(step_while_cond_init_func_, 1, 1, 1, 1, 1, 1, 0, step_capture_stream_,
+                                init_args, nullptr) != CUDA_SUCCESS) {
+    return fail_mid("cond_init kernel capture failed", true);
+  }
+  // GetCaptureInfo → frontier=[cond_init]
+  deps = nullptr;
+  ndeps = 0;
+  if (driver.stream_get_capture_info_v2.call(step_capture_stream_, &cap_status, &cap_id, &g_main, &deps,
+                                             &ndeps) != CUDA_SUCCESS ||
+      deps == nullptr || ndeps == 0) {
+    return fail_mid("GetCaptureInfo(2) failed", true);
+  }
+  // pause: EndCapture(G_main)。G_main = reset -> cond_init。
+  void *ended = nullptr;
+  if (driver.stream_end_capture.call(step_capture_stream_, &ended) != CUDA_SUCCESS || ended != g_main) {
+    return fail_mid("pause EndCapture mismatch", false);  // capture already ended by driver
+  }
+  if (g_step_capture_poisoned.load(std::memory_order_relaxed)) {
+    driver.graph_destroy.call(g_main);
+    return fail_mid("poisoned during prelude capture", false);
+  }
+  // 显式 WHILE 节点(dep = cond_init 前沿) → body graph out
+  quadrants::lang::cuda::GraphNodeParams cond_node_params{};
+  cond_node_params.type = 13;  // CU_GRAPH_NODE_TYPE_CONDITIONAL
+  cond_node_params.handle = cond_handle;
+  cond_node_params.condType = 1;  // CU_GRAPH_COND_TYPE_WHILE
+  cond_node_params.size = 1;
+  cond_node_params.phGraph_out = nullptr;
+  cond_node_params.ctx = cu_ctx;
+  void *n_cond = nullptr;
+  if (driver.graph_add_node.call(&n_cond, g_main, deps, ndeps, &cond_node_params) != CUDA_SUCCESS ||
+      n_cond == nullptr) {
+    driver.graph_destroy.call(g_main);
+    driver.mem_free.call(iters_dev);
+    driver.mem_free.call(dbg_dev);
+    QD_WARN("step_while_capture_begin: WHILE node add failed");
+    return false;
+  }
+  void **body_graphs = (void **)cond_node_params.phGraph_out;
+  if (body_graphs == nullptr || body_graphs[0] == nullptr) {
+    driver.graph_destroy.call(g_main);
+    driver.mem_free.call(iters_dev);
+    driver.mem_free.call(dbg_dev);
+    QD_WARN("step_while_capture_begin: conditional node produced no body graph");
+    return false;
+  }
+  void *body_graph = body_graphs[0];
+  // 切换捕获目标: body graph 直接捕获(无 child 间接 — R2 核心)
+  if (driver.stream_begin_capture_to_graph.call(step_capture_stream_, body_graph, nullptr, nullptr, 0,
+                                                CU_STREAM_CAPTURE_MODE_RELAXED) != CUDA_SUCCESS) {
+    driver.graph_destroy.call(g_main);
+    driver.mem_free.call(iters_dev);
+    driver.mem_free.call(dbg_dev);
+    QD_WARN("step_while_capture_begin: BeginCaptureToGraph(body) failed");
+    return false;
+  }
+  step_while_pending_ = StepWhilePending{true, g_main,  body_graph, cond_handle,
+                                         cond_array_dev, max_it, iters_dev, dbg_dev};
+  return true;
+#else
+  return false;
+#endif
+}
+
+int64 Program::step_while_capture_end() {
+#ifdef QD_WITH_CUDA
+  if (!step_while_pending_.active) {
+    QD_WARN("step_while_capture_end: no pending R2 capture");
+    return -1;
+  }
+  auto p = step_while_pending_;
+  CUDAContext::get_instance().make_current();
+  auto &driver = CUDADriver::get_instance();
+  auto release = [&]() {
+    if (p.main_graph != nullptr) {
+      driver.graph_destroy.call(p.main_graph);
+    }
+    driver.mem_free.call(p.iters_dev);
+    driver.mem_free.call(p.dbg_dev);
+    step_while_pending_ = {};
+  };
+  // 体尾条件节点(captured into body; 参数在发射时被驱动快照)
+  void *handle_arg = &p.handle;
+  void *nsolving_arg = &p.cond_dev;
+  void *iters_arg = &p.iters_dev;
+  int32_t max_it = p.max_iterations;
+  void *max_arg = &max_it;
+  void *dbg_arg = &p.dbg_dev;
+  void *tail_args[5] = {handle_arg, nsolving_arg, iters_arg, max_arg, dbg_arg};
+  if (driver.launch_kernel.call(step_while_cond_tail_func_, 1, 1, 1, 1, 1, 1, 0, step_capture_stream_,
+                                tail_args, nullptr) != CUDA_SUCCESS) {
+    // 捕获仍开: 双保险收尾(discard body + 簿记)后释放
+    void *discard = nullptr;
+    driver.stream_end_capture.call(step_capture_stream_, &discard);
+    if (discard != nullptr) {
+      driver.graph_destroy.call(discard);
+    }
+    capture_end();
+    default_stream_ = nullptr;
+    stream_manager().set_current_stream(0);
+    release();
+    QD_WARN("step_while_capture_end: tail kernel capture failed");
+    return static_cast<int64>(-1);
+  }
+  void *ended = nullptr;
+  uint32_t end_err = driver.stream_end_capture.call(step_capture_stream_, &ended);
+  // 两相捕获到此全部结束: 窗口簿记关闭(单次)
+  capture_end();
+  default_stream_ = nullptr;
+  stream_manager().set_current_stream(0);
+  if (end_err != CUDA_SUCCESS || ended == nullptr || ended != p.body_graph) {
+    QD_WARN("step_while_capture_end: body EndCapture mismatch (err {})", end_err);
+    release();
+    return static_cast<int64>(-1);
+  }
+  if (g_step_capture_poisoned.load(std::memory_order_relaxed)) {
+    QD_WARN("step_while_capture_end: poisoned window");
+    release();
+    return static_cast<int64>(-1);
+  }
+  void *exec = nullptr;
+  uint32_t inst_err = driver.graph_instantiate.call(&exec, p.main_graph, nullptr, nullptr, 0);
+  if (inst_err != CUDA_SUCCESS || exec == nullptr) {
+    QD_WARN("step_while_capture_end: instantiate failed (CUDA error {})", inst_err);
+    release();
+    return static_cast<int64>(-1);
+  }
+  step_graph_execs_.push_back(exec);
+  step_graph_defs_.push_back(nullptr);
+  step_graph_while_.push_back({p.main_graph, p.iters_dev, p.dbg_dev});
+  step_while_pending_ = {};
+  int64 handle = static_cast<int64>(step_graph_execs_.size()) - 1;
+  QD_TRACE("step_while_capture_end: R2 wrapper handle {}", handle);
+  return handle;
+#else
+  return static_cast<int64>(-1);
+#endif
 }
 
 intptr_t Program::step_graph_while_dbg(int64 handle) {

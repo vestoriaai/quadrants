@@ -552,3 +552,33 @@ pytest 3-test 组合 + QD_CHAIN_DBG=1。修复域: 引擎流语义/归约确定�
   栈), 非 serial-erase 效应(kill-switch A/B bitwise 同已证)。qdcache 已清并
   重建(G 线代缓存 .bak-9jiu 保留)。
 - Commits: afb1dcc(① 诊断)+ 345128b(② 擦除 pass + QD_DUMP_OFFLOAD 诊断)。
+
+## §87 十一召(D6-R2 实施 + 形态证伪收口, 2026-12-06): warp 式两段捕获引擎件全交付; pendula 重试暴露条件体直接捕获硬约束(拒绝 staging memcpy 节点); serial-erase 收掉 while-form 收益空间 — 轴① 终态 = 门默认关, 双形态净负如实入档
+
+- **R2 引擎件(全交付)**: warp.cu:4542-4610 同构两段捕获 — `step_while_capture_begin`
+  (RELAXED 捕获 → reset/cond_init captured → GetCaptureInfo_v2 → 句柄
+  (ASSIGN_DEFAULT) → cond_init captured → EndCapture 暂停 → 显式 WHILE 节点
+  (dep=前沿) → BeginCaptureToGraph(body) 切换捕获目标)+ `step_while_capture_end`
+  (体尾 cond_tail captured → EndCapture(body) → 实例化 G_main → 注册)。新增绑定
+  cuStreamGetCaptureInfo_v2 / cuStreamBeginCaptureToGraph / cuStreamSynchronize;
+  pending 状态(进程全局, 与 poison 同纪律)+ abort 清理路径。humanoid 首建+回放
+  稳定, 三臂(eager/R1/R2)checksum 逐位同(-172.393032320)。
+- **pendula nw=4096 重试 = 结构性硬约束(第三层精化)**: R2 体 = 直接捕获 —
+  pendula solver 环的 3 个指针轮换发射(sparse-scratch 0x30443da→0x310d54c 实录)
+  的 F4 H2D memcpy 节点**直接落进条件体** → instantiate CUDA error 1(条件体拒
+  绝 memcpy 节点; 与八召 private-args 实测同源)。**R1 的 child 节点不是可选
+  开销, 而是轮换体的结构必需屏蔽**(child 图作为普通图实例化, 不受条件体白名单
+  约束)。冻结上传补救两型均败: legacy 同步 H2D 捕获激活期 = 驱动段错误;
+  side-stream async+sync = 同样段错误(2 层负结果入档)。
+- **serial-erase 收掉 while-form 收益空间(决定性语境变化)**: humanoid nw=4
+  现引擎三臂 = eager **1.3223ms** < R1 1.4564 < R2 1.4800 — **eager 反超双
+  while 形态(-10/-12%)**。机制: 八召时 while-form 的 -6.3% win 是对 eager host
+  税(serial+range 双发射 + arg 节点)的消除; 九召 serial-erase 把 eager 的同款
+  host 税收掉后, while-form 的图回放设备派发成本成为净额外项。pendula nw=4096
+  同向: eager 3.0069 ≤ R1 3.0364 ≤ R2 3.0702。
+- **轴① 终态判定**: 门(QD_SOLVER_GRAPH_WHILE)维持默认关; R1(child-graph)/R2
+  (direct)双形态在现引擎实测均净负。潜在残余杠杆(第三层工单材料): qd 侧时变
+  指针稳定化( Sparse-scratch 每步 replace 族) — 使 R2 body 合法化且同时减
+  eager 的 8 节点 H2D 税; 需 mujoqo sparse 路径域独立窗口。
+- Commits: quadrants R2 引擎件(345128b 后: bindings+program+export)+ mujoqo
+  form 选择器; 探针基线 /tmp/mujoqo_m6@59a02c3 + mmjlab venv。

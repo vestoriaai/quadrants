@@ -608,6 +608,13 @@ void export_lang(nb::module_ &m) {
            },
            nb::arg("iter_handle"), nb::arg("cond_array_dev"), nb::arg("max_iterations"))
       .def("step_graph_launch_while", &Program::step_graph_launch_while, nb::arg("handle"))
+      // D6-R2 (warp-style two-phase capture; no child indirection)
+      .def("step_while_capture_begin",
+           [](Program *self, intptr_t cond_array_dev, int32_t max_iterations) {
+             return self->step_while_capture_begin(reinterpret_cast<void *>(cond_array_dev), max_iterations);
+           },
+           nb::arg("cond_array_dev"), nb::arg("max_iterations"))
+      .def("step_while_capture_end", &Program::step_while_capture_end)
       .def("step_graph_is_while", &Program::step_graph_is_while, nb::arg("handle"))
       .def("step_graph_while_dbg_read", &Program::step_graph_while_dbg_read, nb::arg("handle"))
       .def(

@@ -99,6 +99,11 @@ PER_CUDA_FUNCTION(graph_conditional_handle_create, cuGraphConditionalHandleCreat
 // single cuGraphLaunch replays. mode: 0=Global 1=ThreadLocal 2=Relaxed.
 PER_CUDA_FUNCTION(stream_begin_capture, cuStreamBeginCapture, void *, uint32);
 PER_CUDA_FUNCTION(stream_end_capture, cuStreamEndCapture, void *, void **);
+// D6-R2 (warp-style two-phase capture): query the capturing graph + frontier,
+// capture directly INTO a (conditional-body) graph, so the while body holds
+// real nodes -- no child-graph indirection.
+PER_CUDA_FUNCTION(stream_get_capture_info_v2, cuStreamGetCaptureInfo_v2, void *, uint32 *, unsigned long long *, void **, void ***, std::size_t *);
+PER_CUDA_FUNCTION(stream_begin_capture_to_graph, cuStreamBeginCaptureToGraph, void *, void *, const void **, const void *, std::size_t, uint32);
 
 // JIT linker (for loading condition kernel with cudadevrt)
 PER_CUDA_FUNCTION(link_create, cuLinkCreate_v2, uint32, void *, void *, void **);

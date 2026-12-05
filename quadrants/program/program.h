@@ -423,6 +423,13 @@ class QD_DLL_EXPORT Program {
   // kernel's graph nodes would otherwise read).
   static void set_capture_private_args(bool on);
   static bool capture_private_args();
+  // D6-R2: inside a step_while_capture_begin..end body capture, byte-mismatched
+  // launches must NOT emit H2D memcpy nodes (conditional bodies reject them,
+  // instantiate CUDA error 1 -- 八召/十一召实测). The launcher instead uploads
+  // the new bytes synchronously at build time (uncaptured, executes once),
+  // refreshes the shadow, and the kernel node reads the per-handle scratch.
+  static bool step_while_body_capture();
+  static void *freeze_upload_stream();
   // Register a private-args pinned staging allocation (graph-lifetime: the
   // replayed memcpy nodes re-read its frozen bytes; released at finalize).
   static void capture_register_private_pinned(void *ptr, std::size_t bytes);
@@ -484,6 +491,33 @@ class QD_DLL_EXPORT Program {
   // Synchronous host readback of the debug scratch (empty vector when the
   // handle is not a while wrapper). Test-introspection only.
   std::vector<int32_t> step_graph_while_dbg_read(int64 handle);
+
+  // ---- D6-R2: warp-style two-phase while capture (no child indirection) ----
+  //
+  // R1 (step_graph_wrap_while) captured the iteration segment separately and
+  // injected it as a CHILD graph node of the wrapper -- the child indirection
+  // costs per-iteration re-dispatch in the graph executor (measured net
+  // negative on pendula nw=4096, 八召 E4). R2 is the warp capture_while form
+  // (warp.cu:4542-4610 isomorphic; prototype path B, sm86 5/5 PASS):
+  //
+  //   begin:  [open RELAXED capture -> G_main]
+  //           launch reset node        (captured, root)
+  //           launch cond_init node    (captured, dep=frontier)
+  //           GetCaptureInfo_v2 -> G_main + frontier=[cond_init]
+  //           EndCapture               (pause; G_main = reset->cond_init)
+  //           add WHILE node (dep=cond_init) -> body graph out
+  //           BeginCaptureToGraph(body)  <-- capture target switches to body
+  //   (caller launches the iteration body -- nodes land in the body graph)
+  //   end:    launch cond_tail node  (captured into body)
+  //           EndCapture(body) -> instantiate G_main -> wrapper handle
+  //
+  // The body nodes are REAL graph nodes of G_main -- no clone, no child node,
+  // no separate exec. Handle protocol = ASSIGN_DEFAULT (八召 relaunch-stability
+  // 判定). Failure at any point returns false/-1 with NOTHING executed (the
+  // captured launches never run), so the caller's eager loop stays
+  // exactly-once. Poison discipline identical to the step-capture window.
+  bool step_while_capture_begin(void *cond_array_dev, int32_t max_iterations);
+  int64 step_while_capture_end();
   // Like step_capture_end, but additionally retains the materialized cuGraph
   // so step_graph_wrap_while can inject it as a child graph node. The handle
   // is launchable as usual (step_graph_launch). Must be paired with
@@ -562,6 +596,22 @@ class QD_DLL_EXPORT Program {
     void *dbg_dev{nullptr};    // device debug scratch (owned; 8 x int32)
   };
   std::vector<StepWhileMeta> step_graph_while_;
+  // D6-R2: state between step_while_capture_begin and step_while_capture_end.
+  struct StepWhilePending {
+    bool active{false};
+    void *main_graph{nullptr};   // G_main (reset->cond_init->WHILE), paused
+    void *body_graph{nullptr};   // the WHILE node's body (capture target)
+    unsigned long long handle{0};
+    void *cond_dev{nullptr};     // baked nsolving pointer for the tail launch
+    int32_t max_iterations{0};
+    void *iters_dev{nullptr};
+    void *dbg_dev{nullptr};
+  };
+  static StepWhilePending step_while_pending_;
+  // R2 freeze 上传专用 side stream(非 legacy, 非 capturing — 同步上传在
+  // 捕获激活期从 legacy 流发起会触发 legacy 隐式同步语义 → 驱动段错误实测;
+  // side stream + 同步等待 = 构建期立即执行且不与捕获交互)。
+  static void *freeze_upload_stream_;
   // D6: lazily loaded step-while condition kernels (graph_step_while_cond
   // fatbin). `step_while_module_` is the CUmodule; the three CUfunctions are
   // the reset / entry-condition / tail-condition kernels. Null until the
