@@ -896,43 +896,95 @@ class TaskCodeGenCUDA : public TaskCodeGenLLVM {
   }
 
  private:
-  llvm::Value *emit_cuda_shuffle(llvm::Value *value, DataType dt, llvm::Value *index) {
-    if (dt->is_primitive(PrimitiveTypeID::i32) || dt->is_primitive(PrimitiveTypeID::u32))
-      return call("cuda_shuffle_i32", index, value);
-    if (dt->is_primitive(PrimitiveTypeID::f32))
-      return call("cuda_shuffle_f32", index, value);
-    if (dt->is_primitive(PrimitiveTypeID::f64))
-      return call("cuda_shuffle_f64", index, value);
-    if (dt->is_primitive(PrimitiveTypeID::i64) || dt->is_primitive(PrimitiveTypeID::u64))
-      return call("cuda_shuffle_i64", index, value);
+  // kind: 0 = shuffle(index), 1 = shuffle_down(offset), 2 = shuffle_up(offset)
+  llvm::Value *emit_cuda_shuffle_scalar(llvm::Value *value, DataType dt, llvm::Value *arg, int kind) {
+    const bool i32_fam = dt->is_primitive(PrimitiveTypeID::i32) || dt->is_primitive(PrimitiveTypeID::u32);
+    const bool f32_fam = dt->is_primitive(PrimitiveTypeID::f32);
+    const bool f64_fam = dt->is_primitive(PrimitiveTypeID::f64);
+    const bool i64_fam = dt->is_primitive(PrimitiveTypeID::i64) || dt->is_primitive(PrimitiveTypeID::u64);
+    if (i32_fam) {
+      if (kind == 0) return call("cuda_shuffle_i32", arg, value);
+      if (kind == 1) return call("cuda_shuffle_down_i32", arg, value);
+      return call("cuda_shuffle_up_i32", arg, value);
+    }
+    if (f32_fam) {
+      if (kind == 0) return call("cuda_shuffle_f32", arg, value);
+      if (kind == 1) return call("cuda_shuffle_down_f32", arg, value);
+      return call("cuda_shuffle_up_f32", arg, value);
+    }
+    if (f64_fam) {
+      if (kind == 0) return call("cuda_shuffle_f64", arg, value);
+      if (kind == 1) return call("cuda_shuffle_down_f64", arg, value);
+      return call("cuda_shuffle_up_f64", arg, value);
+    }
+    if (i64_fam) {
+      if (kind == 0) return call("cuda_shuffle_i64", arg, value);
+      if (kind == 1) return call("cuda_shuffle_down_i64", arg, value);
+      return call("cuda_shuffle_up_i64", arg, value);
+    }
     QD_ERROR("subgroup shuffle: unsupported type {}", data_type_name(dt));
     return nullptr;
   }
 
+  // 六召工单(2026-12-05, cuda-bringup; ledger §83.5): vector(Tensor(k) T) lane
+  // 数据此前直接落到标量表 → "unsupported type [Tensor (3) f32]" → equality AD
+  // 反向核 CUDA 首编即败(T 线 TestSkipEmptyEquality 阻断)。修复 = 逐分量
+  // 分解 + 标量 shuffle + 重组(extractelement → 分量发射 → insertelement),
+  // 分量类型取自 LLVM 向量类型(与 ret_type 元素一致)。
+  llvm::Value *emit_cuda_shuffle_impl(llvm::Value *value, DataType dt, llvm::Value *arg, int kind) {
+    if (dt->is_primitive(PrimitiveTypeID::i32) || dt->is_primitive(PrimitiveTypeID::u32) ||
+        dt->is_primitive(PrimitiveTypeID::f32) || dt->is_primitive(PrimitiveTypeID::f64) ||
+        dt->is_primitive(PrimitiveTypeID::i64) || dt->is_primitive(PrimitiveTypeID::u64)) {
+      return emit_cuda_shuffle_scalar(value, dt, arg, kind);
+    }
+    auto *vec_ty = llvm::dyn_cast<llvm::FixedVectorType>(value->getType());
+    QD_ERROR_IF(vec_ty == nullptr, "subgroup shuffle: unsupported type {} (non-vector aggregate)",
+                data_type_name(dt));
+    const unsigned n = vec_ty->getNumElements();
+    llvm::Type *elem_ty = vec_ty->getElementType();
+    const bool i32_fam = elem_ty->isIntegerTy(32);
+    const bool f32_fam = elem_ty->isFloatTy();
+    const bool f64_fam = elem_ty->isDoubleTy();
+    const bool i64_fam = elem_ty->isIntegerTy(64);
+    llvm::Value *result = llvm::PoisonValue::get(vec_ty);
+    for (unsigned i = 0; i < n; ++i) {
+      auto *comp = builder->CreateExtractElement(value, i);
+      llvm::Value *shuffled = nullptr;
+      if (i32_fam) {
+        if (kind == 0) shuffled = call("cuda_shuffle_i32", arg, comp);
+        else if (kind == 1) shuffled = call("cuda_shuffle_down_i32", arg, comp);
+        else shuffled = call("cuda_shuffle_up_i32", arg, comp);
+      } else if (f32_fam) {
+        if (kind == 0) shuffled = call("cuda_shuffle_f32", arg, comp);
+        else if (kind == 1) shuffled = call("cuda_shuffle_down_f32", arg, comp);
+        else shuffled = call("cuda_shuffle_up_f32", arg, comp);
+      } else if (f64_fam) {
+        if (kind == 0) shuffled = call("cuda_shuffle_f64", arg, comp);
+        else if (kind == 1) shuffled = call("cuda_shuffle_down_f64", arg, comp);
+        else shuffled = call("cuda_shuffle_up_f64", arg, comp);
+      } else if (i64_fam) {
+        if (kind == 0) shuffled = call("cuda_shuffle_i64", arg, comp);
+        else if (kind == 1) shuffled = call("cuda_shuffle_down_i64", arg, comp);
+        else shuffled = call("cuda_shuffle_up_i64", arg, comp);
+      } else {
+        QD_ERROR("subgroup shuffle: unsupported vector element type");
+        return nullptr;
+      }
+      result = builder->CreateInsertElement(result, shuffled, i);
+    }
+    return result;
+  }
+
+  llvm::Value *emit_cuda_shuffle(llvm::Value *value, DataType dt, llvm::Value *index) {
+    return emit_cuda_shuffle_impl(value, dt, index, 0);
+  }
+
   llvm::Value *emit_cuda_shuffle_down(llvm::Value *value, DataType dt, llvm::Value *offset) {
-    if (dt->is_primitive(PrimitiveTypeID::i32) || dt->is_primitive(PrimitiveTypeID::u32))
-      return call("cuda_shuffle_down_i32", offset, value);
-    if (dt->is_primitive(PrimitiveTypeID::f32))
-      return call("cuda_shuffle_down_f32", offset, value);
-    if (dt->is_primitive(PrimitiveTypeID::f64))
-      return call("cuda_shuffle_down_f64", offset, value);
-    if (dt->is_primitive(PrimitiveTypeID::i64) || dt->is_primitive(PrimitiveTypeID::u64))
-      return call("cuda_shuffle_down_i64", offset, value);
-    QD_ERROR("subgroup shuffle_down: unsupported type {}", data_type_name(dt));
-    return nullptr;
+    return emit_cuda_shuffle_impl(value, dt, offset, 1);
   }
 
   llvm::Value *emit_cuda_shuffle_up(llvm::Value *value, DataType dt, llvm::Value *offset) {
-    if (dt->is_primitive(PrimitiveTypeID::i32) || dt->is_primitive(PrimitiveTypeID::u32))
-      return call("cuda_shuffle_up_i32", offset, value);
-    if (dt->is_primitive(PrimitiveTypeID::f32))
-      return call("cuda_shuffle_up_f32", offset, value);
-    if (dt->is_primitive(PrimitiveTypeID::f64))
-      return call("cuda_shuffle_up_f64", offset, value);
-    if (dt->is_primitive(PrimitiveTypeID::i64) || dt->is_primitive(PrimitiveTypeID::u64))
-      return call("cuda_shuffle_up_i64", offset, value);
-    QD_ERROR("subgroup shuffle_up: unsupported type {}", data_type_name(dt));
-    return nullptr;
+    return emit_cuda_shuffle_impl(value, dt, offset, 2);
   }
 
   std::tuple<llvm::Value *, llvm::Value *> get_spmd_info() override {

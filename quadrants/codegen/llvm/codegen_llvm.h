@@ -34,6 +34,10 @@ class FunctionCreationGuard {
 
 class TaskCodeGenLLVM : public IRVisitor, public LLVMModuleBuilder {
  public:
+  // R-DEF-6 家族(§83.5): 任意 LLVM 值 → i1 条件(A34 float-truthiness)。
+  llvm::Value *emit_truth_i1(llvm::Value *v);
+
+ public:
   const CompileConfig &compile_config;
   const Kernel *kernel;
   IRNode *ir;

@@ -822,13 +822,13 @@ void TaskCodeGenLLVM::visit(BinaryOpStmt *stmt) {
   } else if (op == BinaryOpType::mod) {
     llvm_val[stmt] = builder->CreateSRem(llvm_val[stmt->lhs], llvm_val[stmt->rhs]);
   } else if (op == BinaryOpType::logical_and) {
-    auto *lhs = builder->CreateIsNotNull(llvm_val[stmt->lhs]);
-    auto *rhs = builder->CreateIsNotNull(llvm_val[stmt->rhs]);
+    auto *lhs = emit_truth_i1(llvm_val[stmt->lhs]);
+    auto *rhs = emit_truth_i1(llvm_val[stmt->rhs]);
     llvm_val[stmt] = builder->CreateAnd(lhs, rhs);
     llvm_val[stmt] = builder->CreateZExtOrTrunc(llvm_val[stmt], tlctx->get_data_type(stmt->ret_type));
   } else if (op == BinaryOpType::logical_or) {
-    auto *lhs = builder->CreateIsNotNull(llvm_val[stmt->lhs]);
-    auto *rhs = builder->CreateIsNotNull(llvm_val[stmt->rhs]);
+    auto *lhs = emit_truth_i1(llvm_val[stmt->lhs]);
+    auto *rhs = emit_truth_i1(llvm_val[stmt->rhs]);
     llvm_val[stmt] = builder->CreateOr(lhs, rhs);
     llvm_val[stmt] = builder->CreateZExtOrTrunc(llvm_val[stmt], tlctx->get_data_type(stmt->ret_type));
   } else if (op == BinaryOpType::bit_and) {
@@ -1061,6 +1061,20 @@ void TaskCodeGenLLVM::visit(BinaryOpStmt *stmt) {
   }
 }
 
+// R-DEF-6 家族(2026-12-05, cuda-bringup; ledger §83.5): 任意 LLVM 值 → i1
+// 条件(A34 float-truthiness 语义 — 浮点 cond 走 FCmpUNE, 非 int-only ICmp)。
+llvm::Value *TaskCodeGenLLVM::emit_truth_i1(llvm::Value *v) {
+  if (v->getType()->isFloatingPointTy()) {
+    return builder->CreateFCmpUNE(v, llvm::ConstantFP::get(v->getType(), 0.0));
+  }
+  if (auto *fvt = llvm::dyn_cast<llvm::FixedVectorType>(v->getType())) {
+    if (fvt->getElementType()->isFloatingPointTy()) {
+      return builder->CreateFCmpUNE(v, llvm::ConstantFP::get(fvt, 0.0));
+    }
+  }
+  return builder->CreateIsNotNull(v);
+}
+
 void TaskCodeGenLLVM::visit(TernaryOpStmt *stmt) {
   QD_ASSERT(stmt->op_type == TernaryOpType::select);
   // V1 vector passthrough (A42-park fix, cont.): an exempt-class select
@@ -1090,8 +1104,16 @@ void TaskCodeGenLLVM::visit(TernaryOpStmt *stmt) {
     llvm::Value *cond = llvm_val[stmt->op1];
     if (!cond->getType()->isVectorTy() && !cond->getType()->isArrayTy()) {
       cond = builder->CreateVectorSplat(width, to_i1(cond));
-    } else if (stmt->op1->is<MatrixInitStmt>() && cond->getType()->isArrayTy()) {
-      const int lanes = (int)stmt->op1->as<MatrixInitStmt>()->values.size();
+    } else if (cond->getType()->isArrayTy()) {
+      // 六召工单修复(2026-12-05, cuda-bringup; ledger §83.5): generalize the
+      // array-cond reassembly to ANY array-typed cond. The original gate
+      // (op1 is MatrixInitStmt) aborted loudly when the cond array was
+      // produced by other means (local load / compare chain after later
+      // transforms) - the equality AD reverse kernel's lane-cond is exactly
+      // such an array (TestSkipEmptyEquality CUDA first-compile abort). The
+      // reassembly itself only depends on the LLVM array type, not on the
+      // producing statement, so the widening is semantics-preserving.
+      const int lanes = (int)cond->getType()->getArrayNumElements();
       auto *i1_vec_ty = llvm::FixedVectorType::get(llvm::Type::getInt1Ty(*llvm_context), width);
       llvm::Value *assembled = llvm::UndefValue::get(i1_vec_ty);
       for (int i = 0; i < std::min(lanes, (int)width); i++) {
@@ -1113,8 +1135,13 @@ void TaskCodeGenLLVM::visit(TernaryOpStmt *stmt) {
     llvm_val[stmt] = builder->CreateSelect(cond, llvm_val[stmt->op2], llvm_val[stmt->op3]);
     return;
   }
-  llvm_val[stmt] =
-      builder->CreateSelect(builder->CreateIsNotNull(llvm_val[stmt->op1]), llvm_val[stmt->op2], llvm_val[stmt->op3]);
+  // 六召工单修复(2026-12-05, cuda-bringup; ledger §83.5): float cond 不能走
+  // CreateIsNotNull(构造 ICmpInst 于浮点操作数 → LLVM AssertOK abort —
+  // equality AD 反向核 CUDA 首编静默 abort,T 线 TestSkipEmptyEquality 阻断)。
+  // 语义 = A34 float-truthiness(与 vec-exempt select 路径 to_i1 同款):
+  // FCmpUNE(cond, 0.0)。
+  llvm_val[stmt] = builder->CreateSelect(emit_truth_i1(llvm_val[stmt->op1]), llvm_val[stmt->op2],
+                                         llvm_val[stmt->op3]);
 }
 
 void TaskCodeGenLLVM::visit(IfStmt *if_stmt) {
@@ -1122,7 +1149,7 @@ void TaskCodeGenLLVM::visit(IfStmt *if_stmt) {
   llvm::BasicBlock *true_block = llvm::BasicBlock::Create(*llvm_context, "true_block", func);
   llvm::BasicBlock *false_block = llvm::BasicBlock::Create(*llvm_context, "false_block", func);
   llvm::BasicBlock *after_if = llvm::BasicBlock::Create(*llvm_context, "after_if", func);
-  llvm::Value *cond = builder->CreateIsNotNull(llvm_val[if_stmt->cond]);
+  llvm::Value *cond = emit_truth_i1(llvm_val[if_stmt->cond]);
   builder->CreateCondBr(cond, true_block, false_block);
   builder->SetInsertPoint(true_block);
   if (if_stmt->true_statements) {
@@ -1538,7 +1565,7 @@ void TaskCodeGenLLVM::visit(AssertStmt *stmt) {
   // avoid the subsequent out-of-bounds memory access. On GPU, asm("exit;") kills the thread directly when asserts
   // are enabled at runtime; otherwise the cold block falls through to the access, as before.
   bool use_ctx_variant = arch_is_cpu(current_arch());
-  auto *test = builder->CreateIsNotNull(llvm_val[stmt->cond]);
+  auto *test = emit_truth_i1(llvm_val[stmt->cond]);
 
   auto *assert_fail = llvm::BasicBlock::Create(*llvm_context, "assert_fail", func);
   auto *assert_cont = llvm::BasicBlock::Create(*llvm_context, "assert_cont", func);

@@ -342,3 +342,30 @@ pytest 3-test 组合 + QD_CHAIN_DBG=1。修复域: 引擎流语义/归约确定�
   - 回归门: MULTIGRAPH PASS / DRIFT-INJECTION PASS / F4 COLDSLOT PASS /
     K1 冒烟 ✓ / ctrl-vis 0.121/0.319 ✓ / FD 门 1.952e-03 ✓ / K2 门 2 passed ✓ /
     fresh-JIT ✓ / K4 双臂逐位 53408476 ✓。
+
+### §83.5 续段(2026-12-05, 六召工单, 会话预算内部分收口)
+
+- **复现加固**: _probe/k_eq_repro.py(weld_3d nw=2 一臂一次 tape.grad)确定性复现;
+  gdb 原生栈落点逐层定位(见下)。
+- **已修复层(在途, 本次提交)**:
+  - **层1 = subgroup shuffle 向量不支持**(响亮层): emit_cuda_shuffle_down@
+    921 "unsupported type [Tensor (3) f32]" → emit_cuda_shuffle_impl 逐分量
+    分解/重组(extractelement → 分量标量 shuffle → insertelement), 三族
+    (shuffle/down/up)统一。复验: 编译越过该层(repro 推进到下一层)。
+  - **层2 = 通用 select 的 float cond**: codegen_llvm.cpp:1125
+    CreateIsNotNull(浮点) → ICmpInst int-only 断言 abort → emit_truth_i1
+    (A34 float-truthiness, FCmpUNE)。
+  - **层2.5 = If/While/logical-and-or cond 同族**: 全部条件物化点统一走
+    emit_truth_i1(成员化, codegen_llvm.h 声明)。
+- **剩余层(gdb 栈留档 /tmp/qd_eq_gdb5.log)**: emit_truth_i1:1075 — cond =
+  **float 数组([N x f32] LLVM array)** 的真值判定。语义未定(逐 lane? 全 lane?
+  上游 scalarize 应已把数组 cond 组装成向量 — 该数组如何到达通用 truth 路径
+  需 A42/vec-exempt 机制 owner 判读)。**语义猜测定 = 引擎线不单方拍板**, 故
+  本层未修(错误语义 = 静默数值腐蚀, 比 abort 危险)。
+- **结论**: SkipEmptyEquality CUDA 绿 DoD 本会话未达(第三层数组 float cond
+  语义待裁); T 线 skip-with-reason 维持。已修复两层 + 诊断全链留档, 下窗口
+  接续: ①语义裁定后修 :1075 数组层; ②全回归门 + bptt 全量复验; ③移除
+  _skip_on_cuda_equality_ab skip 标记。
+- 终态 .so(md5 0a404eca, 含层1/2/2.5 修复 + 第三层仍在)已装 /tmp/venv_engine
+  — **equality 两件在当前 .so 上仍会 abort(下一层)**, T 线验证勿用本 .so 跑
+  equality 口径; 其余口径(R 线三宽度/回归门)不受影响(见 §83.1.7 续验)。
