@@ -1064,6 +1064,14 @@ void TaskCodeGenLLVM::visit(BinaryOpStmt *stmt) {
 // R-DEF-6 家族(2026-12-05, cuda-bringup; ledger §83.5): 任意 LLVM 值 → i1
 // 条件(A34 float-truthiness 语义 — 浮点 cond 走 FCmpUNE, 非 int-only ICmp)。
 llvm::Value *TaskCodeGenLLVM::emit_truth_i1(llvm::Value *v) {
+  // §83.5 层3 参照实证(2026-12-05): 数组 cond(含 float 数组)到达本点即打点
+  // (QD_TRUTH_DIAG=1)— 判定 CPU 参照路径是否构造该 cond。
+  if (v->getType()->isArrayTy() && std::getenv("QD_TRUTH_DIAG") != nullptr) {
+    auto *at = llvm::cast<llvm::ArrayType>(v->getType());
+    std::fprintf(stderr, "[truth-diag] array cond: elems=%llu elem_is_float=%d\n",
+                 static_cast<unsigned long long>(at->getNumElements()),
+                 at->getElementType()->isFloatingPointTy() ? 1 : 0);
+  }
   if (v->getType()->isFloatingPointTy()) {
     return builder->CreateFCmpUNE(v, llvm::ConstantFP::get(v->getType(), 0.0));
   }

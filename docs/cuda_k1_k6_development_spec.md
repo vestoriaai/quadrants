@@ -369,3 +369,18 @@ pytest 3-test 组合 + QD_CHAIN_DBG=1。修复域: 引擎流语义/归约确定�
 - 终态 .so(md5 0a404eca, 含层1/2/2.5 修复 + 第三层仍在)已装 /tmp/venv_engine
   — **equality 两件在当前 .so 上仍会 abort(下一层)**, T 线验证勿用本 .so 跑
   equality 口径; 其余口径(R 线三宽度/回归门)不受影响(见 §83.1.7 续验)。
+
+- **层3 裁定执行(协调人②, 2026-12-05)**: 参照实证 = **CPU 参照路径不构造
+  float 数组 cond**(_probe/k_eq_repro_cpu.py + emit_truth_i1 QD_TRUTH_DIAG
+  打点:CPU 全程 0 次 [truth-diag];且 CPU |g|=0 = T 线已验其 CPU 基线常态)。
+  按 (a):构造在参照路径不存在 = 语义无定义 → **CUDA 保持响亮 abort = 语义
+  一致, 层3无需修**。SkipEmpty skip 维持; TODO 挂账条目(交协调人入 mujoqo
+  TODO): "equality AD 反向核 float 数组 cond 的真值语义未定义(CUDA 响亮
+  abort/CPU 构造不存在), 等 A42 vec-exempt owner 定义后再启用; 旋钮
+  QD_SKIP_CUDA_EQUALITY_SKIP=0 旁路照旧"。
+- **层1/2/2.5 修复保留判定**: vec3 shuffle 分解与 float/i1 条件物化 = 一般
+  正确性修复(此前一律 abort 的构造现可编译运行), 与 CPU 参照无冲突(CPU
+  不构造这些形态; CUDA 侧此前 abort 的核现可编译 = 严格增能力)。
+- 终态 .so(md5 0a404eca + truth-diag 打点)已装 /tmp/venv_engine; equality
+  口径仍会 abort(按 (a) 语义一致, skip 维持); 其余口径(R 线三宽度/回归门)
+  不受影响。
