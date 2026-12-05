@@ -427,3 +427,18 @@ pytest 3-test 组合 + QD_CHAIN_DBG=1。修复域: 引擎流语义/归约确定�
   桥接层缺陷**(桥接层 = 编译/LTO 链接/加载/发射管线, 全部已证通)。
   D-B1 真实数据测速的可靠路径 = mujoco_warp 自身 benchmark(M5 已有 0.1299 锚)
   或待 warp 侧 BS=35 奇数尺寸行为澄清后复测。
+
+- **§83.1.9 续(七召深挖, 生产链接路径直调)**: 改用 warp 生产同码路径 —
+  core.wp_cuda_compile_program(NVRTC wrapper C 源 + nvJitLink 合链
+  [solver.lto LTOIR + universal fatbin])。结果: 合链"成功"但 cuModuleLoadData
+  = INVALID_HANDLE(GetFunction 400)—— 链后 cubin 无内核入口(ELF 无 .text
+  FUNC; 仅 cusolverdx 内部符号)。多组合实测: [wrapper LTOIR + solver LTOIR +
+  fatbin-as-LTOIR/FATBIN] 各形态均失败(ERROR_PTX_COMPILE 空日志 / 209 /
+  INVALID_HANDLE)。**根因定位**: mathdx 0.4.2 universal fatbin 的 NVVM 为
+  压缩+混淆态(toolkit 13.5 产物, cuobjdump 无法反混淆 entry), nvJitLink
+  合链不产出可发射入口 — **mathdx 0.4.2 wheel 内嵌形态不支持第三方独立
+  合链消费**。可行路径 = (c) 装 NVIDIA libmathdx SDK(头 + libmathdx_device.a,
+  NVIDIA dev site ~0.5 天), wrapper NVRTC 用真头文件 + 链 libmathdx_device
+  → 生产等价; 或等 warp 暴露其已链接模块的 API。
+- 工件: _probe/k_mathdx_bridge.py(全诊断链: compile API ✓/nvJitLink 各输入
+  组合 ✓/加载与符号探测 ✓, 真实 humanoid M 数据接口就绪)。
