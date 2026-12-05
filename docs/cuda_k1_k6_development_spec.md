@@ -442,3 +442,9 @@ pytest 3-test 组合 + QD_CHAIN_DBG=1。修复域: 引擎流语义/归约确定�
   → 生产等价; 或等 warp 暴露其已链接模块的 API。
 - 工件: _probe/k_mathdx_bridge.py(全诊断链: compile API ✓/nvJitLink 各输入
   组合 ✓/加载与符号探测 ✓, 真实 humanoid M 数据接口就绪)。
+
+- **BS=48 补充(同日二)**: mathdx compile@48 ✓ 但 wrapper+solver-lto 合链 =
+  ERROR_PTX_COMPILE 复现(独立于 BS=35)。可能 = 48 宽 LTOIR 内部 PTX 需
+  universal fatbin 作附加输入解析 cusolverdx 内部符号 — 下一窗口首试
+  4-input 合链 [wrapper LTOIR + solver LTOIR + fatbin FATBIN] @ BS=48。
+  终态 .so md5 54be39de(与 equality 修复态一致)已装 /tmp/venv_engine。
