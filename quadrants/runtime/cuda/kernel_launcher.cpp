@@ -785,6 +785,35 @@ void KernelLauncher::launch_llvm_kernel(Handle handle, LaunchContextBuilder &ctx
       launcher_ctx.arg_shadow_valid && launcher_ctx.arg_shadow != nullptr &&
       launcher_ctx.arg_shadow_cap >= ctx.arg_buffer_size &&
       std::memcmp(launcher_ctx.arg_shadow, ctx.get_context().arg_buffer, ctx.arg_buffer_size) == 0;
+  // 九召(G 线 ① arg-staging 税): env 门控诊断 — 每次捕获期发射记录路径判定
+  // (FAST=字节门跳过 / PRIV=补28私有 / COLD=F4 冷槽), 非 FAST 时打印与 shadow
+  // 的首差异字节偏移(定位时变字段)。仅 stderr, 生产零开销(getenv 一次缓存)。
+  {
+    static const int argstage_dbg = std::getenv("QD_ARGSTAGE_DEBUG") != nullptr ? 1 : 0;
+    if (argstage_dbg && capture_guard && !offloaded_tasks.empty()) {
+      const char *path = capture_arg_fast ? "FAST" : "SLOW";
+      std::fprintf(stderr, "[argstage] task=%s size=%zu path=%s",
+                   offloaded_tasks.empty() ? "<none>" : offloaded_tasks[0].name.c_str(),
+                   (std::size_t)ctx.arg_buffer_size, path);
+      if (!capture_arg_fast && launcher_ctx.arg_shadow_valid && launcher_ctx.arg_shadow != nullptr &&
+          launcher_ctx.arg_shadow_cap >= ctx.arg_buffer_size) {
+        for (std::size_t i = 0; i < ctx.arg_buffer_size; ++i) {
+          if (launcher_ctx.arg_shadow[i] != ctx.get_context().arg_buffer[i]) {
+            std::uint64_t cur = 0, shad = 0;
+            std::memcpy(&cur, ctx.get_context().arg_buffer + i, std::min<std::size_t>(8, ctx.arg_buffer_size - i));
+            std::memcpy(&shad, launcher_ctx.arg_shadow + i, std::min<std::size_t>(8, ctx.arg_buffer_size - i));
+            std::fprintf(stderr, " first_diff@%zu (shadow=%#lx cur=%#lx)", i, (unsigned long)shad,
+                         (unsigned long)cur);
+            break;
+          }
+        }
+      } else if (!capture_arg_fast) {
+        std::fprintf(stderr, " no-shadow (valid=%d dev=%d)", (int)launcher_ctx.arg_shadow_valid,
+                     (int)(launcher_ctx.arg_buffer_dev_ptr != nullptr));
+      }
+      std::fprintf(stderr, "\n");
+    }
+  }
   char *host_arg_staging = nullptr;  // pinned host copy of ctx args (may be null ⇒ copy from ctx directly)
   char *host_arg_buffer_saved = nullptr;
   // CPU-10 补充 28: per-launch PRIVATE args (see Program::capture_private_args).
