@@ -384,3 +384,37 @@ pytest 3-test 组合 + QD_CHAIN_DBG=1。修复域: 引擎流语义/归约确定�
 - 终态 .so(md5 0a404eca + truth-diag 打点)已装 /tmp/venv_engine; equality
   口径仍会 abort(按 (a) 语义一致, skip 维持); 其余口径(R 线三宽度/回归门)
   不受影响。
+
+## §84.1 D-B0/D-B1 工单草稿(2026-12-05, 六召二期): mathdx 定位 ✓ / C-API 直调桥通 ✓ / wrapper JIT 尾段 = 明确剩余项
+
+- **D-B0 完成**:
+  - 产物定位: libmathdx **0.4.2 静态链接进 warp core 扩展**(`warp.get_libmathdx_version()`
+    = (0,4,2) 实测; wheel 内无独立 SDK 物料 — native/mathdx.cpp 桥 + warp.so 内嵌
+    设备库即全部); LICENSE = NVIDIA Math SDK(ware wheel 重分发先例 ✓, 本桥为
+    **进程内 dlopen/ctypes 直调**, 不二次分发 = 许可面更窄)。
+  - **构建注入修订(比任务书假设轻)**: 无需 build.py/cmake 注入 — warp 编译扩展
+    暴露 `wp_cuda_compile_solver(fatbin_out, lto_out, symbol, ndirs, dirs,
+    mathdx_dir, arch, M,N,K, function, side, diag, precision, arrA, arrB, fill,
+    threads)` C API(ctypes 已绑定于 warp._src.context), include dirs 传 0/None
+    = 头已内嵌。quadrants 构建注入 = 后续集成期才需要(桥原型阶段免)。
+- **D-B1 进展**(_probe/k_mathdx_bridge.py):
+  - compile_solver 直调 ✓: potrf+potrs BS=35(arch 86, function 2/3, fill upper,
+    f32, colmajor, 128 线程)编译成功产 fatbin+ltoir(warp 符号
+    potrf_35_35_1_86_128_0_0_5_x_x_0 族)。
+  - **LTO 链接 ✓**: nvJitLink(cuda-python nvjitlink, -dlto -arch=sm_86 + add_data
+    LTOIR)→ cubin 5504/5416B;裸载 "_fatbin.lto" = ERROR 209(纯 LTO 不可直载)。
+  - **明确剩余项(wrapper kernel JIT 尾段)**: 链后 cubin 无独立内核入口
+    (ELF 无 .text FUNC; cuSolverDx LTO = 设备库)。须 wrapper CUDA 源:
+    `extern "C" __global__ void entry(float* A, float* B) { cusolverdx::solver<
+    ...>::execute(A, B); }` — NVRTC 编译(需 mathdx include dir — warp 运行时
+    同源; include dir 物料定位 = 下窗口首步)+ nvJitLink 与 solver LTO 合链 →
+    cuModuleLoadData → 发射。此为 M6 "JIT 尾段合链深水区" 的最小化形态。
+- **分阶段计划(剩余工程量)**:
+  ①wrapper 源 + NVRTC/mathdx include 物料定位(~0.5 天);②wrapper+LTO 合链 +
+  首跑(~0.5 天);③真实 humanoid M SPD 块(BS=35/48, nw=4096)逐块测速 + f64
+  包络(~0.5 天);④quad 构建注入门控(集成期, ~1 天);⑤全量 tile-op lowering
+  (深水区, 独立工单)。本会话已证: 编译 API/链接管线/符号族全通 — 剩余 =
+  wrapper 尾段一个部件。
+- 原型件: _probe/k_mathdx_bridge.py(ctypes 直调 + nvJitLink 链接管线, 运行
+  需 /tmp/qd_humanoid_M.npy=humanoid M27 实测数据, 提取脚本 /tmp/qd_extract_M.py
+  迁入 _probe 后续)。
