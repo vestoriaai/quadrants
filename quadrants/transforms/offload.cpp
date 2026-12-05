@@ -330,7 +330,23 @@ class Offloader {
       }
     }
     assemble_serial_statements();
-    return offloaded_ranges;
+      {
+    static const bool dump_offload = std::getenv("QD_DUMP_OFFLOAD") != nullptr;
+    if (dump_offload) {
+      const Kernel *dbg_kernel = dynamic_cast<Kernel *>(root_block->parent_callable());
+      std::fprintf(stderr, "[offload] kernel=%s\n",
+                   dbg_kernel ? dbg_kernel->name.c_str() : "<anon>");
+      int _i = 0;
+      for (auto &it : root_block->statements) {
+        auto *s = it->cast<OffloadedStmt>();
+        if (s == nullptr) continue;
+        std::fprintf(stderr, "  [offload] task %d: type=%s stmts=%zu grid=%u block=%u\n", _i,
+                     s->task_name().c_str(), s->body->statements.size(), s->grid_dim, s->block_dim);
+        ++_i;
+      }
+    }
+  }
+return offloaded_ranges;
   }
 
  private:
