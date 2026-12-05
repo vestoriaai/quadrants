@@ -516,3 +516,39 @@ pytest 3-test 组合 + QD_CHAIN_DBG=1。修复域: 引擎流语义/归约确定�
     依赖(C API 内部即 mathdx 代码生成)。
   - 附注: 八召环境重建后 venv_engine 内 warp = 1.19(supermimic 系, 服务 mujoco_warp 4.0.1, 勿动);
     mathdx 探针运行基线 = 七召的 1.21-dev 系(cd76edc 数字以该基线为准)。
+
+## §86 九召(go2→1× 杠杆): ① arg-staging 税前提翻案(字节门已生效, 实测 17µs 非 58µs) + ② serial+range 双发射纯死代码擦除(已实施) — go2 +0.7-0.8%, ≥0.98 未达如实收口 (2026-12-06)
+
+- **① arg-staging(G 线前提翻案)**: QD_ARGSTAGE_DEBUG 捕获路径探针(kernel_launcher.cpp,
+  env 门控)在 go2 双点(nw=64/4096)实测: 75 次捕获发射 = **67 FAST(48928fd 字节门跳过)
+  + 8 SLOW**。SLOW 首 diff 全部为设备指针值(0x302xxxx 族, mjlab 侧数组每步轮换 →
+  shadow 与当前字节真差 → 上传语义必需, 非门漏)。设备级 replay 事件 census(torch
+  profiler 口径): arg H2D **8 节点/步(~12µs busy)+ 4B HtoD 6/步(~2µs)+ memset
+  2/步(~1µs) ≈ 15-17µs/step** — §83.12 的"75×328B/37.2µs + 10×memset/21.2µs =
+  58.4µs"前提在现引擎代不成立(census 引擎代早于字节门生效形态/聚合口径存疑)。
+  批量上传空间不存在(节点目的地各异/依赖点各异); 剩余减半 = qd/mjlab 侧数组指针
+  稳定化(跨域注记)。**判负如实收口: 发射税可回收池 ≈ 6µs(非 58µs), 引擎侧已到
+  字节门最优形态。**
+- **② serial+range 双发射(QD_SERIAL_ERASE, 已实施)**: IR census(QD_DUMP_IR after_
+  offload + QD_DUMP_OFFLOAD 任务表): update_constraint_efc task0=serial(82 stmts,
+  grid 1×1)= 标量化器提升的标量前声明 — 全部 Const/Alloca/LocalStore(本任务
+  alloca)/ArgLoad/BinaryOp 白名单形态, 循环界在 range 任务内 argload+mul 逐字
+  重算 → **纯死串行任务**(无全局副作用无跨任务数据流) = 每步一次整 kernel 发射
+  纯开销。实施 = compile_to_offloads 后擦除 pass(保守白名单 + 顶层 level_id==-1
+  限定 + QD_SERIAL_ERASE=0 kill-switch); 实测 go2 双 serial(efc/init_qfrc)擦除,
+  双发射→单发射; **kill-switch A/B humanoid bitwise 同**(qacc 11.119643211 两臂
+  逐位同)。
+- **go2 ABAB ×2(census 协议, /tmp/mujoqo_m6@59a02c3 + mmjlab venv + 现引擎)**:
+  OFF ×2 = 6,045,842/6,044,228 steps/s, checksum **-45084.5390625(与 G 线 OFF ×4
+  逐位同)**; ON ×2 = 6,119,329/6,113,188, checksum -45084.5(与 G 线 ON ×4 逐位同)
+  — 决策面跨代逐位保持。qd 臂速度 vs G 线在案 OFF 均值 6.008M/ON 均值 6.073M =
+  **OFF +0.62% / ON +0.73%**(≈ 擦除 2 发射的 µs 账)。mjwarp 臂未重跑(重启后
+  mjwarp harness 未建), 按 G 线在案常数(6,333,282/6,300,144)折算: OFF
+  0.9476→**0.9543**(+0.007), ON 0.9573→**0.9652**(+0.008)。**≥0.98 未达 → 如实
+  收口**(① 的 58µs 池不存在; ② 交付 ~8µs; 剩余差距 = 时变指针真上传(~12µs,
+  qd/mjlab 侧数组稳定化才可减)+ determinism-form 轴(G 线 ③)+ mjwarp 侧差异)。
+- 附注: humanoid smoke checksum 相比 D6 会话(5728.179/overflow4096)现值
+  (11.119/overflow0)系 venv 代差(mmjlab venv mujoco/warp 栈 ≠ /tmp/venv_engine
+  栈), 非 serial-erase 效应(kill-switch A/B bitwise 同已证)。qdcache 已清并
+  重建(G 线代缓存 .bak-9jiu 保留)。
+- Commits: afb1dcc(① 诊断)+ 345128b(② 擦除 pass + QD_DUMP_OFFLOAD 诊断)。
