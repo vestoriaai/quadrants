@@ -448,3 +448,14 @@ pytest 3-test 组合 + QD_CHAIN_DBG=1。修复域: 引擎流语义/归约确定�
   universal fatbin 作附加输入解析 cusolverdx 内部符号 — 下一窗口首试
   4-input 合链 [wrapper LTOIR + solver LTOIR + fatbin FATBIN] @ BS=48。
   终态 .so md5 54be39de(与 equality 修复态一致)已装 /tmp/venv_engine。
+
+- **§84.1 续(批量桥原型)**: _probe/k_mathdx_batched.py — nvJitLink 合链成功
+  (68776B cubin, 单发射 nw=4096 全块), 计时 0.22-0.23ms/launch(与 coop_rl
+  0.226 同量级, 快于 M5 无对照), 但**抽块数值 = NaN**(blk0 resid=nan)。
+  根因: universal fatbin 的 NVVM(压缩+混淆, toolkit 13.5 产物)经第三方
+  nvJitLink 合链后内核体不完整 — mathdx 0.4.2 wheel 内嵌形态不支持第三方
+  消费的合链(与 R-DEF-5/§83.1.9 发现一致)。**需要 libmathdx SDK 原包头**
+  才能产出正确 cubin — SDK 获取 = 下窗口(py 渠道下载超时 30s, 加大
+  UV_HTTP_TIMEOUT=600 后仍在下载中, 499MB 大包)。
+  **结算**: mathdx 判据 = 负收口(SDK 不可得前, 集成不推进); D-B1 桥原型
+  管线三层(编译直调/合链/加载发射)+ 符号矩阵系统扫描已证通。
