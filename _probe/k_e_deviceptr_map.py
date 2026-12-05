@@ -53,10 +53,14 @@ with qd_.ad.Tape(loss=case.L) as tape:
     case.loss_terminal(case.d.qvel, case.tgt, case.L)
     print(f"[in-tape] cycle_forward={ok}", flush=True)
     br = _bridge._SESSIONS.get((id(case.m), id(case.d)))
-    if br and br._dry_euler:
-        print("  [in-tape] DRY euler twins:", flush=True)
-        for k, v in br._dry_euler.items():
-            _stat(f"euler.{k}", v)
+    if br and getattr(br, "_dry_eulers", None):
+        # T-instance 协议(L1): _dry_eulers = [euler 五件套 dict × T]
+        for k_step, e_dict in enumerate(br._dry_eulers):
+            if not e_dict:
+                continue
+            print(f"  [in-tape] DRY euler twins[step {k_step}]:", flush=True)
+            for k, v in e_dict.items():
+                _stat(f"euler{T and '.' or ''}{k}[{k_step}]", v)
         qacc_scr = None
         for k, entry in getattr(case.d, "_qd_scratch", {}).items():
             if "euler_qacc" in k:
