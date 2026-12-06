@@ -396,7 +396,7 @@ bad = np.where(~np.isfinite(x_chk).all(axis=1))[0]
 print(f"[census] bad blocks: {len(bad)} first10={bad[:10]}", flush=True)
 assert len(bad) == 0, "non-finite solutions"
 y64 = y_all.astype(np.float64)
-for b in (0, 1, 100, 1000, NW // 2, NW - 1):
+for b in sorted({0, 1, 100, 1000, NW // 2, NW - 1} & set(range(NW))):
   x = x_chk[b]
   r = np.linalg.norm(Mref @ x - y64[b]) / np.linalg.norm(y64[b])
   print(f"  fresh blk[{b:4d}] resid={r:.3e}", flush=True)
