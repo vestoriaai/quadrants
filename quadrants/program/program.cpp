@@ -2,6 +2,7 @@
 
 #include <iostream>
 #include <cstdio>
+#include <utility>
 #include "program.h"
 
 #include <mutex>
@@ -693,11 +694,26 @@ void Program::step_capture_poison(const std::string &reason) {
   }
 }
 
+namespace {
+// cuStreamBeginCaptureToGraph 的 CUgraphEdgeData(CUDA 13 头布局: 3 x u8 + 5
+// 保留字节)。零初始化 = CU_GRAPH_DEPENDENCY_TYPE_DEFAULT = 两节点标准全
+// 序列化 + 内存可见性 — nested_end 恢复整步捕获时 WHILE→post 依赖边的语义。
+struct GraphEdgeData {
+  unsigned char from_port{0};
+  unsigned char to_port{0};
+  unsigned char type{0};
+  unsigned char reserved[5] = {0, 0, 0, 0, 0};
+};
+static_assert(sizeof(GraphEdgeData) == 8, "CUgraphEdgeData layout");
+}  // namespace
+
 bool Program::step_capture_begin() {
 #ifdef QD_WITH_CUDA
   if (compile_config_.arch != Arch::cuda) {
     return false;
   }
+  // 新窗口不含 nested WHILE(除非本窗口内再次走 step_while_nested_end)
+  step_while_nested_captured_ = false;
   if (program_capture_depth() > 0) {
     step_capture_poison("nested step_capture_begin");
     return false;
@@ -737,6 +753,9 @@ int64 Program::step_capture_end() {
 #ifdef QD_WITH_CUDA
   QD_ASSERT(step_capture_stream_ != nullptr);
   CUDAContext::get_instance().make_current();
+  // §102 层1: nested-while(整步单图)窗口由本调用关闭 → 物化后引擎侧发射一次
+  // 完成该步(消费后即复位; 任何失败路径同样不保留, 避免污染后续普通窗口)。
+  const bool whole_window = std::exchange(step_while_nested_captured_, false);
   void *graph = nullptr;
   auto err = CUDADriver::get_instance().stream_end_capture.call(step_capture_stream_, &graph);
   // Restore stream state before any failure return: the post-window eager
@@ -762,6 +781,12 @@ int64 Program::step_capture_end() {
   step_graph_execs_.push_back(exec);
   step_graph_defs_.push_back(nullptr);
   step_graph_while_.push_back({});
+  if (whole_window) {
+    // 捕获 pass 从不执行捕获 ops — 与 3 段形态(pre/iter/post 显式
+    // step_graph_launch 序列)不同, whole 形态无调用方发射; 此处单次发射即
+    // 捕获调用的那一步(exactly-once: 捕获窗内 ops 未执行过)。
+    CUDADriver::get_instance().graph_launch(exec, CUDAContext::get_instance().get_stream());
+  }
   return static_cast<int64>(step_graph_execs_.size()) - 1;
 #else
   return -1;
@@ -772,6 +797,8 @@ int64 Program::step_capture_end_retained() {
 #ifdef QD_WITH_CUDA
   QD_ASSERT(step_capture_stream_ != nullptr);
   CUDAContext::get_instance().make_current();
+  // retained 关闭路径不属于 nested-whole 流程; 清除防跨窗口误发射
+  step_while_nested_captured_ = false;
   void *graph = nullptr;
   auto err = CUDADriver::get_instance().stream_end_capture.call(step_capture_stream_, &graph);
   // Restore stream state before any failure return: the post-window eager
@@ -807,6 +834,8 @@ int64 Program::step_capture_end_retained() {
 
 void Program::step_capture_abort() {
 #ifdef QD_WITH_CUDA
+  // 窗口作废: 若曾计划 nested-whole 自动发射, 一并取消(调用方全步 eager 重跑)
+  step_while_nested_captured_ = false;
   if (step_while_pending_.active) {
     // D6-R2: 异常路径(except → abort)丢弃 body 捕获 + 暂停中的 G_main, 释放
     // R2 资源; 其后通用 abort 逻辑关闭窗口簿记。
@@ -1357,12 +1386,14 @@ bool Program::step_while_nested_begin() {
     QD_WARN("step_while_nested_begin: BeginCaptureToGraph(body) failed");
     return false;
   }
-  // 复用 StepWhilePending: body 激活期 launcher 的 in-body 冻结/直读分支生效
+  // 复用 StepWhilePending: body 激活期 launcher 的 in-body 冻结/直读分支生效;
+  // n_cond 供 nested_end 恢复整步捕获时作上游依赖种子。
   step_while_pending_ = StepWhilePending{true, g_whole, body_graph, cond_handle,
                                          step_while_nested_.cond_dev,
                                          step_while_nested_.max_iterations,
                                          step_while_nested_.iters_dev,
-                                         step_while_nested_.dbg_dev};
+                                         step_while_nested_.dbg_dev,
+                                         n_cond};
   QD_TRACE("step_while_nested_begin: WHILE node embedded (body capture active)");
   return true;
 #else
@@ -1420,9 +1451,14 @@ void Program::step_while_nested_end() {
     step_while_nested_ = StepWhileNested{};
     return;
   }
-  // 恢复整步捕获: post ops 继续入 G_whole
+  // 恢复整步捕获: post ops 继续入 G_whole。必须以 WHILE 条件节点为上游种子
+  // (cuStreamBeginCaptureToGraph 的 dependencies 只描述捕获期首个节点的上游;
+  // 不传 = post 段成为无上游 root, 回放期与整个 solver 环并发 — §102 层2
+  // 结构性竞态)。零初始化 edge data = 标准全序列化 + 内存可见性。
+  GraphEdgeData resume_edge{};  // zero = CU_GRAPH_DEPENDENCY_TYPE_DEFAULT, full serialization
+  const void *resume_deps[1] = {step_while_pending_.cond_node};
   if (driver.stream_begin_capture_to_graph.call(step_capture_stream_, step_while_pending_.main_graph,
-                                                nullptr, nullptr, 0,
+                                                resume_deps, &resume_edge, 1,
                                                 CU_STREAM_CAPTURE_MODE_RELAXED) != CUDA_SUCCESS) {
     QD_WARN("step_while_nested_end: resume BeginCaptureToGraph(G_whole) failed");
     capture_end();
@@ -1434,11 +1470,13 @@ void Program::step_while_nested_end() {
     step_while_nested_ = StepWhileNested{};
     return;
   }
+  // 整步单图窗口将由此后的 step_capture_end 物化并自动发射一次(§102 层1)
+  step_while_nested_captured_ = true;
   // iters/dbg 的生命周期移交 finalize(step_graph_while_ 条目, graph=null 不重复析构)
   step_graph_while_.push_back({nullptr, step_while_pending_.iters_dev, step_while_pending_.dbg_dev});
   step_while_pending_ = {};
   step_while_nested_ = StepWhileNested{};
-  QD_TRACE("step_while_nested_end: body complete, whole-step capture resumed");
+  QD_TRACE("step_while_nested_end: body complete, whole-step capture resumed (dep=WHILE node seeded)");
 #endif
 }
 

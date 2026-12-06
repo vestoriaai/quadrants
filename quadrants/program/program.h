@@ -611,6 +611,11 @@ class QD_DLL_EXPORT Program {
     int32_t max_iterations{0};
     void *iters_dev{nullptr};
     void *dbg_dev{nullptr};
+    // §92 整步单图: G_main 中显式加入的条件节点。nested_end 恢复整步捕获时
+    // 必须以它为上游种子(cuStreamBeginCaptureToGraph 的 dependencies 参数
+    // 只描述"捕获期首个节点的上游", 不传 = post 段与 WHILE 并发 — 图拓扑
+    // 缺 while→post 边, 回放期 post 段与 solver 环竞态)。
+    void *cond_node{nullptr};
   };
   static StepWhilePending step_while_pending_;
   // §92 整步单图: 嵌套 WHILE 的窗口间状态(alloc 在整步开窗前; g_whole 暂停/
@@ -623,6 +628,12 @@ class QD_DLL_EXPORT Program {
     int32_t max_iterations{0};
   };
   StepWhileNested step_while_nested_{};
+  // §102 层1: 当前 step_capture_end 关闭的窗口若含 nested WHILE(整步单图),
+  // 物化后须由引擎侧发射一次完成该步 — python 侧 whole 形态无 3 段形态的
+  // pre/iter/post 显式发射序列, 捕获调用否则静默丢步(步序列整体后移,
+  // solver_niter 呈跨步陈旧值)。nested_end 成功恢复后置位; step_capture_end
+  // 消费(单次自动发射)后与 step_capture_begin/abort 复位。
+  bool step_while_nested_captured_{false};
   // R2 freeze 上传专用 side stream(非 legacy, 非 capturing — 同步上传在
   // 捕获激活期从 legacy 流发起会触发 legacy 隐式同步语义 → 驱动段错误实测;
   // side stream + 同步等待 = 构建期立即执行且不与捕获交互)。
