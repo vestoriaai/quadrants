@@ -518,6 +518,11 @@ class QD_DLL_EXPORT Program {
   // exactly-once. Poison discipline identical to the step-capture window.
   bool step_while_capture_begin(void *cond_array_dev, int32_t max_iterations);
   int64 step_while_capture_end();
+  // §92 整步单图(E-F5): 嵌套 WHILE —— 在已开启的整步 capture 窗口内插入
+  // device 条件迭代节点(pre → WHILE(iter body) → post = 单图单发射)。
+  bool step_while_nested_alloc(void *cond_array_dev, int32_t max_iterations);
+  bool step_while_nested_begin();
+  void step_while_nested_end();
   // Like step_capture_end, but additionally retains the materialized cuGraph
   // so step_graph_wrap_while can inject it as a child graph node. The handle
   // is launchable as usual (step_graph_launch). Must be paired with
@@ -608,6 +613,16 @@ class QD_DLL_EXPORT Program {
     void *dbg_dev{nullptr};
   };
   static StepWhilePending step_while_pending_;
+  // §92 整步单图: 嵌套 WHILE 的窗口间状态(alloc 在整步开窗前; g_whole 暂停/
+  // 恢复引用由 nested begin/end 维护, iters/dbg 在 finalize 释放)。
+  struct StepWhileNested {
+    bool alloc_done{false};
+    void *iters_dev{nullptr};
+    void *dbg_dev{nullptr};
+    void *cond_dev{nullptr};
+    int32_t max_iterations{0};
+  };
+  StepWhileNested step_while_nested_{};
   // R2 freeze 上传专用 side stream(非 legacy, 非 capturing — 同步上传在
   // 捕获激活期从 legacy 流发起会触发 legacy 隐式同步语义 → 驱动段错误实测;
   // side stream + 同步等待 = 构建期立即执行且不与捕获交互)。

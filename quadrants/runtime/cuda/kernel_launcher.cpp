@@ -829,23 +829,29 @@ void KernelLauncher::launch_llvm_kernel(Handle handle, LaunchContextBuilder &ctx
   // (非 async, 不进图; 构建期立即执行一次)+ shadow 刷新 + kernel 节点直读
   // scratch。同步上传即已执行(非延迟节点)→ shadow 刷新与 R-DEF-3 纪律一致。
   if (ctx.arg_buffer_size > 0 && capture_guard && !capture_arg_fast &&
-      launcher_ctx.arg_buffer_dev_ptr != nullptr &&
-      ctx.arg_buffer_size <= launcher_ctx.arg_buffer_capacity &&
       Program::step_while_body_capture()) {
-    // R2 body freeze: 同步上传(H2D 不进图 — 条件体拒绝 memcpy 节点)。shadow
-    // 容量不足时仅上传不刷 shadow(cold 语义保留, shadow 由后续 eager 补齐)。
-    void *freeze_stream = Program::freeze_upload_stream();
-    CUDADriver::get_instance().memcpy_host_to_device_async.call(launcher_ctx.arg_buffer_dev_ptr,
-                                                                ctx.get_context().arg_buffer,
-                                                                ctx.arg_buffer_size, freeze_stream);
-    CUDADriver::get_instance().stream_synchronize.call(freeze_stream);
-    if (launcher_ctx.arg_shadow != nullptr && launcher_ctx.arg_shadow_cap >= ctx.arg_buffer_size) {
-      std::memcpy(launcher_ctx.arg_shadow, ctx.get_context().arg_buffer, ctx.arg_buffer_size);
-      launcher_ctx.arg_shadow_valid = true;
+    // §92 R2-body 私有 arena 缓冲: SLOW 发射不共享 per-handle scratch(同 handle
+    // 多发射互踩 — shared-scratch freeze 在回放期被后续发射的冻结字节覆写),
+    // 也不入 memcpy 节点(条件体拒绝)。capture-arena 私有 device 缓冲(图生命
+    // 周期地址稳定) + freeze 流同步 H2D(构建期一次, 非节点), kernel 直读。
+    // 每 capture 世代一份; 回放读冻结字节。launcher_ctx 不写回(cold 语义保留)。
+    void *priv_dev = CUDADriver::get_instance().capture_arena_alloc(ctx.arg_buffer_size);
+    if (priv_dev == nullptr) {
+      Program::step_capture_poison(
+          fmt::format("while-body private arena short (need={})", ctx.arg_buffer_size));
+    } else {
+      void *freeze_stream = Program::freeze_upload_stream();
+      CUDADriver::get_instance().memcpy_host_to_device_async.call(priv_dev,
+                                                                  ctx.get_context().arg_buffer,
+                                                                  ctx.arg_buffer_size, freeze_stream);
+      CUDADriver::get_instance().stream_synchronize.call(freeze_stream);
+      // R-DEF-3 纪律: 私有缓冲不写共享 scratch → 不刷 shadow(shadow 恒跟踪
+      // 共享 scratch 内容; 每次 capture 对 SLOW 发射重新走私有路径, 回放读
+      // 本世代冻结字节)。
+      device_arg_buffer = static_cast<char *>(priv_dev);
+      host_arg_buffer_saved = ctx.get_context().arg_buffer;
+      ctx.get_context().arg_buffer = device_arg_buffer;
     }
-    device_arg_buffer = static_cast<char *>(launcher_ctx.arg_buffer_dev_ptr);
-    host_arg_buffer_saved = ctx.get_context().arg_buffer;
-    ctx.get_context().arg_buffer = device_arg_buffer;
   }
   char *private_pinned = nullptr;
   if (ctx.arg_buffer_size > 0 && capture_guard && capture_arg_fast && Program::capture_private_args()) {
