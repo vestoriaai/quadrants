@@ -586,6 +586,14 @@ void export_lang(nb::module_ &m) {
       .def("set_default_cuda_stream", [](Program *p, uint64 h) { p->set_default_cuda_stream(h); })
       .def("reset_current_cuda_stream", [](Program *p) { p->reset_current_cuda_stream(); })
       .def("capture_active", &Program::capture_active)
+      // E-F0 (mathdx bridge, spec §2.4): the engine's launch stream — external
+      // driver-API launches must target it to be captured into step graphs.
+      // Same resolution the internal launcher uses (program.cpp launch_kernel).
+      .def("get_current_cuda_stream",
+           [](Program * /*p*/) {
+             return reinterpret_cast<uint64>(
+                 quadrants::lang::CUDAContext::get_instance().get_stream());
+           })
       .def("capture_end", &Program::capture_end)
       // CPU-10 补充 27: whole-step graph capture (segment capture + replay).
       // step_capture_begin/end bracket a recorded launch segment; end
