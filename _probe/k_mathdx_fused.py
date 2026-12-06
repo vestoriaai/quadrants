@@ -51,6 +51,9 @@ XMLS = {
     "g1": "/home/qwe/src/test_mj/repos/simtest/mmjlab/src/mjlab/asset_zoo/robots/unitree_g1/xmls/g1.xml",
     "humanoid": ("/home/qwe/src/test_mj/repos/simtest/mmjlab/.venv/lib/python3.13/"
                  "site-packages/mujoco_warp/test_data/humanoid/humanoid.xml"),
+    # A 线定型数据面(M27 dense SPD pad→BS, §0.3 锚表口径): resid 门 2.07e-7 的
+    # 严格同数据复验(真实 CSR 结构另见 g1 臂)
+    "m27": "/tmp/qd_humanoid_M.npy",
 }
 
 wp.init()
@@ -62,30 +65,52 @@ cudrv.cuCtxSetCurrent(dev_ctx)
 print(f"[discovery] mathdx_enabled={bool(core.wp_is_mathdx_enabled())} "
       f"arch={dev.arch}->sm_{arch86} warp={wp.__version__}", flush=True)
 
-# ---- 第 0.5 步: 真实结构提取(mujoco -> CSR M 行 + 全积 elemid) ----
+# ---- 第 0.5 步: 结构提取(mujoco 真实 CSR 或 A 线 M27 dense 口径) ----
 import mujoco
 
-mjm = mujoco.MjModel.from_xml_path(XMLS[MODEL])
-data = mujoco.MjData(mjm)
-mujoco.mj_forward(mjm, data)
-nv = int(mjm.nv)
-M64 = np.zeros((nv, nv))
-mujoco.mj_fullM(mjm, data, M64)
+if MODEL == "m27":
+  # A 线定型配方逐项同(k_mathdx_batched.py:41-45): M27 + pad 对角 1.0 +
+  # 0.5*eye 正则; dense 全积 elemid 恒等映射(M 行 = 行主 35×35)
+  M27 = np.load(XMLS[MODEL]).astype(np.float64)
+  nv_real = M27.shape[0]
+  Mblk = np.zeros((BS, BS))
+  Mblk[:nv_real, :nv_real] = M27
+  Mblk[nv_real:, nv_real:] = np.eye(BS - nv_real) * 1.0
+  Mblk = 0.5 * (Mblk + Mblk.T) + np.eye(BS) * 0.5
+  M64 = Mblk
+  nv_real = BS  # 全稠密: 无 pad 哨兵槽(nv 统一取 nv_real)
+  nC = BS * BS
+  mjm = None
+else:
+  mjm = mujoco.MjModel.from_xml_path(XMLS[MODEL])
+  data = mujoco.MjData(mjm)
+  mujoco.mj_forward(mjm, data)
+  nv_real = int(mjm.nv)
+  M64 = np.zeros((nv_real, nv_real))
+  mujoco.mj_fullM(mjm, data, M64)
+  M64 = 0.5 * (M64 + M64.T)
+  M_elemid = np.full((nv_real, nv_real), -1, dtype=np.int64)
+  for i in range(nv_real):
+    rowadr = int(mjm.M_rowadr[i])
+    for k in range(int(mjm.M_rownnz[i])):
+      madr = rowadr + k
+      col = int(mjm.M_colind[madr])
+      M_elemid[i, col] = madr
+  nC = int(mjm.M_rowadr[nv_real - 1] + mjm.M_rownnz[nv_real - 1])
+nv = nv_real
 M64 = 0.5 * (M64 + M64.T)
 eig = np.linalg.eigvalsh(M64)
 print(f"[model] {MODEL} nv={nv} eigmin={eig.min():.3e} "
       f"{'SPD-OK' if eig.min() > 0 else 'NOT-SPD'}", flush=True)
-assert eig.min() > 0, f"{MODEL} M not SPD at qpos0"
+assert eig.min() > 0, f"{MODEL} M not SPD"
 
-# CSR 结构(io.py:1288-1303 同构): M_elemid[max(i,j), min(i,j)] -> madr; 缺失 -> 哨兵
-M_elemid = np.full((nv, nv), -1, dtype=np.int64)
-for i in range(nv):
-    rowadr = int(mjm.M_rowadr[i])
-    for k in range(int(mjm.M_rownnz[i])):
-        madr = rowadr + k
-        col = int(mjm.M_colind[madr])
-        M_elemid[i, col] = madr
-nC = int(mjm.M_rowadr[nv - 1] + mjm.M_rownnz[nv - 1])
+if mjm is None:
+  # m27 dense 口径: 全积恒等映射(M 行 = 行主 BS×BS 全量, M_stride = AREA)
+  M_elemid = np.full((nv, nv), -1, dtype=np.int64)
+  for r in range(nv):
+    for c in range(nv):
+      M_elemid[r, c] = r * BS + c
+  nC = BS * BS
 
 # 单 gather tile 假设核验(census anchor 形态: nv=35 -> BS=35 域, nblocks=1)
 assert nv <= BS, f"nv={nv} > BS={BS}"
@@ -113,10 +138,10 @@ for r in range(BS):
 # M 行: CSR 上三角对称值 + pad 对角 1.0(每 world 同系统, A 线 census 口径)
 row = np.zeros(M_stride, dtype=DNP)
 for r in range(nv):
-  for c in range(r + 1):
+  for c in range(nv if mjm is None else r + 1):
     a = M_elemid[r, c]
     if a >= 0:
-      row[int(a)] = DNP(M64[r, c])  # 值 = M64[r,c] = M64[c,r](对称)
+      row[int(a)] = DNP(M64[r, c])  # dense: 行主全量; CSR: 对称下三角
 for r in range(nv, BS):
   row[pad_adr[r]] = DNP(1.0)
 M_all = np.tile(row, (NW, 1)).astype(DNP)
@@ -124,29 +149,53 @@ M_all = np.tile(row, (NW, 1)).astype(DNP)
 # rhs/解/因子: block_dof=[0], qLD_block_adr=[0], L 行主上三角打包(BS*(BS+1)/2)
 y_all = np.tile(np.linspace(0.1, 0.9, BS, dtype=DNP), (NW, 1))
 L_slots = BS * (BS + 1) // 2
-M64p = np.zeros((BS, BS))
-M64p[:nv, :nv] = M64
-M64p[nv:, nv:] = np.eye(BS - nv)
-M64p = 0.5 * (M64p + M64p.T) + np.eye(BS) * 0.0  # 已含 pad 对角 1.0; 数值面用同矩阵
-# 校验参考 = 组装后的块矩阵(与核 gather 所见逐值同源: 对称 + 缺失槽 0 + pad 1.0)
-Mref = np.zeros((BS, BS))
-for r in range(BS):
-  for c in range(BS):
-    if r >= nv and c >= nv and r != c:
-      continue
-    adr = slot_adr(r, c)
-    v = 0.0
-    if adr < M_stride:
-      if r >= nv:
-        v = 1.0
-      else:
-        a = M_elemid[max(r, c), min(r, c)]
-        v = M64[max(r, c), min(r, c)] if a >= 0 else 0.0
-    Mref[r, c] = Mref[c, r] = v
+if mjm is None:
+  # m27 dense 口径: M64 本就是 BS×BS 全量(A 线配方), 校验参考 = 其上三角对称面
+  M64p = M64.copy()
+  Mref = np.zeros((BS, BS))
+  for r in range(BS):
+    for c in range(r, BS):
+      Mref[r, c] = Mref[c, r] = M64[r, c]
+else:
+  M64p = np.zeros((BS, BS))
+  M64p[:nv, :nv] = M64
+  M64p[nv:, nv:] = np.eye(BS - nv)
+  M64p = 0.5 * (M64p + M64p.T) + np.eye(BS) * 0.0  # 已含 pad 对角 1.0; 数值面用同矩阵
+  # 校验参考 = 组装后的块矩阵(与核 gather 所见逐值同源: 对称 + 缺失槽 0 + pad 1.0)
+  Mref = np.zeros((BS, BS))
+  for r in range(BS):
+    for c in range(BS):
+      if r >= nv and c >= nv and r != c:
+        continue
+      adr = slot_adr(r, c)
+      v = 0.0
+      if adr < M_stride:
+        if r >= nv:
+          v = 1.0
+        else:
+          a = M_elemid[max(r, c), min(r, c)]
+          v = M64[max(r, c), min(r, c)] if a >= 0 else 0.0
+      Mref[r, c] = Mref[c, r] = v
 eigr = np.linalg.eigvalsh(Mref)
 assert eigr.min() > 0, f"assembled Mref not SPD: eigmin={eigr.min():.3e}"
 print(f"[struct] nC={nC} M_stride={M_stride} L_slots={L_slots} "
       f"tile=1x{BS} Mref eigmin={eigr.min():.3e}", flush=True)
+# --- 调试: numpy 侧复演核 gather + solve, 与 Mref 交叉验证 ---
+_row = row.astype(np.float64)
+_gu = np.zeros((BS, BS))
+for _r in range(BS):
+  for _c in range(_r, BS):
+    _adr = int(block_elemid[0, _r * BS + _c])
+    _gu[_r, _c] = _gu[_c, _r] = _row[_adr] if _adr < M_stride else 0.0
+_gd = np.abs(_gu - Mref).max()
+print(f"[dbg] gather-vs-Mref max diff = {_gd:.3e}", flush=True)
+_i = np.unravel_index(np.argmax(np.abs(_gu - Mref)), _gu.shape)
+print(f"[dbg] argmax at {_i}: gather={_gu[_i]:.6f} Mref={Mref[_i]:.6f} "
+      f"M64={M64[_i]:.6f} slot_adr={slot_adr(_i[0], _i[1])}", flush=True)
+_y0 = y_all[0].astype(np.float64)
+_x0 = np.linalg.solve(_gu, _y0)
+print(f"[dbg] numpy solve(_gu) resid vs Mref: "
+      f"{np.linalg.norm(Mref @ _x0 - _y0) / np.linalg.norm(_y0):.3e}", flush=True)
 
 # ---- 第 1 步: solver 产物(wp_cuda_compile_solver x2, A 线定型参数) ----
 sym_potrf = f"potrf_{BS}_{BS}_1_{arch86}_{THREADS}_0_0_{PREC}_x_x_0".encode()
