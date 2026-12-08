@@ -186,6 +186,61 @@ def is_extension_supported(arch, ext):
     return _qd_core.is_extension_supported(arch, ext)
 
 
+# ---- dtype capability face (engine gap G4, §136 precision-mapping sink) ----
+# Engine fact being declared: SPIR-V backends (metal/vulkan; see arch_uses_spirv
+# in rhi/arch.cpp) have no float64 capability bit on the device side, so any f64
+# statement reaching codegen dies with 'Type f64 not supported'
+# (spirv_ir_builder.cpp get_primitive_type gates on cap::spirv_has_float64).
+# The LLVM backends (x64/arm64/cuda/amdgpu) have f64 on the full chain.
+
+
+def is_dtype_supported(arch, dtype):
+    """Checks whether a primitive dtype is supported on an arch.
+
+    Dtype capability face (engine gap G4/§136): backend f64 availability
+    declaration. The only non-trivial verdict today is f64 on SPIR-V backends
+    (metal/vulkan -> False, the A55 engine fact); f32 is available on every
+    backend; any other dtype conservatively reports True (this face only
+    carries the f64 auto-downgrade decision, it does not narrow unknowns).
+
+    Args:
+        arch (quadrants_python.Arch): Specified arch.
+        dtype (quadrants_python.DataType): Specified primitive dtype.
+
+    Returns:
+        bool: Whether `dtype` is supported on `arch`.
+    """
+    if dtype == f64 and arch in (metal, vulkan):
+        return False
+    return True
+
+
+def hp_dtype(per_kernel=None, env="QD_CCD_HP"):
+    """Scalar dtype for high-precision intermediates, resolved at trace time.
+
+    Optional helper form (§136: mujoqo types.hp_dtype semantics sunk into the
+    engine; ledger A2/A3, gap G4). Strategy chain, highest priority first:
+
+    1. `env` override (default "QD_CCD_HP"; value "f32", case-insensitive,
+       selects the explicit f32 tier, e.g. consumer-grade GPUs whose f64
+       throughput is 1/64 of f32);
+    2. per-kernel override via `per_kernel` (caller passes f32/f64 for this
+       kernel only);
+    3. default auto: f64 where the backend has it, else auto-downgrade to f32
+       (`is_dtype_supported` carries the verdict; A55: CUDA/CPU=f64 keeps the
+       MuJoCo-f64 parity semantics, Metal=f32 since SPIR-V has no f64).
+
+    Reads `env` at trace time (kernel compile time), never on the hot path.
+    Returns quadrants dtype singletons, value-identical per (arch, env) to the
+    pre-sink mujoqo form.
+    """
+    if env and os.environ.get(env, "").lower() == "f32":
+        return f32
+    if per_kernel is not None:
+        return per_kernel
+    return f64 if is_dtype_supported(impl.current_cfg().arch, f64) else f32
+
+
 def reset():
     """Resets Quadrants to its initial state.
     This will destroy all the allocated fields and kernels, and restore
@@ -918,4 +973,6 @@ __all__ = [
     "reset",
     "mesh_patch_idx",
     "is_extension_enabled",
+    "is_dtype_supported",
+    "hp_dtype",
 ]
