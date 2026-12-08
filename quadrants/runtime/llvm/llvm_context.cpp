@@ -392,7 +392,19 @@ std::unique_ptr<llvm::Module> QuadrantsLLVMContext::module_from_file(const std::
       patch_runtime_intrinsic(*module, "block_idx", Intrinsic::nvvm_read_ptx_sreg_ctaid_x);
       patch_runtime_intrinsic(*module, "block_dim", Intrinsic::nvvm_read_ptx_sreg_ntid_x);
       patch_runtime_intrinsic(*module, "grid_dim", Intrinsic::nvvm_read_ptx_sreg_nctaid_x);
-      patch_runtime_intrinsic(*module, "block_barrier", Intrinsic::nvvm_barrier_cta_sync_aligned_all, false, {},
+      // cuda bring-up (2026-12-01, cjac_block deadlock root cause): the
+      // NON-aligned barrier is the correct lowering for the qd language
+      // semantics. `barrier.cta.sync.aligned` promises the compiler that all
+      // CTA threads execute THE SAME barrier instruction — a kernel that
+      // reaches equal-count barriers from both arms of a runtime if/else (a
+      // legitimate qd/metal pattern, tolerated by Metal's threadgroup
+      // barrier) violates that promise and hangs on CUDA (proven: humanoid
+      // contact_jac_block, deterministic hang at every nenv >= 64, fixed by
+      // straight-lining the kernel). `barrier.cta.sync` (no .aligned)
+      // completes on equal arrival counts per barrier ID regardless of which
+      // static site each warp reached — a superset of correct uniform flows,
+      // same memory-ordering guarantees.
+      patch_runtime_intrinsic(*module, "block_barrier", Intrinsic::nvvm_barrier_cta_sync_all, false, {},
                               {get_constant(0)});
 
       // barrier0_and/or/popc were replaced with barrier_cta_red variants that
@@ -416,9 +428,9 @@ std::unique_ptr<llvm::Module> QuadrantsLLVMContext::module_from_file(const std::
           builder.CreateRet(result);
         QuadrantsLLVMContext::mark_inline(func);
       };
-      patch_barrier_red("block_barrier_and_i32", Intrinsic::nvvm_barrier_cta_red_and_aligned_all, true);
-      patch_barrier_red("block_barrier_or_i32", Intrinsic::nvvm_barrier_cta_red_or_aligned_all, true);
-      patch_barrier_red("block_barrier_count_i32", Intrinsic::nvvm_barrier_cta_red_popc_aligned_all, false);
+      patch_barrier_red("block_barrier_and_i32", Intrinsic::nvvm_barrier_cta_red_and_all, true);
+      patch_barrier_red("block_barrier_or_i32", Intrinsic::nvvm_barrier_cta_red_or_all, true);
+      patch_barrier_red("block_barrier_count_i32", Intrinsic::nvvm_barrier_cta_red_popc_all, false);
       patch_runtime_intrinsic(*module, "warp_barrier", Intrinsic::nvvm_bar_warp_sync, false);
       patch_runtime_intrinsic(*module, "block_mem_fence", Intrinsic::nvvm_membar_cta, false);
       patch_runtime_intrinsic(*module, "grid_mem_fence", Intrinsic::nvvm_membar_gl, false);
@@ -904,7 +916,7 @@ void QuadrantsLLVMContext::insert_nvvm_annotation(llvm::Function *func, std::str
   func->getParent()->getOrInsertNamedMetadata("nvvm.annotations")->addOperand(md_node);
 }
 
-void QuadrantsLLVMContext::mark_function_as_cuda_kernel(llvm::Function *func, int block_dim) {
+void QuadrantsLLVMContext::mark_function_as_cuda_kernel(llvm::Function *func, int block_dim, int min_blocks, int maxnreg) {
   // Mark kernel function as a CUDA __global__ function.
   // Use the ptx_kernel calling convention so the kernel marker survives
   // optimization passes (nvvm.annotations metadata gets stripped by O3).
@@ -912,9 +924,20 @@ void QuadrantsLLVMContext::mark_function_as_cuda_kernel(llvm::Function *func, in
   // Keep nvvm.annotations for launch bounds (maxntidx, minctasm).
   insert_nvvm_annotation(func, "kernel", 1);
   if (block_dim != 0) {
-    // CUDA launch bounds
+    // CUDA launch bounds; |min_blocks| is the `__launch_bounds__` second
+    // parameter (default 2 = the historical hard-coded value). M120 exposes it
+    // per-kernel via `qd.kernel(block_dim=..., min_blocks=...)` so ptxas can
+    // bound registers against a target occupancy (e.g. block_dim=64,
+    // min_blocks=8 -> 512 threads/SM -> <=128 regs on sm_86, the mjwarp
+    // __launch_bounds__(64,8) peer configuration).
     insert_nvvm_annotation(func, "maxntidx", block_dim);
-    insert_nvvm_annotation(func, "minctasm", 2);
+    insert_nvvm_annotation(func, "minctasm", min_blocks > 0 ? min_blocks : 2);
+  }
+  if (maxnreg > 0) {
+    // M120: per-function register cap (.maxnreg). The CU_JIT_MAX_REGISTERS
+    // module-load channel in jit_cuda.cpp is the semantic backstop; this
+    // annotation is honored when the NVPTX backend supports the key.
+    insert_nvvm_annotation(func, "maxnreg", maxnreg);
   }
 }
 

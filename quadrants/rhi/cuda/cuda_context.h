@@ -10,6 +10,14 @@
 
 namespace quadrants::lang {
 
+// R-DEF-4 (2026-12-05, cuda-bringup; ledger §83.1.7): capture-window launch
+// stream resolution. Defined in cuda_context.cpp - reads the program-level
+// capture globals (program.cpp) and overrides the thread-local stream while
+// a capture window is active, so in-window launches/staging land on the
+// window's capture stream regardless of any thread_local drift (raw-capture
+// protocols observed launches escaping into a memset-only silent graph).
+void *resolve_context_stream(void *thread_stream);
+
 // Note:
 // It would be ideal to create a CUDA context per Quadrants program, yet CUDA
 // context creation takes time. Therefore we use a shared context to accelerate
@@ -149,7 +157,7 @@ class CUDAContext {
   }
 
   void *get_stream() const {
-    return stream_;
+    return resolve_context_stream(stream_);
   }
 
   void *acquire_stream() {

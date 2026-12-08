@@ -13,6 +13,21 @@ namespace quadrants::lang {
 
 thread_local void *CUDAContext::stream_ = nullptr;
 
+// R-DEF-4: capture-window override - see cuda_context.h. The program-level
+// capture globals live in program.cpp (same local-declaration pattern as
+// cuda_device.cpp).
+bool program_capture_depth();
+void *program_capture_stream();
+
+void *resolve_context_stream(void *thread_stream) {
+  if (program_capture_depth() > 0) {
+    if (void *cap = program_capture_stream()) {
+      return cap;
+    }
+  }
+  return thread_stream;
+}
+
 CUDAContext::CUDAContext() : profiler_(nullptr), driver_(CUDADriver::get_instance_without_context()) {
   // CUDA initialization
   dev_count_ = 0;

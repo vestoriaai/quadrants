@@ -11,6 +11,7 @@ from quadrants.lang._metal_interop import mps_sync_if_metal
 
 # Cache enum value at module level for fast lookup in hot paths
 _arch_metal = _qd_core.Arch.metal
+_arch_cuda = _qd_core.Arch.cuda
 
 from quadrants.lang.exception import QuadrantsIndexError
 from quadrants.lang.util import (
@@ -400,7 +401,7 @@ class Ndarray:
         # drain) or through the bridge-kernel path's own sync; `to_dlpack`
         # carries its own metal sync. Keep the unconditional drain on non-gfx
         # archs and when QD_BRIDGE_DRAIN_ELIDE=0 rolls the elision back.
-        if impl.current_cfg().arch != _arch_metal or os.environ.get("QD_BRIDGE_DRAIN_ELIDE", "1") == "0":
+        if impl.current_cfg().arch not in (_arch_metal, _arch_cuda) or os.environ.get("QD_BRIDGE_DRAIN_ELIDE", "1") == "0":
             impl.get_runtime().sync()
 
     def _set_grad(self, grad: "TensorNdarray"):
@@ -410,6 +411,13 @@ class Ndarray:
             grad (Ndarray): The gradient ndarray.
         """
         self.grad = grad
+        # perf/grad-gen: 替换代数 bump(仅场创建路径到达; 稳态周期原地清零不经过
+        # 此处)。C1 lane 命中侧据此察觉任意 grad 替换 — 失效该周期后续 lane 命中
+        # (保守全量, 替换罕见 ⇒ 代价趋零)。
+        try:
+            impl.get_runtime().grad_generation += 1
+        except Exception:
+            pass
 
     def has_grad(self) -> bool:
         """Whether this ndarray has a gradient companion ndarray allocated.

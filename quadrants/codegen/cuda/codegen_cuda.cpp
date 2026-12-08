@@ -309,7 +309,7 @@ class TaskCodeGenCUDA : public TaskCodeGenLLVM {
     } else if (op == UnaryOpType::log) {
       if (input_quadrants_type->is_primitive(PrimitiveTypeID::f32)) {
         // logf has fast-math option
-        llvm_val[stmt] = call(compile_config.fast_math ? "__nv_fast_logf" : "__nv_logf", input);
+        llvm_val[stmt] = call(fast_math_effective() ? "__nv_fast_logf" : "__nv_logf", input);
       } else if (input_quadrants_type->is_primitive(PrimitiveTypeID::f64)) {
         llvm_val[stmt] = call("__nv_log", input);
       } else if (input_quadrants_type->is_primitive(PrimitiveTypeID::i32)) {
@@ -320,7 +320,7 @@ class TaskCodeGenCUDA : public TaskCodeGenLLVM {
     } else if (op == UnaryOpType::sin) {
       if (input_quadrants_type->is_primitive(PrimitiveTypeID::f32)) {
         // sinf has fast-math option
-        llvm_val[stmt] = call(compile_config.fast_math ? "__nv_fast_sinf" : "__nv_sinf", input);
+        llvm_val[stmt] = call(fast_math_effective() ? "__nv_fast_sinf" : "__nv_sinf", input);
       } else if (input_quadrants_type->is_primitive(PrimitiveTypeID::f64)) {
         llvm_val[stmt] = call("__nv_sin", input);
       } else if (input_quadrants_type->is_primitive(PrimitiveTypeID::i32)) {
@@ -331,7 +331,7 @@ class TaskCodeGenCUDA : public TaskCodeGenLLVM {
     } else if (op == UnaryOpType::cos) {
       if (input_quadrants_type->is_primitive(PrimitiveTypeID::f32)) {
         // cosf has fast-math option
-        llvm_val[stmt] = call(compile_config.fast_math ? "__nv_fast_cosf" : "__nv_cosf", input);
+        llvm_val[stmt] = call(fast_math_effective() ? "__nv_fast_cosf" : "__nv_cosf", input);
       } else if (input_quadrants_type->is_primitive(PrimitiveTypeID::f64)) {
         llvm_val[stmt] = call("__nv_cos", input);
       } else if (input_quadrants_type->is_primitive(PrimitiveTypeID::i32)) {
@@ -660,6 +660,81 @@ class TaskCodeGenCUDA : public TaskCodeGenLLVM {
                                                                 : (num_threads / stmt->block_dim) + 1;
           grid_dim = std::max(grid_dim, 1);
           current_task->grid_dim = std::min(stmt->grid_dim, grid_dim);
+        } else if (stmt->end_stmt != nullptr) {
+          std::vector<RangeBoundOp> ops;
+          std::function<bool(Stmt *)> serialize_end = [&](Stmt *s) -> bool {
+            if (!s)
+              return false;
+            if (auto *c = s->cast<ConstStmt>()) {
+              if (!is_integral(c->ret_type))
+                return false;
+              RangeBoundOp op;
+              op.kind = 0;
+              op.val = is_signed(c->ret_type) ? c->val.val_int() : static_cast<int64_t>(c->val.val_uint());
+              ops.push_back(op);
+              return true;
+            }
+            if (auto *arg = s->cast<ArgLoadStmt>()) {
+              if (arg->is_ptr || !arg->create_load || arg->arg_id.size() != 1 || !is_integral(arg->ret_type))
+                return false;
+              RangeBoundOp op;
+              op.kind = 1;
+              op.arg0 = arg->arg_id[0];
+              op.arg1 = static_cast<int32_t>(data_type_size(arg->ret_type));
+              op.val = is_signed(arg->ret_type) ? 1 : 0;
+              ops.push_back(op);
+              return true;
+            }
+            if (auto *sh = s->cast<ExternalTensorShapeAlongAxisStmt>()) {
+              if (sh->arg_id.size() != 1)
+                return false;
+              RangeBoundOp op;
+              op.kind = 2;
+              op.arg0 = sh->arg_id[0];
+              op.arg1 = sh->axis;
+              ops.push_back(op);
+              return true;
+            }
+            if (auto *un = s->cast<UnaryOpStmt>()) {
+              if (un->is_cast() && un->op_type == UnaryOpType::cast_value && is_integral(un->ret_type) &&
+                  is_integral(un->operand->ret_type)) {
+                return serialize_end(un->operand);
+              }
+              return false;
+            }
+            if (auto *bin = s->cast<BinaryOpStmt>()) {
+              int32_t kind = -1;
+              switch (bin->op_type) {
+                case BinaryOpType::mul: kind = 3; break;
+                case BinaryOpType::add: kind = 4; break;
+                case BinaryOpType::sub: kind = 5; break;
+                case BinaryOpType::max: kind = 6; break;
+                case BinaryOpType::min: kind = 7; break;
+                case BinaryOpType::bit_shl: kind = 8; break;
+                case BinaryOpType::bit_shr: kind = 9; break;
+                case BinaryOpType::bit_sar: kind = 10; break;
+                case BinaryOpType::bit_and: kind = 11; break;
+                case BinaryOpType::bit_or: kind = 12; break;
+                case BinaryOpType::div: kind = 13; break;
+                case BinaryOpType::floordiv: kind = 14; break;
+                case BinaryOpType::mod: kind = 15; break;
+                default: return false;
+              }
+              if (!serialize_end(bin->lhs) || !serialize_end(bin->rhs))
+                return false;
+              RangeBoundOp op;
+              op.kind = kind;
+              ops.push_back(op);
+              return true;
+            }
+            return false;
+          };
+          if (serialize_end(stmt->end_stmt)) {
+            current_task->range_bound.valid = true;
+            current_task->range_bound.const_begin = stmt->const_begin;
+            current_task->range_bound.begin_value = stmt->const_begin ? stmt->begin_value : 0;
+            current_task->range_bound.end_ops = std::move(ops);
+          }
         }
       }
       if (stmt->task_type == Type::listgen) {
@@ -692,7 +767,8 @@ class TaskCodeGenCUDA : public TaskCodeGenLLVM {
           current_task->ad_stack.end_const_value = stmt->const_end ? stmt->end_value : 0;
           current_task->ad_stack.begin_offset_bytes =
               stmt->const_begin ? -1 : static_cast<std::int32_t>(stmt->begin_offset);
-          current_task->ad_stack.end_offset_bytes = stmt->const_end ? -1 : static_cast<std::int32_t>(stmt->end_offset);
+          current_task->ad_stack.end_offset_bytes =
+              (stmt->const_end || stmt->end_stmt != nullptr) ? -1 : static_cast<std::int32_t>(stmt->end_offset);
         }
       }
       offloaded_tasks.push_back(*current_task);
@@ -820,43 +896,103 @@ class TaskCodeGenCUDA : public TaskCodeGenLLVM {
   }
 
  private:
-  llvm::Value *emit_cuda_shuffle(llvm::Value *value, DataType dt, llvm::Value *index) {
-    if (dt->is_primitive(PrimitiveTypeID::i32) || dt->is_primitive(PrimitiveTypeID::u32))
-      return call("cuda_shuffle_i32", index, value);
-    if (dt->is_primitive(PrimitiveTypeID::f32))
-      return call("cuda_shuffle_f32", index, value);
-    if (dt->is_primitive(PrimitiveTypeID::f64))
-      return call("cuda_shuffle_f64", index, value);
-    if (dt->is_primitive(PrimitiveTypeID::i64) || dt->is_primitive(PrimitiveTypeID::u64))
-      return call("cuda_shuffle_i64", index, value);
+  // kind: 0 = shuffle(index), 1 = shuffle_down(offset), 2 = shuffle_up(offset)
+  llvm::Value *emit_cuda_shuffle_scalar(llvm::Value *value, DataType dt, llvm::Value *arg, int kind) {
+    const bool i32_fam = dt->is_primitive(PrimitiveTypeID::i32) || dt->is_primitive(PrimitiveTypeID::u32);
+    const bool f32_fam = dt->is_primitive(PrimitiveTypeID::f32);
+    const bool f64_fam = dt->is_primitive(PrimitiveTypeID::f64);
+    const bool i64_fam = dt->is_primitive(PrimitiveTypeID::i64) || dt->is_primitive(PrimitiveTypeID::u64);
+    if (i32_fam) {
+      if (kind == 0) return call("cuda_shuffle_i32", arg, value);
+      if (kind == 1) return call("cuda_shuffle_down_i32", arg, value);
+      return call("cuda_shuffle_up_i32", arg, value);
+    }
+    if (f32_fam) {
+      if (kind == 0) return call("cuda_shuffle_f32", arg, value);
+      if (kind == 1) return call("cuda_shuffle_down_f32", arg, value);
+      return call("cuda_shuffle_up_f32", arg, value);
+    }
+    if (f64_fam) {
+      if (kind == 0) return call("cuda_shuffle_f64", arg, value);
+      if (kind == 1) return call("cuda_shuffle_down_f64", arg, value);
+      return call("cuda_shuffle_up_f64", arg, value);
+    }
+    if (i64_fam) {
+      if (kind == 0) return call("cuda_shuffle_i64", arg, value);
+      if (kind == 1) return call("cuda_shuffle_down_i64", arg, value);
+      return call("cuda_shuffle_up_i64", arg, value);
+    }
     QD_ERROR("subgroup shuffle: unsupported type {}", data_type_name(dt));
     return nullptr;
   }
 
+  // 六召工单(2026-12-05, cuda-bringup; ledger §83.5): vector(Tensor(k) T) lane
+  // 数据此前直接落到标量表 → "unsupported type [Tensor (3) f32]" → equality AD
+  // 反向核 CUDA 首编即败(T 线 TestSkipEmptyEquality 阻断)。修复 = 逐分量
+  // 分解 + 标量 shuffle + 重组(extractelement → 分量发射 → insertelement),
+  // 分量类型取自 LLVM 向量类型(与 ret_type 元素一致)。
+  llvm::Value *emit_cuda_shuffle_impl(llvm::Value *value, DataType dt, llvm::Value *arg, int kind) {
+    if (dt->is_primitive(PrimitiveTypeID::i32) || dt->is_primitive(PrimitiveTypeID::u32) ||
+        dt->is_primitive(PrimitiveTypeID::f32) || dt->is_primitive(PrimitiveTypeID::f64) ||
+        dt->is_primitive(PrimitiveTypeID::i64) || dt->is_primitive(PrimitiveTypeID::u64)) {
+      return emit_cuda_shuffle_scalar(value, dt, arg, kind);
+    }
+    auto *vec_ty = llvm::dyn_cast<llvm::FixedVectorType>(value->getType());
+    // 八召(D6 线, 2026-12-05): mujoco 步核(gjk/nearpos 族)的 Tensor(3) f32 以
+    // LLVM 数组聚合 [3 x float](extractvalue/insertvalue 域)到达本函数 —
+    // 5ca5285 只覆盖了 FixedVectorType(extractelement 域) = partial。补齐:
+    // 数组聚合走同一逐分量分解(extractvalue → 分量标量 shuffle →
+    // insertvalue), 元素类型取自数组元素。
+    auto *arr_ty = llvm::dyn_cast<llvm::ArrayType>(value->getType());
+    QD_ERROR_IF(vec_ty == nullptr && arr_ty == nullptr,
+                "subgroup shuffle: unsupported type {} (non-aggregate)", data_type_name(dt));
+    const unsigned n = vec_ty ? vec_ty->getNumElements() : arr_ty->getNumElements();
+    llvm::Type *elem_ty = vec_ty ? vec_ty->getElementType() : arr_ty->getElementType();
+    const bool i32_fam = elem_ty->isIntegerTy(32);
+    const bool f32_fam = elem_ty->isFloatTy();
+    const bool f64_fam = elem_ty->isDoubleTy();
+    const bool i64_fam = elem_ty->isIntegerTy(64);
+    llvm::Value *result = llvm::PoisonValue::get(value->getType());
+    for (unsigned i = 0; i < n; ++i) {
+      auto *comp = vec_ty ? static_cast<llvm::Value *>(builder->CreateExtractElement(value, i))
+                          : static_cast<llvm::Value *>(builder->CreateExtractValue(value, {i}));
+      llvm::Value *shuffled = nullptr;
+      if (i32_fam) {
+        if (kind == 0) shuffled = call("cuda_shuffle_i32", arg, comp);
+        else if (kind == 1) shuffled = call("cuda_shuffle_down_i32", arg, comp);
+        else shuffled = call("cuda_shuffle_up_i32", arg, comp);
+      } else if (f32_fam) {
+        if (kind == 0) shuffled = call("cuda_shuffle_f32", arg, comp);
+        else if (kind == 1) shuffled = call("cuda_shuffle_down_f32", arg, comp);
+        else shuffled = call("cuda_shuffle_up_f32", arg, comp);
+      } else if (f64_fam) {
+        if (kind == 0) shuffled = call("cuda_shuffle_f64", arg, comp);
+        else if (kind == 1) shuffled = call("cuda_shuffle_down_f64", arg, comp);
+        else shuffled = call("cuda_shuffle_up_f64", arg, comp);
+      } else if (i64_fam) {
+        if (kind == 0) shuffled = call("cuda_shuffle_i64", arg, comp);
+        else if (kind == 1) shuffled = call("cuda_shuffle_down_i64", arg, comp);
+        else shuffled = call("cuda_shuffle_up_i64", arg, comp);
+      } else {
+        QD_ERROR("subgroup shuffle: unsupported vector element type");
+        return nullptr;
+      }
+      result = vec_ty ? static_cast<llvm::Value *>(builder->CreateInsertElement(result, shuffled, i))
+                      : static_cast<llvm::Value *>(builder->CreateInsertValue(result, shuffled, {i}));
+    }
+    return result;
+  }
+
+  llvm::Value *emit_cuda_shuffle(llvm::Value *value, DataType dt, llvm::Value *index) {
+    return emit_cuda_shuffle_impl(value, dt, index, 0);
+  }
+
   llvm::Value *emit_cuda_shuffle_down(llvm::Value *value, DataType dt, llvm::Value *offset) {
-    if (dt->is_primitive(PrimitiveTypeID::i32) || dt->is_primitive(PrimitiveTypeID::u32))
-      return call("cuda_shuffle_down_i32", offset, value);
-    if (dt->is_primitive(PrimitiveTypeID::f32))
-      return call("cuda_shuffle_down_f32", offset, value);
-    if (dt->is_primitive(PrimitiveTypeID::f64))
-      return call("cuda_shuffle_down_f64", offset, value);
-    if (dt->is_primitive(PrimitiveTypeID::i64) || dt->is_primitive(PrimitiveTypeID::u64))
-      return call("cuda_shuffle_down_i64", offset, value);
-    QD_ERROR("subgroup shuffle_down: unsupported type {}", data_type_name(dt));
-    return nullptr;
+    return emit_cuda_shuffle_impl(value, dt, offset, 1);
   }
 
   llvm::Value *emit_cuda_shuffle_up(llvm::Value *value, DataType dt, llvm::Value *offset) {
-    if (dt->is_primitive(PrimitiveTypeID::i32) || dt->is_primitive(PrimitiveTypeID::u32))
-      return call("cuda_shuffle_up_i32", offset, value);
-    if (dt->is_primitive(PrimitiveTypeID::f32))
-      return call("cuda_shuffle_up_f32", offset, value);
-    if (dt->is_primitive(PrimitiveTypeID::f64))
-      return call("cuda_shuffle_up_f64", offset, value);
-    if (dt->is_primitive(PrimitiveTypeID::i64) || dt->is_primitive(PrimitiveTypeID::u64))
-      return call("cuda_shuffle_up_i64", offset, value);
-    QD_ERROR("subgroup shuffle_up: unsupported type {}", data_type_name(dt));
-    return nullptr;
+    return emit_cuda_shuffle_impl(value, dt, offset, 2);
   }
 
   std::tuple<llvm::Value *, llvm::Value *> get_spmd_info() override {

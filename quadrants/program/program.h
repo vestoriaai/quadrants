@@ -2,6 +2,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include <functional>
 #include <mutex>
 #include <optional>
@@ -49,6 +50,9 @@ class StructCompiler;
  * - Otherwise please add it to a backend-specific ProgramImpl, e.g.
  * LlvmProgramImpl, MetalProgramImpl..
  */
+
+bool program_capture_depth();
+void *program_capture_stream();
 
 class QD_DLL_EXPORT Program {
  public:
@@ -362,6 +366,170 @@ class QD_DLL_EXPORT Program {
 
   void delete_ndarray(Ndarray *ndarray);
 
+  // CPU-10 补充 26 (cuda bring-up capture line): stream-capture-aware ndarray
+  // teardown. While a capture window is open, destroying a temporary Ndarray
+  // must NOT free its device memory synchronously (cuMemFreeAsync with the
+  // legacy stream is forbidden while capturing and aborts the capture); the
+  // allocation is parked in `capture_deferred_frees_` and released at
+  // `capture_end`. This is the generic capture-scoped API of the graph
+  // backend slot (metal = command-buffer amortization, cuda = cudaGraph,
+  // cpu = direct dispatch); the whole-step graph capture consumes it.
+  void capture_begin();
+  void capture_begin(uint64 stream_handle);
+  // CPU-10 补充 26: program-level default CUDA stream. The per-launch path
+  // resets the current stream to 0 (legacy) after each launch; with a default
+  // stream set, the reset resolves to it instead — enabling whole-step
+  // stream capture without threading qd_stream through every call site.
+  void set_default_cuda_stream(uint64 stream_handle);
+  uint64 get_default_cuda_stream() const {
+    return reinterpret_cast<uint64>(default_stream_);
+  }
+  void reset_current_cuda_stream();
+  void capture_end();
+  bool capture_active() const {
+    return program_capture_depth() > 0;
+  }
+
+  // ---- CPU-10 补充 27: whole-step CUDA graph (segment capture) ----
+  //
+  // The step-level graph backend of the graph factory: a recorded launch
+  // segment (the plan recording layer's pre / solver-iteration / post runs)
+  // is re-issued inside a stream-capture window, materialized as one
+  // cudaGraph, and every later step replays the segment with a single
+  // cuGraphLaunch. This is the CUDA sibling of Metal's command-buffer
+  // amortization: N launches per segment collapse to one graph launch.
+  //
+  // begin: creates (once) a dedicated non-blocking capture stream, makes it
+  // the program default launch stream, and starts stream capture (RELAXED
+  // mode so unrelated torch/other-stream activity elsewhere in the process
+  // cannot abort the window). Returns false on non-CUDA archs.
+  bool step_capture_begin();
+  // end: ends capture, instantiates the graph, registers it, restores the
+  // default launch stream, and returns the graph handle (>= 0). Returns -1
+  // when the window was poisoned (an unsupported op ran inside it — e.g. a
+  // stream-parallel group, a host-resident transfer, a synchronous read) or
+  // the driver rejected the capture; the recorded ops were never executed,
+  // so the caller must re-run the segment eagerly.
+  int64 step_capture_end();
+  // Poison the open window: the launcher calls this for ops that must not
+  // enter (or cannot legally run during) a capture. The window still ends
+  // cleanly at step_capture_end (which reports -1).
+  static void step_capture_poison(const std::string &reason);
+  // CPU-10 补充 28: per-launch private-args mode (see program.cpp). The Python
+  // capture driver toggles this around launches of kernels that run multiple
+  // times per step with different args; the launcher then gives each such
+  // launch its own graph-lifetime pinned staging + device arg buffer instead
+  // of the shared per-handle scratch (whose frozen content all of that
+  // kernel's graph nodes would otherwise read).
+  static void set_capture_private_args(bool on);
+  static bool capture_private_args();
+  // D6-R2: inside a step_while_capture_begin..end body capture, byte-mismatched
+  // launches must NOT emit H2D memcpy nodes (conditional bodies reject them,
+  // instantiate CUDA error 1 -- 八召/十一召实测). The launcher instead uploads
+  // the new bytes synchronously at build time (uncaptured, executes once),
+  // refreshes the shadow, and the kernel node reads the per-handle scratch.
+  static bool step_while_body_capture();
+  static void *freeze_upload_stream();
+  // Register a private-args pinned staging allocation (graph-lifetime: the
+  // replayed memcpy nodes re-read its frozen bytes; released at finalize).
+  static void capture_register_private_pinned(void *ptr, std::size_t bytes);
+  // Abort without instantiating: discards the capture (recorded ops are
+  // never executed) and restores stream state. For exceptions mid-window.
+  void step_capture_abort();
+  // Replay one captured segment: a single cuGraphLaunch on the launch stream.
+  void step_graph_launch(int64 handle);
+  // Destroy one captured graph (session teardown).
+  void step_graph_destroy(int64 handle);
+  std::size_t step_graph_count() const {
+    return step_graph_execs_.size();
+  }
+
+  // ---- D6: in-graph conditional iteration (step-graph while wrapper) ----
+  //
+  // step_graph_wrap_while takes a RETAINED iteration-segment graph (captured
+  // via step_capture_end_retained) and builds an explicit conditional-WHILE
+  // wrapper graph around it:
+  //
+  //   [reset node] -> [cond_init node] -> WHILE(handle)
+  //                                        body: [child node(iter segment)]
+  //                                              -> [cond_tail node]
+  //
+  // - cond_init / cond_tail are 1-thread kernels from the pre-built
+  //   graph_step_while_cond fatbin; the tail re-evaluates the device-side
+  //   convergence flag (`nsolving`, atomic decrement counter written by the
+  //   solver iteration body, same semantics as the eager host loop's
+  //   `read_int([0]) == 0 -> break`) and enforces the device-side iteration
+  //   cap `max_iterations` (dead-loop guard; the eager loop's
+  //   `for _ in range(iterations)` bound). The decision surface
+  //   (solver_niter / overflow) is written by the iteration body exactly as
+  //   in eager mode; only the loop control domain moves host -> device.
+  // - The wrapper handle replays with step_graph_launch (or the
+  //   step_graph_launch_while alias) — one cuGraphLaunch per solve replaces
+  //   the eager `k * (graph launch + convergence read + Python glue)`.
+  // - Single-instance protocol (CUDA docs + prototype test6/test7): a graph
+  //   containing a conditional node cannot be cloned and allows exactly one
+  //   instantiated exec at a time. The wrapper is therefore rebuilt by
+  //   destroying the old handle first (step_graph_destroy). The consumed
+  //   iter segment handle is drained by the wrap (its exec and graph are
+  //   destroyed; the child node clones the graph content), so the caller
+  //   must not reuse it afterwards.
+  //
+  // Returns the wrapper handle (>= 0), or -1 on any failure (unsupported SM
+  // / driver, fatbin load failure, driver rejection) with the retained iter
+  // graph cleaned up; nothing has executed at that point, so the caller
+  // falls back to the eager loop for exactly-once semantics.
+  int64 step_graph_wrap_while(int64 iter_handle, void *cond_array_dev, int32_t max_iterations);
+  // Alias of step_graph_launch for the while wrapper (explicit call-site
+  // documentation; the replay path is identical — one cuGraphLaunch).
+  void step_graph_launch_while(int64 handle);
+  // Whether `handle` is a while wrapper (test introspection).
+  bool step_graph_is_while(int64 handle) const;
+  // Device address of the while wrapper's debug scratch (8 x int32: init-runs,
+  // entry-iters, max, *nsolving, tail-runs, last-done, last-*nsolving, pad) or
+  // 0. Test-introspection only.
+  intptr_t step_graph_while_dbg(int64 handle);
+  // Synchronous host readback of the debug scratch (empty vector when the
+  // handle is not a while wrapper). Test-introspection only.
+  std::vector<int32_t> step_graph_while_dbg_read(int64 handle);
+
+  // ---- D6-R2: warp-style two-phase while capture (no child indirection) ----
+  //
+  // R1 (step_graph_wrap_while) captured the iteration segment separately and
+  // injected it as a CHILD graph node of the wrapper -- the child indirection
+  // costs per-iteration re-dispatch in the graph executor (measured net
+  // negative on pendula nw=4096, 八召 E4). R2 is the warp capture_while form
+  // (warp.cu:4542-4610 isomorphic; prototype path B, sm86 5/5 PASS):
+  //
+  //   begin:  [open RELAXED capture -> G_main]
+  //           launch reset node        (captured, root)
+  //           launch cond_init node    (captured, dep=frontier)
+  //           GetCaptureInfo_v2 -> G_main + frontier=[cond_init]
+  //           EndCapture               (pause; G_main = reset->cond_init)
+  //           add WHILE node (dep=cond_init) -> body graph out
+  //           BeginCaptureToGraph(body)  <-- capture target switches to body
+  //   (caller launches the iteration body -- nodes land in the body graph)
+  //   end:    launch cond_tail node  (captured into body)
+  //           EndCapture(body) -> instantiate G_main -> wrapper handle
+  //
+  // The body nodes are REAL graph nodes of G_main -- no clone, no child node,
+  // no separate exec. Handle protocol = ASSIGN_DEFAULT (八召 relaunch-stability
+  // 判定). Failure at any point returns false/-1 with NOTHING executed (the
+  // captured launches never run), so the caller's eager loop stays
+  // exactly-once. Poison discipline identical to the step-capture window.
+  bool step_while_capture_begin(void *cond_array_dev, int32_t max_iterations);
+  int64 step_while_capture_end();
+  // §92 整步单图(E-F5): 嵌套 WHILE —— 在已开启的整步 capture 窗口内插入
+  // device 条件迭代节点(pre → WHILE(iter body) → post = 单图单发射)。
+  bool step_while_nested_alloc(void *cond_array_dev, int32_t max_iterations);
+  bool step_while_nested_begin();
+  void step_while_nested_end();
+  // Like step_capture_end, but additionally retains the materialized cuGraph
+  // so step_graph_wrap_while can inject it as a child graph node. The handle
+  // is launchable as usual (step_graph_launch). Must be paired with
+  // step_graph_wrap_while or step_graph_destroy (the retained graph lives
+  // until the handle is destroyed or consumed by a wrap).
+  int64 step_capture_end_retained();
+
   intptr_t get_ndarray_data_ptr_as_int(const Ndarray *ndarray);
 
   void fill_ndarray_fast_u32(Ndarray *ndarray, uint32_t val);
@@ -415,6 +583,71 @@ class QD_DLL_EXPORT Program {
   //
   // Once we migrated these implementations to ProgramImpl, lower-level objects could store ProgramImpl rather than
   // Program.
+  std::vector<Ndarray *> capture_deferred_erases_;
+  void *default_stream_{nullptr};
+  // CPU-10 补充 27: whole-step graph capture state. `step_capture_stream_`
+  // is created lazily on first use and lives for the program; the execs
+  // accumulate one entry per captured segment (pre / iter / post).
+  void *step_capture_stream_{nullptr};
+  std::vector<void *> step_graph_execs_;
+  // D6: parallel slots to step_graph_execs_. `step_graph_defs_[h]` holds the
+  // retained cuGraph when segment h was ended via step_capture_end_retained
+  // (nullptr otherwise), and `step_graph_while_[h]` is non-null iff handle h
+  // is a while wrapper produced by step_graph_wrap_while.
+  std::vector<void *> step_graph_defs_;
+  struct StepWhileMeta {
+    void *graph{nullptr};      // wrapper root cuGraph
+    void *iters_dev{nullptr};  // device int32 iteration counter (owned)
+    void *dbg_dev{nullptr};    // device debug scratch (owned; 8 x int32)
+  };
+  std::vector<StepWhileMeta> step_graph_while_;
+  // D6-R2: state between step_while_capture_begin and step_while_capture_end.
+  struct StepWhilePending {
+    bool active{false};
+    void *main_graph{nullptr};   // G_main (reset->cond_init->WHILE), paused
+    void *body_graph{nullptr};   // the WHILE node's body (capture target)
+    unsigned long long handle{0};
+    void *cond_dev{nullptr};     // baked nsolving pointer for the tail launch
+    int32_t max_iterations{0};
+    void *iters_dev{nullptr};
+    void *dbg_dev{nullptr};
+    // §92 整步单图: G_main 中显式加入的条件节点。nested_end 恢复整步捕获时
+    // 必须以它为上游种子(cuStreamBeginCaptureToGraph 的 dependencies 参数
+    // 只描述"捕获期首个节点的上游", 不传 = post 段与 WHILE 并发 — 图拓扑
+    // 缺 while→post 边, 回放期 post 段与 solver 环竞态)。
+    void *cond_node{nullptr};
+  };
+  static StepWhilePending step_while_pending_;
+  // §92 整步单图: 嵌套 WHILE 的窗口间状态(alloc 在整步开窗前; g_whole 暂停/
+  // 恢复引用由 nested begin/end 维护, iters/dbg 在 finalize 释放)。
+  struct StepWhileNested {
+    bool alloc_done{false};
+    void *iters_dev{nullptr};
+    void *dbg_dev{nullptr};
+    void *cond_dev{nullptr};
+    int32_t max_iterations{0};
+  };
+  StepWhileNested step_while_nested_{};
+  // §102 层1: 当前 step_capture_end 关闭的窗口若含 nested WHILE(整步单图),
+  // 物化后须由引擎侧发射一次完成该步 — python 侧 whole 形态无 3 段形态的
+  // pre/iter/post 显式发射序列, 捕获调用否则静默丢步(步序列整体后移,
+  // solver_niter 呈跨步陈旧值)。nested_end 成功恢复后置位; step_capture_end
+  // 消费(单次自动发射)后与 step_capture_begin/abort 复位。
+  bool step_while_nested_captured_{false};
+  // R2 freeze 上传专用 side stream(非 legacy, 非 capturing — 同步上传在
+  // 捕获激活期从 legacy 流发起会触发 legacy 隐式同步语义 → 驱动段错误实测;
+  // side stream + 同步等待 = 构建期立即执行且不与捕获交互)。
+  static void *freeze_upload_stream_;
+  // D6: lazily loaded step-while condition kernels (graph_step_while_cond
+  // fatbin). `step_while_module_` is the CUmodule; the three CUfunctions are
+  // the reset / entry-condition / tail-condition kernels. Null until the
+  // first step_graph_wrap_while call; a failed load stays null and every
+  // wrap attempt re-warns once and reports -1 (caller falls back to eager).
+  void *step_while_module_{nullptr};
+  void *step_while_reset_func_{nullptr};
+  void *step_while_cond_init_func_{nullptr};
+  void *step_while_cond_tail_func_{nullptr};
+  void ensure_step_while_kernels_loaded();
 
  private:
   CompileConfig compile_config_;

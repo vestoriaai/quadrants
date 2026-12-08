@@ -51,6 +51,15 @@ _C1_LANE_MAX = _env_int("QD_C1_LANE_MAX", 16384)
 # carries its eviction guards (died with the entry on FIFO eviction). 0: the
 # legacy per-arg weakref.finalize registration (pre-fix rollback path).
 _C1_LANE_STORE_REF = os.environ.get("QD_C1_LANE_STORE_REF", "1") != "0"
+# perf/launch-trace-hoist (2026-12-02): QD_LAUNCH_TRACE is a process-start debug
+# flag; reading it per launch cost one os.environ dict lookup per kernel call
+# (~650/cycle in the fused-AD cycle). Hoist to import time; set it before the
+# process starts (pytest -k with env prefix / shell export).
+_QD_LAUNCH_TRACE = os.environ.get("QD_LAUNCH_TRACE") == "1"
+# (2026-12-03, 显式流 AD 正确性专项): PRE/POST 范数插桩泛化门(QD_LAUNCH_TRACE_GV_ALL=1)
+_GV_ALL = os.environ.get("QD_LAUNCH_TRACE_GV_ALL") == "1"
+_GV_IN = False
+_adm_gv_all = True
 from dataclasses import _FIELDS  # type: ignore[reportAttributeAccessIssue]
 
 # Must import 'partial' directly instead of the entire module to avoid attribute lookup overhead.
@@ -133,7 +142,7 @@ from ._quadrants_callable import QuadrantsCallable
 from .ast.ast_transformer_utils import KernelCompileContext, KernelCompilePassContext
 
 # Define proxies for fast lookup
-_NONE, _VALIDATION = AutodiffMode.NONE, AutodiffMode.VALIDATION
+_NONE, _VALIDATION, _REVERSE = AutodiffMode.NONE, AutodiffMode.VALIDATION, AutodiffMode.REVERSE
 _FLOAT, _INT, _UINT, _QD_ARRAY, _QD_ARRAY_WITH_GRAD = KernelBatchedArgType
 
 
@@ -403,6 +412,12 @@ class Kernel(FuncBase):
         self.materialized_kernels: dict[CompiledKernelKeyType, KernelCxx] = {}
         self.has_print = False
         self.use_graph: bool = False
+        # M120 per-kernel compile options (qd.kernel(fast_math=, block_dim=,
+        # min_blocks=, maxnreg=)). Written by `_kernel_impl` right after
+        # construction (both primal and adjoint variants); applied onto the
+        # materialized KernelCxx in `materialize` before first compile. None =
+        # inherit the Program-level config with zero behavior change.
+        self._qd_kernel_options: dict | None = None
         # Opt-in flag set by `@qd.kernel(early_return=True)`. When True, the AST transformer rewrites early
         # `return`s (inside runtime if/for/while) into single-exit form (`__ret{i}` slots + `__done` flag +
         # guarded successors) before the regular walk, so warp-style guard-clause code compiles without
@@ -483,13 +498,18 @@ class Kernel(FuncBase):
         # in the parallel ``_c1_lane_refs`` dict (same keys, kept in lockstep)
         # so the entry tuple's historical 6-slot layout is unchanged for
         # downstream consumers that unpack it (mujoqo plan.py).
-        # QD_LAUNCH_FAST=0 disables.
+        # QD_LAUNCH_FAST=1 enables. (2026-12-03, §76 追踪十四: 默认翻 OFF —
+        # C1 stale-args 命中致 from_numpy H2D 写静默失效(12 行复现器, .so
+        # 单变量 A/B 铁证: QD_LAUNCH_FAST=0 即恢复 1.0)。stale 机制 = 新 .so
+        # arg 语义 × C1 缓存宿主指针的交互; 修复前 opt-in。收益 §55.2 已判定
+        # 边缘化(eager ~3.8µs/op)。)
         self._c1_lane: dict | None = (
-            {} if os.environ.get("QD_LAUNCH_FAST", "1") != "0" else None
+            {} if os.environ.get("QD_LAUNCH_FAST", "0") != "0" else None
         )
         self._c1_lane_refs: dict | None = (
             {} if os.environ.get("QD_LAUNCH_FAST", "1") != "0" else None
         )
+        self._c1_lane_grads: dict = {}
         self._c1_last_ctx_key = None
         impl.on_reset(self._on_reset)
 
@@ -510,11 +530,12 @@ class Kernel(FuncBase):
         # runtime memory (Bus error, A58 regression package). The slow path is
         # the semantic authority: drop the whole lane and let it repopulate.
         self._c1_lane = (
-            {} if os.environ.get("QD_LAUNCH_FAST", "1") != "0" else None
+            {} if os.environ.get("QD_LAUNCH_FAST", "0") != "0" else None
         )
         self._c1_lane_refs = (
-            {} if os.environ.get("QD_LAUNCH_FAST", "1") != "0" else None
+            {} if os.environ.get("QD_LAUNCH_FAST", "0") != "0" else None
         )
+        self._c1_lane_grads = {}
         lcbc = getattr(self, "launch_context_buffer_cache", None)
         if lcbc is not None:
             lcbc._launch_ctx_cache.clear()
@@ -573,6 +594,13 @@ class Kernel(FuncBase):
                 # L2 entry from being written for this call.
                 return None
             self.fast_checksum = src_hasher.make_full_cache_key(self._l1_key, narrow_args_hash)
+            # M120: per-kernel compile options change codegen but not the source
+            # or the args hash, so they must split the L2 mapping (fast_checksum
+            # -> frontend_cache_key); otherwise two option variants of the same
+            # source overwrite each other's entry and load the wrong artifact.
+            if self._qd_kernel_options:
+                options_sig = repr(sorted(self._qd_kernel_options.items(), key=lambda kv: kv[0]))
+                self.fast_checksum = src_hasher.hash_iterable_strings((self.fast_checksum, options_sig))
             self.src_ll_cache_observations.cache_key_generated = True
 
             cache_value = src_hasher.load(self.fast_checksum)
@@ -755,6 +783,17 @@ class Kernel(FuncBase):
                 if _pass == 1:
                     assert key not in self.materialized_kernels
                     self.materialized_kernels[key] = quadrants_kernel
+                    # M120: forward per-kernel compile options onto the C++
+                    # Kernel before its first (lazy, at launch) compile. Options
+                    # enter the C++ offline-cache key, so cached variants stay
+                    # disjoint.
+                    if self._qd_kernel_options:
+                        quadrants_kernel.set_kernel_options(
+                            fast_math=self._qd_kernel_options.get("fast_math"),
+                            block_dim=self._qd_kernel_options.get("block_dim"),
+                            min_blocks=self._qd_kernel_options.get("min_blocks"),
+                            maxnreg=self._qd_kernel_options.get("maxnreg"),
+                        )
                     self._struct_ndarray_launch_info_by_key[key] = kernel_ctx.current_pass.struct_ndarray_launch_info
                     # Both folds bring data_oriented member accesses into the kernel's used-flat-names set, which
                     # dataclass-arg expansion is the only other contributor to. Without them the narrow args hash walks
@@ -823,6 +862,7 @@ class Kernel(FuncBase):
         qd_stream=None,
         _resume_from_checkpoint: int | None = None,
     ) -> Any:
+        global _GV_IN
         assert len(args) == len(self.arg_metas), f"{len(self.arg_metas)} arguments needed but {len(args)} provided"
 
         callbacks: list[Callable[[], None]] = []
@@ -846,25 +886,51 @@ class Kernel(FuncBase):
             args_hash = (*args_hash, *grad_ids)
         # A85/A86: launch 期 grad 缓冲身份追踪(QD_LAUNCH_TRACE=1 门控; 追踪 reverse
         # 链 launch 序/grad 绑定 id/可注册 runtime.a86_watch={id(arr): 名} 看范数流)
-        if os.environ.get("QD_LAUNCH_TRACE") == "1":
+        # (2026-12-03, 显式流 AD 正确性专项 §六十二): 插桩双门改运行时读 —
+        # QD_TRACE_GB=1 打发射序行(逐调用), QD_TRACE_GV=1 打全 ndarray 参数
+        # PRE/POST 范数(数据面+grad 面反向逐核 checksum 用)。QD_LAUNCH_TRACE
+        # 保留单一职责 = 导入期禁 C1 fast lane(捕获/trace 协议前置)。
+        if os.environ.get("QD_TRACE_GB") == "1":
             _adm = str(getattr(self, "autodiff_mode", ""))
             _nm = getattr(self.func, '__name__', '?')
             _gi = [(k, id(arg.grad) if getattr(arg, 'grad', None) is not None else None)
                    for k, arg in zip(range(len(args)), args)
                    if hasattr(arg, 'grad')]
             print(f"  [gb] {'REV' if 'REVERSE' in _adm else 'fwd'} {_nm}#{id(self) % 100000}: {_gi}", flush=True)
-            if 'REVERSE' in _adm:
-                import numpy as _np
-                _watch = getattr(impl.get_runtime(), "a86_watch", None)
-                if _watch:
-                    _pre = [(f"{_watch.get(id(a), '?')}@{k}", float(_np.linalg.norm(a.grad.to_numpy())))
-                            for k, a in zip(range(len(args)), args) if getattr(a, 'grad', None) is not None]
-                    print(f"  [gv] PRE  {_nm}: {_pre}", flush=True)
-                    _cb = lambda: print(f"  [gv] POST {_nm}: "
-                                        + str([(f"{_watch.get(id(a), '?')}@{k}", float(_np.linalg.norm(a.grad.to_numpy())))
-                                               for k, a in zip(range(len(args)), args)
-                                               if getattr(a, 'grad', None) is not None]), flush=True)
+        if os.environ.get("QD_TRACE_GV") == "1" and not _GV_IN:
+            _GV_IN = True
+            _adm = str(getattr(self, "autodiff_mode", ""))
+            _nm = getattr(self.func, '__name__', '?')
+            import numpy as _np
+            _watch = getattr(impl.get_runtime(), "a86_watch", None)
+            if _watch:
+                # §六十 GV_ALL 泛化: 对全部 ndarray 参数(含无 grad 的数据缓冲)
+                # 做 PRE/POST 范数 — 反向链数据面 1e-4 分叉的写入核定位。
+                # _GV_IN 重入闸: _norms 的 to_numpy 会发射 ext_arr 核, 防递归爆炸。
+                try:
+                    def _norms():
+                        out = []
+                        for k, a in zip(range(len(args)), args):
+                            nm = _watch.get(id(a))
+                            if nm is None:
+                                g = getattr(a, "grad", None)
+                                nm = _watch.get(id(g)) if g is not None else None
+                            if nm is None:
+                                continue
+                            arr = a.grad if (getattr(a, "grad", None) is not None and _watch.get(id(a)) is None) else a
+                            try:
+                                out.append((f"{nm}@{k}", float(_np.linalg.norm(arr.to_numpy()))))
+                            except Exception:
+                                out.append((f"{nm}@{k}", float("nan")))
+                        return out
+                    print(f"  [gv] PRE  {_nm}: {_norms()}", flush=True)
+                    _cb = lambda: print(f"  [gv] POST {_nm}: {_norms()}", flush=True)
                     callbacks.append(_cb)
+                finally:
+                    _GV_IN = False
+        # Stale-cache guard for mutable structs containing ndarrays. Frozen dataclass fields cannot be reassigned, so
+        # id(struct) in args_hash is already sufficient. For mutable structs, ndarray attributes can change between
+        # calls while the struct id stays the same, so we fold the live ndarray id(s) into the hash.
         # Stale-cache guard for mutable structs containing ndarrays. Frozen dataclass fields cannot be reassigned, so
         # id(struct) in args_hash is already sufficient. For mutable structs, ndarray attributes can change between
         # calls while the struct id stays the same, so we fold the live ndarray id(s) into the hash.
@@ -1072,7 +1138,7 @@ class Kernel(FuncBase):
                 prog.launch_kernel(compiled_kernel_data, launch_ctx)
             finally:
                 if stream_handle:
-                    prog.set_current_cuda_stream(0)
+                    prog.reset_current_cuda_stream()
         except Exception as e:
             e = handle_exception_from_cpp(e)
             if impl.get_runtime().print_full_traceback:
@@ -1178,6 +1244,7 @@ class Kernel(FuncBase):
         # (``_c1_lane_refs``, same keys) can never fall out of lockstep.
         self._c1_lane.pop(key, None)
         self._c1_lane_refs.pop(key, None)
+        self._c1_lane_grads.pop(key, None)
 
     def _c1_lane_pop_oldest(self) -> None:
         # FIFO bound (QD_C1_LANE_MAX): the evicted guard row dies with the
@@ -1186,6 +1253,7 @@ class Kernel(FuncBase):
         old = next(iter(self._c1_lane))
         self._c1_lane.pop(old, None)
         self._c1_lane_refs.pop(old, None)
+        self._c1_lane_grads.pop(old, None)
 
     def _c1_maybe_populate(self, py_args, key, kernel_cpp, compiled_kernel_data):
         """Fill the C1a fast lane for this args identity, if fully eligible.
@@ -1201,6 +1269,17 @@ class Kernel(FuncBase):
         """
         if self._mutable_nd_cached_val or self._tensor_unwrap_indices:
             return
+        # perf/populate-tape 门(2026-12-02): tape 活跃窗口的发射在命中门处已被
+        # 排除(target_tape 检查 — midlayer 需拦截记账), 其 lane 条目在该窗口内
+        # 永无命中可能 ⇒ populate 纯空转(实测 AD 周期 477 次无用填充 ~+1ms)。
+        if self.runtime.target_tape is not None:
+            return
+        # perf/grad-gen lane 恢复(2026-12-02): grad 伴随数组重新入 lane。
+        # 两个旧方案都被实测否决: ①grad 弱引用群(populate 侧 +2.6ms)②逐命中
+        # getattr 校验(~2ms/cycle)。现行方案 = 全局 grad 代数(impl impl.py
+        # PyQuadrants.grad_generation, Ndarray._set_grad bump — 仅场创建路径,
+        # 稳态 AD 周期原地清零不换对象 ⇒ 代数恒定): populate 记代数、命中一次
+        # 整数比较。任何 grad 替换(罕见)自动失效后续命中, 全路径语义权威兜底。
         if self.graph_do_while_levels or self.use_graph:
             return  # graph/do-while launches carry per-launch ctx wiring the lane does not replicate
         if self._struct_ndarray_launch_info_by_key.get(key):
@@ -1210,10 +1289,10 @@ class Kernel(FuncBase):
             if compiled_kernel_data is None:
                 return
         t_kernel = self.materialized_kernels[key]
-        # The lane key is the bare arg ids; a ctx key extended by grad or struct-member
-        # ids carries state the lane cannot re-validate on hit, so such keys stay off it.
+        # Accept bare arg ids plus optional ndarray .grad companion ids (validated on hit).
         ctx_key = self._c1_last_ctx_key
-        if ctx_key is None or len(ctx_key) != len(py_args) + 2:
+        grad_pairs = tuple((i, id(g)) for i, a in enumerate(py_args) if (g := getattr(a, "grad", None)) is not None)
+        if ctx_key is None or len(ctx_key) != len(py_args) + 2 + len(grad_pairs):
             return
         cached_ctx = self.launch_context_buffer_cache._launch_ctx_cache.get(ctx_key)
         if cached_ctx is None:
@@ -1233,24 +1312,18 @@ class Kernel(FuncBase):
                 return  # unknown unweakrefable ref type: stay conservative
             scalars.append((None, None))
         args_hash = tuple(id(a) for a in py_args)
+        gen = impl.get_runtime().grad_generation
         if _C1_LANE_STORE_REF:
-            # New default: plain weakrefs live in the parallel ``_c1_lane_refs``
-            # dict (same key) and pop both dicts via callback on arg death.
-            # Nothing enters the class-level global ``weakref.finalize._registry``,
-            # and FIFO eviction kills the weakrefs together with the entry, so a
-            # callback can never fire on a newer entry that reused the same id
-            # hash (that requires all old keyed args dead first -- live ids are
-            # unique). The lane entry tuple itself keeps its historical 6-slot
-            # layout: downstream consumers unpack it directly (mujoqo plan.py).
             refs = []
             for a in py_args:
                 if not isinstance(a, (int, float, bool)):
                     refs.append(ReferenceType(a, partial(_c1_lane_evict, self._c1_lane, self._c1_lane_refs, args_hash)))
-            self._c1_lane[args_hash] = (t_kernel, cached_ctx, kernel_cpp, compiled_kernel_data, tuple(scalars), impl.get_runtime().prog)
+            self._c1_lane[args_hash] = (t_kernel, cached_ctx, kernel_cpp, compiled_kernel_data, tuple(scalars), impl.get_runtime().prog, gen)
             self._c1_lane_refs[args_hash] = tuple(refs)
+            self._c1_lane_grads.pop(args_hash, None)
         else:
-            # Pre-fix rollback: per-arg weakref.finalize in the global registry.
-            self._c1_lane[args_hash] = (t_kernel, cached_ctx, kernel_cpp, compiled_kernel_data, tuple(scalars), impl.get_runtime().prog)
+            self._c1_lane[args_hash] = (t_kernel, cached_ctx, kernel_cpp, compiled_kernel_data, tuple(scalars), impl.get_runtime().prog, gen)
+            self._c1_lane_grads.pop(args_hash, None)
             for a in py_args:
                 if not isinstance(a, (int, float, bool)):
                     _wk.finalize(a, _c1_lane_pop, self._c1_lane, args_hash)
@@ -1270,6 +1343,7 @@ class Kernel(FuncBase):
     # Thus this part needs to be fast. (i.e. < 3us on a 4 GHz x64 CPU)
     @_shell_pop_print
     def __call__(self, *py_args, **kwargs) -> Any:
+        global _GV_IN
         qd_stream = kwargs.pop("qd_stream", None)
         # C1a fast lane (QD_LAUNCH_FAST, default on): replay a fully-bound
         # launch for a previously-seen args identity tuple. Eligibility is
@@ -1280,30 +1354,37 @@ class Kernel(FuncBase):
         # (tape / fwd_mode / checkpoints / stream) are re-checked here each
         # call; any miss falls through to the full path below, which remains
         # the semantic authority.
+        # plan-F lane 范围修正(2026-12-02): 恢复原始门(_NONE 且无 tape)。
+        # _REVERSE lane 实测为纯开销(默认周期反向走 plan fast_call 绕过
+        # __call__; eager 反向的 fresh-args 发射恒 miss → weakref 群重填,
+        # ~+2ms/cycle)。需要 eager 反向 lane 时 QD_REVERSE_LANE=1 opt-in。
+        _rev_lane = _REVERSE == self.autodiff_mode and os.environ.get(
+            "QD_REVERSE_LANE", "0") == "1"
         if self._c1_lane is not None and qd_stream is None and not self.use_checkpoints \
                 and not self.graph_do_while_levels and not self.use_graph \
-                and self.autodiff_mode == _NONE \
-                and self.runtime.target_tape is None and not self.runtime.fwd_mode_manager:
+                and (self.autodiff_mode == _NONE or _rev_lane) \
+                and (self.autodiff_mode == _REVERSE or self.runtime.target_tape is None) \
+                and not self.runtime.fwd_mode_manager \
+                and not _QD_LAUNCH_TRACE:
             if _C1DBG2:
                 fn = getattr(self, 'func', None)
                 print('DBG gate PASS:', fn.__name__ if fn else '?', 'ug=', self.use_graph, 'gdl=', self.graph_do_while_levels)
             lane_get = self._c1_lane.get
             key_ids = tuple([id(a) for a in py_args])
             entry = lane_get(key_ids)
+            if entry is not None and entry[6] != impl.get_runtime().grad_generation:
+                # perf/grad-gen: populate 后发生过任意 grad 替换 — 保守失效。
+                self._c1_lane_pop_key(key_ids)
+                entry = None
             if entry is not None:
-                if _C1DBG2:
-                    fn2 = getattr(self, 'func', None)
-                    print('DBG fast HIT:', fn2.__name__ if fn2 else '?')
-            if entry is not None:
-                t_kernel, cached_ctx, kernel_cpp, ckd, scalars, entry_prog = entry
-                # Program-swap guard: entries bind raw pointers into the program
-                # that filled them. A hit under a different program (any path
-                # that swaps programs without reset()) must fall through.
+                t_kernel, cached_ctx, kernel_cpp, ckd, scalars, entry_prog, _gen = entry
                 if entry_prog is not impl.get_runtime().prog:
                     self._c1_lane_pop_key(key_ids)
                     entry = None
+            # grad 新鲜度 = 全局代数比较(上方 entry[6] 检查, O(1)); 
+            #Ndarray._set_grad 唯一 bump 点(场创建), 稳态周期零成本。
             if entry is not None:
-                t_kernel, cached_ctx, kernel_cpp, ckd, scalars, _ = entry
+                t_kernel, cached_ctx, kernel_cpp, ckd, scalars, _, _gen2 = entry
                 for (sid, sval), a in zip(scalars, py_args):
                     if sid is None:
                         continue  # ref-type arg, guarded by its weakref death callback
@@ -1312,10 +1393,12 @@ class Kernel(FuncBase):
                         self._c1_lane_pop_key(key_ids)
                         entry = None
                         break
+                # plan-F 修正(2026-12-02): tape 活跃的 _NONE 内核已在门处排除
+                # (见上) — plan 录制器的 midlayer 依赖 Kernel.launch_kernel/
+                # make_launch_context 拦截做 capture 预绑定记账, lane 命中绕过它
+                # (plan_ad_ift pair_capture=0 实录); 门排除而非命中后弹, 避免
+                # "命中→弹→全路径→重填(weakref 群)"的逐发射抖动。
                 if entry is not None:
-                    if _C1DBG:
-                        fn = getattr(self, 'func', None)
-                        print('DBG fast hit:', fn.__name__ if fn else '?', 'ntotal_args=', len(py_args))
                     ctx = t_kernel.make_launch_context()
                     ctx.copy(cached_ctx)
                     prog = impl.get_runtime().prog
@@ -1425,7 +1508,9 @@ class Kernel(FuncBase):
 
         enforced_opt_level = False
         if self.autodiff_mode != _NONE and impl.current_cfg().opt_level == 0:
-            _logging.warn("""opt_level = 1 is enforced to enable gradient computation.""")
+            if not getattr(Kernel, "_warned_opt_level_ad", False):
+                _logging.warn("""opt_level = 1 is enforced to enable gradient computation.""")
+                Kernel._warned_opt_level_ad = True
             impl.current_cfg().opt_level = 1
             enforced_opt_level = True
         # cuda bring-up CPU-10 补充 23: the enforcement above used to mutate the

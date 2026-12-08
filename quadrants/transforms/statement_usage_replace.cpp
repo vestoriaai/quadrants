@@ -57,6 +57,9 @@ class StatementUsageReplace : public IRVisitor {
   }
 
   void visit(OffloadedStmt *stmt) override {
+    if (stmt->end_stmt == old_stmt) {
+      stmt->end_stmt = new_stmt;
+    }
     stmt->all_blocks_accept(this);
   }
 
@@ -71,6 +74,11 @@ class StatementUsageReplace : public IRVisitor {
     // statements inside old_stmt->parent
     QD_ASSERT(old_stmt->parent != nullptr);
     old_stmt->parent->accept(&replacer);
+    if (auto *parent_off = dynamic_cast<OffloadedStmt *>(old_stmt->parent->parent_stmt())) {
+      if (parent_off->end_stmt == old_stmt) {
+        parent_off->end_stmt = new_stmt;
+      }
+    }
     auto current_block = old_stmt->parent->parent_block();
 
     // statements outside old_stmt->parent: bottom-up

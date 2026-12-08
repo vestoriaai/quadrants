@@ -291,6 +291,22 @@ std::string get_hashed_offline_cache_key(const CompileConfig &config,
   auto compile_config_key = get_offline_cache_key_of_compile_config(config);
   auto device_caps_key = get_offline_cache_key_of_device_caps(caps);
   std::string autodiff_mode = std::to_string(static_cast<std::size_t>(kernel->autodiff_mode));
+  // M120: per-kernel compile options (`qd.kernel(fast_math=, block_dim=,
+  // min_blocks=, maxnreg=)`). Appended ONLY when at least one option is set so
+  // default-path keys stay byte-identical with pre-M120 cache entries (the
+  // cache is shared across venvs); a set option changes codegen, so A/B
+  // variants must not collide (cache cross-contamination guard).
+  std::string kernel_options_key;
+  if (kernel != nullptr && kernel->compile_options.any_set()) {
+    const auto &opts = kernel->compile_options;
+    std::ostringstream opts_oss;
+    opts_oss << "kopts:";
+    opts_oss << "fast_math=" << (opts.fast_math.has_value() ? (*opts.fast_math ? "1" : "0") : "-") << ";";
+    opts_oss << "block_dim=" << opts.block_dim.value_or(-1) << ";";
+    opts_oss << "min_blocks=" << opts.min_blocks.value_or(-1) << ";";
+    opts_oss << "maxnreg=" << opts.maxnreg.value_or(-1);
+    kernel_options_key = opts_oss.str();
+  }
   picosha2::hash256_one_by_one hasher;
   hasher.process(compile_config_key.begin(), compile_config_key.end());
   hasher.process(device_caps_key.begin(), device_caps_key.end());
@@ -298,6 +314,7 @@ std::string get_hashed_offline_cache_key(const CompileConfig &config,
   hasher.process(kernel_rets_string.begin(), kernel_rets_string.end());
   hasher.process(kernel_body_string.begin(), kernel_body_string.end());
   hasher.process(autodiff_mode.begin(), autodiff_mode.end());
+  hasher.process(kernel_options_key.begin(), kernel_options_key.end());
   hasher.finish();
 
   auto res = picosha2::get_hash_hex_string(hasher);

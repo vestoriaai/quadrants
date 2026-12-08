@@ -433,6 +433,12 @@ class PyQuadrants:
     def __init__(self, kernels=None):
         self.materialized = False
         self._prog: Program | None = None
+        # perf/grad-gen (2026-12-02, AD 冲顶): 全局 grad 替换代数。Ndarray._set_grad
+        # (场创建路径)每次调用 bump; C1 lane 命中侧一次整数比较即可察觉任意
+        # grad 替换 — 替代逐命中 getattr 校验(实测 ~2ms/cycle)与 grad 弱引用群
+        # (populate 侧 +2.6ms)。稳态 AD 周期 grad 对象身份不变(clear_all_gradients
+        # 原地清零), 代数恒定 ⇒ lane 命中零额外成本。
+        self.grad_generation = 0
         # Program generation: bumped on every ``reset()`` (i.e. every re-``qd.init``). Python
         # objects that own C++ state tied to a specific Program (``Field``) record the
         # generation they were created under and refuse to operate once it is stale. Without

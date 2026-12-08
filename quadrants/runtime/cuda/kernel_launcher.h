@@ -26,6 +26,28 @@ class KernelLauncher : public LLVM::KernelLauncher {
     void *arg_buffer_dev_ptr{nullptr};
     std::size_t arg_buffer_capacity{0};
     void *runtime_context_dev_ptr{nullptr};
+    // CPU-10 补充 26 (cuda bring-up capture line): pinned host staging. During
+    // stream capture, pageable HtoD/DtoH are synchronous and therefore
+    // forbidden — the per-launch arg/result staging used to be plain heap
+    // (pageable), which both blocked capture and serialized every eager launch
+    // (~222 pageable copies/step on the humanoid bench). Per-handle pinned
+    // scratch keyed to ONE stream (stream change ⇒ ephemeral fallback, race
+    // note above still applies). QD_LAUNCHER_PINNED=0 reverts.
+    char *pinned_host_arg{nullptr};
+    std::size_t pinned_host_arg_cap{0};
+    char *pinned_host_result{nullptr};
+    std::size_t pinned_host_result_cap{0};
+    void *scratch_stream{nullptr};
+    // perf/arg-skip (2026-12-02, AD 冲顶): 上次上传到 `arg_buffer_dev_ptr` 的参数
+    // 字节影子。稳态仿真周期里绝大多数发射的参数块逐字节不变(模型常量 + 稳定
+    // ndarray 指针), memcmp 命中即可跳过 host memcpy + H2D 上传(device scratch
+    // 持有同样字节, 同流序内核读到相同内容)。精确 memcmp(非哈希) ⇒ 零误判面。
+    // 仅 use_persistent_scratch 路径有效(ephemeral 每次新分配)。捕获路径已
+    // 内建同样的 step-invariant 纪律(capture_arg_fast), 此处扩展到 eager。
+    // QD_ARG_SKIP=0 回退。
+    char *arg_shadow{nullptr};
+    std::size_t arg_shadow_cap{0};
+    bool arg_shadow_valid{false};
   };
 
  public:

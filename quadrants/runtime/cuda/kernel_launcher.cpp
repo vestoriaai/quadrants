@@ -1,8 +1,11 @@
 #include <map>
 
+#include <cstring>
+#include "llvm/IR/Constants.h"
 #include "quadrants/runtime/cuda/kernel_launcher.h"
 #include "quadrants/runtime/cuda/cuda_utils.h"
 #include "quadrants/rhi/cuda/cuda_context.h"
+#include "quadrants/rhi/common/host_memory_pool.h"
 #include "quadrants/rhi/cuda/cuda_driver.h"
 #include "quadrants/rhi/cuda/cuda_stream_pin.h"
 #include "quadrants/runtime/llvm/llvm_runtime_executor.h"
@@ -11,6 +14,9 @@
 #include "quadrants/program/program.h"
 
 #include <vector>
+#include <optional>
+#include <limits>
+#include <algorithm>
 
 namespace quadrants::lang {
 namespace cuda {
@@ -28,17 +34,52 @@ namespace {
 // backend's heap footprint.
 constexpr std::size_t kAdStackMaxConcurrentThreads = 65536;
 
+// [cap-br] 诊断: 捕获窗内发射的参数缓冲全字 dump(仅 QD_CAPTURE_BACKTRACE).
+// ndarray_to_ndarray 族全字打印, 其余只打前两字(量控).
+inline void _capbr_dump(const char *branch, const char *kernel, std::size_t size, void *dev_ptr,
+                        const void *host_bytes) {
+  if (std::getenv("QD_CAPTURE_BACKTRACE") == nullptr) {
+    return;
+  }
+  const bool full = std::strstr(kernel, "ndarray_to_ndarray") != nullptr || std::strstr(kernel, "_seg_") != nullptr;
+  const std::size_t n = size / 8;
+  std::fprintf(stderr, "[cap-br] %s kernel=%s size=%zu dev=%p launch_stream=%p words=[", branch, kernel, size,
+               dev_ptr, (void *)CUDAContext::get_instance().get_stream());
+  for (std::size_t i = 0; i < n && (full || i < 2); i++) {
+    std::uint64_t w = 0;
+    if (host_bytes != nullptr) {
+      std::memcpy(&w, reinterpret_cast<const uint8_t *>(host_bytes) + i * 8, 8);
+    }
+    std::fprintf(stderr, "%s%016lx", i ? "," : "", static_cast<unsigned long>(w));
+  }
+  std::fprintf(stderr, "]\n");
+}
+
 // Resolve the tight thread count for a task's adstack sizing. For dynamic-bound range_for the begin / end
 // i32 values live in `runtime->temporaries` on device; the launcher fetches them via a 4-byte DtoH memcpy
 // each (dominated by the kernel-launch overhead that follows and only paid for kernels that actually use an
 // adstack under a dynamic iteration range). Const-bound range_for and non-range_for tasks use the codegen-
 // computed `static_num_threads`.
-std::size_t resolve_num_threads(const AdStackSizingInfo &info, LlvmRuntimeExecutor *executor) {
+std::size_t resolve_num_threads(const AdStackSizingInfo &info, LlvmRuntimeExecutor *executor,
+                               const std::optional<std::int64_t> &demoted_end = std::nullopt) {
   std::size_t base = info.static_num_threads;
   if (info.dynamic_gpu_range_for) {
     std::int32_t begin = info.begin_const_value;
     std::int32_t end = info.end_const_value;
-    if (info.begin_offset_bytes >= 0 || info.end_offset_bytes >= 0) {
+    if (quadrants::lang::program_capture_depth() > 0 &&
+        (info.begin_offset_bytes >= 0 || info.end_offset_bytes >= 0)) {
+      // R-DEF-1 fix (2026-12-04, cuda-bringup; ledger §83.1.5): the DtoH +
+      // stream_synchronize below is capture-illegal on the window stream
+      // (CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED — aborts the whole capture,
+      // probe_rev_graph3 launch 140/140 kern ws-reset grad: dynamic begin +
+      // adstack). In-window, skip the fetch entirely and fall back to the
+      // conservative static sizing: heap rows are clamped to the launched
+      // thread count anyway (`min(iter, static_num_threads)`), so skipping
+      // the refinement is always memory-safe, never correctness-affecting.
+      // Outside capture windows the DtoH refinement runs exactly as before.
+      begin = 0;
+      end = std::numeric_limits<std::int32_t>::max();
+    } else if (info.begin_offset_bytes >= 0 || info.end_offset_bytes >= 0) {
       auto *active_stream = CUDAContext::get_instance().get_stream();
       auto *temp_dev_ptr = reinterpret_cast<uint8_t *>(executor->get_runtime_temporaries_device_ptr());
       if (info.begin_offset_bytes >= 0) {
@@ -50,18 +91,142 @@ std::size_t resolve_num_threads(const AdStackSizingInfo &info, LlvmRuntimeExecut
                                                                sizeof(std::int32_t), active_stream);
       }
       CUDADriver::get_instance().stream_synchronize(active_stream);
+    } else if (demoted_end.has_value()) {
+      // F7: demoted dynamic end - the gtmp slots were never allocated, so
+      // both offsets are -1; the host-evaluated RPN end (range_bound) is the
+      // authority. Without this the heap sizing collapses to zero rows and
+      // adstack-bearing reverse tasks corrupt their save/restore slots.
+      end = static_cast<std::int32_t>(std::clamp<std::int64_t>(*demoted_end, std::numeric_limits<std::int32_t>::min(),
+                                                               std::numeric_limits<std::int32_t>::max()));
     }
     // Clamp the logical iteration count to the launched thread count: adstack slices are indexed by
     // `linear_thread_idx()` (`block_idx * block_dim + thread_idx`), so only `static_num_threads = grid_dim * block_dim`
-    // slices can ever be touched concurrently. A logical range much larger than the launch size does not need more heap
-    // than `static_num_threads * per_thread_stride`; allocating the logical count would over-commit memory and trip OOM
-    // paths for no gain.
+    // slices can ever be touched concurrently. A logical range much larger than the launch size does not need more
+    // heap than `static_num_threads * per_thread_stride`; allocating the logical count would over-commit memory and
+    // trip OOM paths for no gain.
     std::size_t iter = end > begin ? static_cast<std::size_t>(end - begin) : 0;
     base = std::min(iter, info.static_num_threads);
   }
   // Match the SPIR-V advisory cap on adstack-bearing kernels so the heap footprint scales with
   // `kAdStackMaxConcurrentThreads * stride` instead of `saturating_grid_dim * block_dim * stride`.
   return std::min(base, kAdStackMaxConcurrentThreads);
+}
+
+// F7 (2026-12-04, cuda-bringup): host-evaluate the demoted dynamic range end
+// (OffloadedTask::range_bound, post-order RPN serialized by codegen_cuda,
+// see ledger §76.20) from the launch args. Sources mirror the SPIR-V
+// launcher's end_shape_product / end_scalar_arg_product resolution: scalar
+// kernel args and ndarray shape slots, read via get_struct_arg_host (host
+// backing buffer - safe after the arg_buffer device swap in
+// launch_llvm_kernel). Returns ok=false when the RPN cannot be evaluated
+// (stack anomaly, div-by-zero, arg lookup failure) - the caller keeps the
+// codegen grid and skips nothing.
+std::int64_t eval_range_bound_ops(const std::vector<RangeBoundOp> &ops, LaunchContextBuilder &ctx, bool *ok) {
+  std::vector<std::int64_t> stk;
+  *ok = true;
+  for (const auto &op : ops) {
+    if (op.kind == 0) {  // Const
+      stk.push_back(op.val);
+      continue;
+    }
+    if (op.kind == 1) {  // ArgScalar(arg0 = arg id, arg1 = width bytes, val = is_signed)
+      try {
+        if (op.arg1 == 8) {
+          stk.push_back(op.val ? ctx.get_struct_arg_host<std::int64_t>({op.arg0})
+                               : static_cast<std::int64_t>(ctx.get_struct_arg_host<std::uint64_t>({op.arg0})));
+        } else {
+          stk.push_back(op.val ? static_cast<std::int64_t>(ctx.get_struct_arg_host<std::int32_t>({op.arg0}))
+                               : static_cast<std::int64_t>(ctx.get_struct_arg_host<std::uint32_t>({op.arg0})));
+        }
+      } catch (...) {
+        *ok = false;
+        return 0;
+      }
+      continue;
+    }
+    if (op.kind == 2) {  // ArgShape(arg0 = arg id, arg1 = axis)
+      try {
+        stk.push_back(static_cast<std::int64_t>(ctx.get_struct_arg_host<std::int32_t>(
+            {op.arg0, TypeFactory::SHAPE_POS_IN_NDARRAY, op.arg1})));
+      } catch (...) {
+        *ok = false;
+        return 0;
+      }
+      continue;
+    }
+    // Binary op (kind-3: Mul Add Sub Max Min Shl Shr Sar And Or Div Floordiv Mod)
+    if (stk.size() < 2) {
+      *ok = false;
+      return 0;
+    }
+    const std::int64_t r = stk.back();
+    stk.pop_back();
+    const std::int64_t l = stk.back();
+    stk.pop_back();
+    std::int64_t v = 0;
+    switch (op.kind) {
+      case 3:
+        v = l * r;
+        break;
+      case 4:
+        v = l + r;
+        break;
+      case 5:
+        v = l - r;
+        break;
+      case 6:
+        v = std::max(l, r);
+        break;
+      case 7:
+        v = std::min(l, r);
+        break;
+      case 8:
+        v = r >= 0 && r < 64 ? l << r : 0;
+        break;
+      case 9:
+        v = r >= 0 && r < 64 ? static_cast<std::int64_t>(static_cast<std::uint64_t>(l) >> r) : 0;
+        break;
+      case 10:
+        v = r >= 0 && r < 64 ? l >> r : 0;
+        break;
+      case 11:
+        v = l & r;
+        break;
+      case 12:
+        v = l | r;
+        break;
+      case 13:
+        if (r == 0) {
+          *ok = false;
+          return 0;
+        }
+        v = l / r;
+        break;
+      case 14:  // floordiv (floor semantics)
+        if (r == 0) {
+          *ok = false;
+          return 0;
+        }
+        v = l / r - ((l % r) != 0 && ((l < 0) != (r < 0)) ? 1 : 0);
+        break;
+      case 15:  // mod (floordiv-consistent remainder)
+        if (r == 0) {
+          *ok = false;
+          return 0;
+        }
+        v = l - (l / r - ((l % r) != 0 && ((l < 0) != (r < 0)) ? 1 : 0)) * r;
+        break;
+      default:
+        *ok = false;
+        return 0;
+    }
+    stk.push_back(v);
+  }
+  if (stk.size() != 1) {
+    *ok = false;
+    return 0;
+  }
+  return stk.back();
 }
 
 }  // namespace
@@ -102,10 +267,48 @@ void KernelLauncher::launch_offloaded_tasks(LaunchContextBuilder &ctx,
   }
 
   // Per-task adstack setup + grid-dim capping. Shared by serial and stream-parallel paths.
-  auto prepare_task = [&](std::size_t task_index, const OffloadedTask &task) -> int {
+  // F7: `demoted_end` (out) reports the host-evaluated dynamic range end and
+  // `demoted_empty` whether the evaluated range is empty (serial path skips
+  // the launch; group paths launch a single block - the prologue loop guard
+  // makes that a no-op, and skipping mid-group would break fork/join
+  // bookkeeping).
+  auto prepare_task = [&](std::size_t task_index, const OffloadedTask &task,
+                          std::optional<std::int64_t> *demoted_end = nullptr,
+                          bool *demoted_empty = nullptr) -> int {
     int effective_grid_dim = task.grid_dim;
+    if (demoted_empty != nullptr) {
+      *demoted_empty = false;
+    }
+    std::optional<std::int64_t> f7_end;
+    if (task.range_bound.valid && !task.range_bound.end_ops.empty() && task.range_bound.const_begin) {
+      bool ok = false;
+      const std::int64_t end = eval_range_bound_ops(task.range_bound.end_ops, ctx, &ok);
+      if (ok) {
+        f7_end = end;
+        if (demoted_end != nullptr) {
+          *demoted_end = end;
+        }
+        if (task.block_dim > 0) {
+          // F7: compact grid from the host-evaluated iteration count (§21.13
+          // 宿主紧凑 grid_dim). The prologue loop guard makes any grid >= 1
+          // correct; this only right-sizes the dispatch.
+          const std::int64_t iter = end - task.range_bound.begin_value;
+          if (iter <= 0) {
+            if (demoted_empty != nullptr) {
+              *demoted_empty = true;
+            }
+            effective_grid_dim = 1;
+          } else {
+            const std::int64_t blocks = (iter + task.block_dim - 1) / task.block_dim;
+            effective_grid_dim =
+                static_cast<int>(std::min<std::int64_t>(static_cast<std::int64_t>(task.grid_dim),
+                                                        std::max<std::int64_t>(1, blocks)));
+          }
+        }
+      }
+    }
     if (!task.ad_stack.allocas.empty()) {
-      std::size_t n = resolve_num_threads(task.ad_stack, executor);
+      std::size_t n = resolve_num_threads(task.ad_stack, executor, f7_end);
       // Pass the device-side `RuntimeContext` pointer through to the adstack sizer kernel. Without it the sizer
       // launches with a host pointer and the next DtoH sync trips `CUDA_ERROR_ILLEGAL_ADDRESS ...
       // memcpy_device_to_host` on GPUs whose driver + kernel cannot coherently access pageable host memory (the HMM
@@ -180,8 +383,24 @@ void KernelLauncher::launch_offloaded_tasks(LaunchContextBuilder &ctx,
   auto *active_stream = CUDAContext::get_instance().get_stream();
   for (size_t i = 0; i < offloaded_tasks.size();) {
     const auto &task = offloaded_tasks[i];
-    if (task.stream_parallel_group_id == 0) {
-      int effective_grid_dim = prepare_task(i, task);
+    // CPU-10 补充 27: inside a whole-step capture window the fork/join pool
+    // streams are NOT capturing — in RELAXED capture mode their launches would
+    // run immediately, outside the graph, and a poisoned-window eager re-run
+    // would then execute them twice. Serialize the group on the capture stream
+    // instead: the captured graph keeps exactly-once semantics (serial order
+    // is a superset of the fork/join ordering), at the cost of the section
+    // overlap for this one captured launch.
+    if (task.stream_parallel_group_id == 0 || quadrants::lang::program_capture_depth() > 0) {
+      std::optional<std::int64_t> f7_demoted_end;
+      bool f7_demoted_empty = false;
+      int effective_grid_dim = prepare_task(i, task, &f7_demoted_end, &f7_demoted_empty);
+      // F7 空区间跳过 (§21.13): host-evaluated empty range - the task has no
+      // work; skip the dispatch entirely. Deterministic per launch args, so
+      // capture-time and replay-time sequences stay identical.
+      if (f7_demoted_empty) {
+        i++;
+        continue;
+      }
       QD_TRACE("Launching kernel {}<<<{}, {}>>>", task.name, effective_grid_dim, task.block_dim);
       cuda_module->launch(task.name, effective_grid_dim, task.block_dim, task.dynamic_shared_array_bytes,
                           {&ctx.get_context()}, {});
@@ -356,6 +575,21 @@ void KernelLauncher::launch_llvm_kernel(Handle handle, LaunchContextBuilder &ctx
   // disengaged and main's sync semantics remain untouched. Closes the cross-stream-visibility break that
   // `cuMemAllocAsync`-pool buffers show on pre-Ampere hardware (Turing T4 faults at `cuLaunchKernel` with
   // `illegal-address` when consumer + producer streams differ) on the default-stream path.
+  // CPU-10 补充 26: during whole-step stream capture the launcher's
+  // cross-stream `stream_synchronize(active_stream)` calls are illegal
+  // (synchronize while capturing). With all-sgid-zero single-stream launches
+  // the same-stream ordering already guarantees HtoD→kernel visibility, so
+  // the barrier is only load-bearing for the multi-stream group path.
+  // CPU-10 补充 26: 进程级 capture 深度(program.cpp 全局), 不依赖
+  // executor->get_program()(部分 launcher 路径 backref 为空)。
+  const bool capture_guard = quadrants::lang::program_capture_depth() > 0;
+  const bool single_stream_explicit = (active_stream != nullptr);
+  static std::atomic<int> as_dbg{0};
+  if (std::getenv("QD_CAPTURE_BACKTRACE") != nullptr) {
+    if (quadrants::lang::program_capture_depth() > 0 && as_dbg++ < 3) {
+      std::fprintf(stderr, "[launch-stream] active=%p capture=on\n", (void *)active_stream);
+    }
+  }
   const bool all_sgid_zero = std::all_of(offloaded_tasks.begin(), offloaded_tasks.end(),
                                          [](const OffloadedTask &t) { return t.stream_parallel_group_id == 0; });
   const bool default_stream_path = (active_stream == nullptr) && all_sgid_zero;
@@ -368,10 +602,18 @@ void KernelLauncher::launch_llvm_kernel(Handle handle, LaunchContextBuilder &ctx
   const std::size_t needed_result = std::max(ctx.result_buffer_size, sizeof(uint64));
   if (needed_result > persistent_result_buffer_capacity_) {
     if (persistent_result_buffer_dev_ptr_ != nullptr) {
-      CUDADriver::get_instance().mem_free_async(persistent_result_buffer_dev_ptr_, nullptr);
+      // CPU-10 补充 26: free/alloc on the ACTIVE stream (nullptr = legacy
+      // stream, which stream capture rejects outright). Same-stream ordering
+      // still guarantees prior launches finished reading the old buffer.
+      const void *realloc_stream = active_stream;
+      CUDADriver::get_instance().mem_free_async(persistent_result_buffer_dev_ptr_,
+                                                const_cast<void *>(realloc_stream));
     }
     const std::size_t new_cap = std::max(needed_result, 2 * persistent_result_buffer_capacity_);
-    CUDADriver::get_instance().malloc_async(&persistent_result_buffer_dev_ptr_, new_cap, nullptr);
+    if (std::getenv("QD_CAPTURE_BACKTRACE") != nullptr) {
+      std::fprintf(stderr, "[malloc-site] result-realloc stream=%p\n", (void *)active_stream);
+    }
+    CUDADriver::get_instance().malloc_async(&persistent_result_buffer_dev_ptr_, new_cap, active_stream);
     persistent_result_buffer_capacity_ = new_cap;
   }
   device_result_buffer = static_cast<char *>(persistent_result_buffer_dev_ptr_);
@@ -446,7 +688,15 @@ void KernelLauncher::launch_llvm_kernel(Handle handle, LaunchContextBuilder &ctx
   // the subsequent `cuda_module->launch` reads `CUDAContext::stream_` (pinned to nullptr) so the kernel dispatch
   // serialises with the HtoD by null-stream ordering. Outside the fast path the barrier remains load-bearing because
   // HtoD on `active_stream` is async and per-group launches read it from a different stream.
-  if (transfers.size() > 0 && !default_stream_path) {
+  // CPU-10 补充 27: host-resident transfers bake host pageable pointers into
+  // graph memcpy nodes plus a stream-ordered temp free at the end — poison the
+  // window so the segment re-runs eagerly (which handles them the normal way).
+  if (capture_guard && transfers.size() > 0) {
+    Program::step_capture_poison(fmt::format(
+        "host-resident external-array transfer inside capture window (kernel '{}', {} transfer(s))",
+        offloaded_tasks.empty() ? std::string("<none>") : std::string(offloaded_tasks[0].name), transfers.size()));
+  }
+  if (transfers.size() > 0 && !default_stream_path && !(capture_guard && single_stream_explicit)) {
     CUDADriver::get_instance().stream_synchronize(active_stream);
   }
   char *host_result_buffer = (char *)ctx.get_context().result_buffer;
@@ -457,40 +707,268 @@ void KernelLauncher::launch_llvm_kernel(Handle handle, LaunchContextBuilder &ctx
   // would race on the shared per-handle arg_buffer: the second call's memcpy can overwrite the buffer while the first
   // kernel is still reading it.  Allocate a per-call ephemeral buffer in that case; the stream-ordered free below
   // ensures the memory stays live until the kernel finishes.
-  const bool use_persistent_scratch = (active_stream == nullptr);
+  static const bool pinned_enabled = [] {
+    const char *v = std::getenv("QD_LAUNCHER_PINNED");
+    return v == nullptr || std::string(v) != "0";
+  }();
+  static const bool persist_explicit_scratch = [] {
+    const char *v = std::getenv("QD_LAUNCHER_PERSISTENT_SCRATCH");
+    return v == nullptr || std::string(v) != "0";
+  }();
+  // Shadow maintenance: records `bytes` as the shared scratch's current
+  // content. Call after EVERY upload into launcher_ctx.arg_buffer_dev_ptr.
+  auto update_arg_shadow = [&](const void *bytes, std::size_t size) {
+    if (launcher_ctx.arg_shadow_cap < size) {
+      if (launcher_ctx.arg_shadow != nullptr) {
+        HostMemoryPool::get_instance().release(launcher_ctx.arg_shadow_cap, launcher_ctx.arg_shadow);
+        launcher_ctx.arg_shadow = nullptr;
+      }
+      const std::size_t new_cap = std::max<std::size_t>(size, 2 * launcher_ctx.arg_shadow_cap);
+      launcher_ctx.arg_shadow =
+          static_cast<char *>(HostMemoryPool::get_instance().allocate(new_cap, /*alignment=*/64));
+      launcher_ctx.arg_shadow_cap = new_cap;
+    }
+    std::memcpy(launcher_ctx.arg_shadow, bytes, size);
+    launcher_ctx.arg_shadow_valid = true;
+  };
+  auto invalidate_arg_shadow = [&]() { launcher_ctx.arg_shadow_valid = false; };
+  bool use_persistent_scratch = (active_stream == nullptr) || persist_explicit_scratch;
   char *device_arg_buffer = nullptr;
   void *ephemeral_arg_buffer = nullptr;
-  // CPU-10 补充 25 (CUDA bring-up): the device-staging swap below used to
-  // leave `ctx.get_context().arg_buffer` pointing at the device staging buffer
-  // for the lifetime of the builder. Eager launches never noticed (a fresh
-  // LaunchContextBuilder per `Kernel.__call__`), but the plan-AD replay path
-  // REUSES recorded builders across launches — the second launch then wrote
-  // its ndarray pointers through `set_ndarray_ptrs` into the stale device
-  // staging VA (explicit-stream: freed at end of this launch; default-stream:
-  // launcher-owned scratch, wrong address space) and segfaulted on a PROT_NONE
-  // reservation (observed: `loss_terminal…_reverse_grad` reverse replay,
-  // fault VA 0x3024bfc20 inside the driver's PROT_NONE UVA reservation).
-  // Scope the swap: save the host pointer, launch, restore before returning.
+  // CPU-10 补充 26 (cuda bring-up capture line): stream capture requires all
+  // transfers to be from PINNED host memory (pageable async memcpy
+  // synchronizes and is forbidden while capturing) and disallows the
+  // per-launch ephemeral alloc/free churn for buffers allocated outside the
+  // capture. Per-handle pinned staging + stream-keyed persistent scratch make
+  // the explicit-stream path capture-safe — and convert the eager path's
+  // ~222 pageable copies/step into true async copies. QD_LAUNCHER_PINNED /
+  // QD_LAUNCHER_PERSISTENT_SCRATCH revert.
+  if (use_persistent_scratch && launcher_ctx.scratch_stream != nullptr &&
+      launcher_ctx.scratch_stream != static_cast<void *>(active_stream)) {
+    use_persistent_scratch = false;  // stream change ⇒ ephemeral fallback (multi-stream race safety)
+    invalidate_arg_shadow();  // shadow describes the old stream-keyed scratch
+  }
+  // CPU-10 补充 27 (whole-step graph capture): inside a capture window the
+  // per-handle persistent device scratch ALREADY holds this launch's args —
+  // every handle was warmed by eager launches, and graph replay relies on the
+  // step-invariant arg content the plan-layer audit guarantees. Skipping the
+  // pinned staging + H2D upload keeps the captured graph pure kernel nodes
+  // (replay adds zero memcpy traffic per step).
+  // F4 (2026-12-04, cuda-bringup; ledger §76.5 追踪七 re-implementation): a
+  // COLD slot (scratch absent or undersized, e.g. a fresh arg signature first
+  // seen inside the window) no longer poisons the capture. The launch is
+  // serviced in-window: a graph-lifetime pinned staging (frozen arg bytes,
+  // parked in g_capture_private_pinned) + a malloc_async graph-owned device
+  // buffer on the capture stream (bakes a graph memory node; address is
+  // stable across replays, storage is released when the graph exec is
+  // destroyed) + a captured H2D memcpy node re-broadcasting the frozen bytes
+  // before the kernel node every replay — identical to eager's serial
+  // H2D→kernel pairing. launcher_ctx is deliberately NOT written back: the
+  // per-handle scratch keeps its cold semantics and grows on eager launches.
+  // F7/缺陷E fix (2026-12-04, cuda-bringup; ledger §81.2): fast reuse is now
+  // gated on BYTE IDENTITY between this launch's args and the shared
+  // scratch's last-uploaded content (host-side shadow, maintained below by
+  // every path that uploads into the scratch). The previous warm-only gate
+  // baked stale pointers into the graph whenever an in-window launch's args
+  // differed from the last eager upload of the same handle (batched-copy seg
+  // tables hold per-cycle twin pointers -> exactly one ndarray_to_ndarray
+  // family node per graph read a stale table: euler_qacc snapshot copied
+  // nothing and a stale-dst write trashed the warp scratch, probe_fg_twinprobe
+  // 实录). A mismatching launch is serviced by the F4 per-launch path below
+  // (graph-lifetime arena buffer + frozen pinned staging + captured H2D node
+  // — replay-correct, self-contained).
+  // The shadow doubles as the recovered arg-skip bookkeeping (kernel_launcher.h
+  // arg_shadow fields, §76.16 lost feature): bytes equal ⇒ the skip is proven,
+  // bytes differ ⇒ fall through instead of silently reusing.
+  const bool capture_arg_fast =
+      capture_guard && launcher_ctx.arg_buffer_dev_ptr != nullptr &&
+      ctx.arg_buffer_size <= launcher_ctx.arg_buffer_capacity &&
+      launcher_ctx.arg_shadow_valid && launcher_ctx.arg_shadow != nullptr &&
+      launcher_ctx.arg_shadow_cap >= ctx.arg_buffer_size &&
+      std::memcmp(launcher_ctx.arg_shadow, ctx.get_context().arg_buffer, ctx.arg_buffer_size) == 0;
+  // 九召(G 线 ① arg-staging 税): env 门控诊断 — 每次捕获期发射记录路径判定
+  // (FAST=字节门跳过 / PRIV=补28私有 / COLD=F4 冷槽), 非 FAST 时打印与 shadow
+  // 的首差异字节偏移(定位时变字段)。仅 stderr, 生产零开销(getenv 一次缓存)。
+  {
+    static const int argstage_dbg = std::getenv("QD_ARGSTAGE_DEBUG") != nullptr ? 1 : 0;
+    if (argstage_dbg && capture_guard && !offloaded_tasks.empty()) {
+      const char *path = capture_arg_fast ? "FAST" : "SLOW";
+      std::fprintf(stderr, "[argstage] task=%s size=%zu path=%s",
+                   offloaded_tasks.empty() ? "<none>" : offloaded_tasks[0].name.c_str(),
+                   (std::size_t)ctx.arg_buffer_size, path);
+      if (!capture_arg_fast && launcher_ctx.arg_shadow_valid && launcher_ctx.arg_shadow != nullptr &&
+          launcher_ctx.arg_shadow_cap >= ctx.arg_buffer_size) {
+        for (std::size_t i = 0; i < ctx.arg_buffer_size; ++i) {
+          if (launcher_ctx.arg_shadow[i] != ctx.get_context().arg_buffer[i]) {
+            std::uint64_t cur = 0, shad = 0;
+            std::memcpy(&cur, ctx.get_context().arg_buffer + i, std::min<std::size_t>(8, ctx.arg_buffer_size - i));
+            std::memcpy(&shad, launcher_ctx.arg_shadow + i, std::min<std::size_t>(8, ctx.arg_buffer_size - i));
+            std::fprintf(stderr, " first_diff@%zu (shadow=%#lx cur=%#lx)", i, (unsigned long)shad,
+                         (unsigned long)cur);
+            break;
+          }
+        }
+      } else if (!capture_arg_fast) {
+        std::fprintf(stderr, " no-shadow (valid=%d dev=%d)", (int)launcher_ctx.arg_shadow_valid,
+                     (int)(launcher_ctx.arg_buffer_dev_ptr != nullptr));
+      }
+      std::fprintf(stderr, "\n");
+    }
+  }
+  char *host_arg_staging = nullptr;  // pinned host copy of ctx args (may be null ⇒ copy from ctx directly)
   char *host_arg_buffer_saved = nullptr;
-  if (ctx.arg_buffer_size > 0) {
+  // CPU-10 补充 28: per-launch PRIVATE args (see Program::capture_private_args).
+  // The kernel was recorded as multi-launch-with-different-args, so the shared
+  // per-handle device scratch cannot simply hold the last capture-time args:
+  // every node of this kernel would read them. Instead, each such launch gets
+  // its own graph-lifetime pinned staging (frozen args) plus a captured H2D
+  // memcpy node into the SHARED per-handle device scratch — replay then
+  // reproduces eager's serial H2D→kernel pairing exactly, with no device
+  // allocation nodes (whose addresses are not stable across replays).
+  // D6-R2(十一召): while-body 冻结模式 — 条件体拒绝 H2D memcpy 节点
+  // (instantiate CUDA error 1, 实测)。字节不匹配的捕获发射改为: 同步 H2D
+  // (非 async, 不进图; 构建期立即执行一次)+ shadow 刷新 + kernel 节点直读
+  // scratch。同步上传即已执行(非延迟节点)→ shadow 刷新与 R-DEF-3 纪律一致。
+  if (ctx.arg_buffer_size > 0 && capture_guard && !capture_arg_fast &&
+      Program::step_while_body_capture()) {
+    // §92 R2-body 私有 arena 缓冲: SLOW 发射不共享 per-handle scratch(同 handle
+    // 多发射互踩 — shared-scratch freeze 在回放期被后续发射的冻结字节覆写),
+    // 也不入 memcpy 节点(条件体拒绝)。capture-arena 私有 device 缓冲(图生命
+    // 周期地址稳定) + freeze 流同步 H2D(构建期一次, 非节点), kernel 直读。
+    // 每 capture 世代一份; 回放读冻结字节。launcher_ctx 不写回(cold 语义保留)。
+    void *priv_dev = CUDADriver::get_instance().capture_arena_alloc(ctx.arg_buffer_size);
+    if (priv_dev == nullptr) {
+      Program::step_capture_poison(
+          fmt::format("while-body private arena short (need={})", ctx.arg_buffer_size));
+    } else {
+      void *freeze_stream = Program::freeze_upload_stream();
+      CUDADriver::get_instance().memcpy_host_to_device_async.call(priv_dev,
+                                                                  ctx.get_context().arg_buffer,
+                                                                  ctx.arg_buffer_size, freeze_stream);
+      CUDADriver::get_instance().stream_synchronize.call(freeze_stream);
+      // R-DEF-3 纪律: 私有缓冲不写共享 scratch → 不刷 shadow(shadow 恒跟踪
+      // 共享 scratch 内容; 每次 capture 对 SLOW 发射重新走私有路径, 回放读
+      // 本世代冻结字节)。
+      device_arg_buffer = static_cast<char *>(priv_dev);
+      host_arg_buffer_saved = ctx.get_context().arg_buffer;
+      ctx.get_context().arg_buffer = device_arg_buffer;
+    }
+  }
+  char *private_pinned = nullptr;
+  if (ctx.arg_buffer_size > 0 && capture_guard && capture_arg_fast && Program::capture_private_args()) {
+    if (std::getenv("QD_CAPTURE_BACKTRACE") != nullptr) {
+      _capbr_dump("p28", offloaded_tasks.empty() ? "<none>" : offloaded_tasks[0].name.c_str(),
+                  ctx.arg_buffer_size, launcher_ctx.arg_buffer_dev_ptr, ctx.get_context().arg_buffer);
+    }
+    private_pinned = static_cast<char *>(HostMemoryPool::get_instance().allocate(ctx.arg_buffer_size, /*alignment=*/128));
+    std::memcpy(private_pinned, ctx.get_context().arg_buffer, ctx.arg_buffer_size);
+    Program::capture_register_private_pinned(private_pinned, ctx.arg_buffer_size);
+    CUDADriver::get_instance().memcpy_host_to_device_async(launcher_ctx.arg_buffer_dev_ptr, private_pinned,
+                                                           ctx.arg_buffer_size, active_stream);
+    // R-DEF-3 fix (2026-12-04; ledger §83.1.5): deliberately NO shadow
+    // update here. This H2D is a GRAPH NODE - deferred execution. Recording
+    // the bytes as "already uploaded" while an ABORTED window's node never
+    // runs desyncs the shadow from the scratch's real content -> the first
+    // post-abort eager cycle fast-reuses against stale scratch bytes
+    // (rel=1.653e-02 one-cycle corruption, R-line §83.1). The shadow keeps
+    // tracking eager/serial-truth only; the one extra eager re-upload after
+    // a replay cycle is the cost of that guarantee.
+    device_arg_buffer = static_cast<char *>(launcher_ctx.arg_buffer_dev_ptr);
+    host_arg_buffer_saved = ctx.get_context().arg_buffer;
+    ctx.get_context().arg_buffer = device_arg_buffer;
+  } else if (ctx.arg_buffer_size > 0 && capture_guard && !capture_arg_fast) {
+    // F4 cold-slot fallback (see the 补27 comment above): service the launch
+    // inside the window with a capture-arena device buffer (zero driver calls
+    // in-window) + frozen pinned staging + captured H2D node. Deliberately no
+    // launcher_ctx write-back — the handle scratch stays cold for eager
+    // growth.
+    //
+    // Why the arena and not malloc_async on the capture stream: an in-capture
+    // malloc_async bakes a graph MEMORY ALLOC node into the exec, and CUDA
+    // forbids re-launching an exec with live alloc nodes (second
+    // cuGraphLaunch = CUDA_ERROR_INVALID_VALUE, empirical 2026-12-04). The
+    // capture arena (CudaDevice ctor pre-growth, cuMemAlloc outside any
+    // window) is plain device memory: the graph records only the memcpy +
+    // kernel nodes and re-launches freely; storage lives for the device's
+    // lifetime (QD_CUDA_CAPTURE_RESERVE budget). Arena exhaustion (or arena
+    // disabled) → poison, the pre-F4 behavior.
+    void *cold_dev = CUDADriver::get_instance().capture_arena_alloc(ctx.arg_buffer_size);
+    if (cold_dev == nullptr) {
+      Program::step_capture_poison(
+          fmt::format("arg scratch not warm (have={} need={} ptr={}) and capture arena short",
+                      launcher_ctx.arg_buffer_capacity, ctx.arg_buffer_size, (void *)launcher_ctx.arg_buffer_dev_ptr));
+    } else {
+      if (std::getenv("QD_CAPTURE_BACKTRACE") != nullptr) {
+        _capbr_dump("f4", offloaded_tasks.empty() ? "<none>" : offloaded_tasks[0].name.c_str(),
+                    ctx.arg_buffer_size, cold_dev, ctx.get_context().arg_buffer);
+      }
+      char *cold_pinned =
+          static_cast<char *>(HostMemoryPool::get_instance().allocate(ctx.arg_buffer_size, /*alignment=*/128));
+      std::memcpy(cold_pinned, ctx.get_context().arg_buffer, ctx.arg_buffer_size);
+      Program::capture_register_private_pinned(cold_pinned, ctx.arg_buffer_size);
+      CUDADriver::get_instance().memcpy_host_to_device_async(cold_dev, cold_pinned, ctx.arg_buffer_size, active_stream);
+      device_arg_buffer = static_cast<char *>(cold_dev);
+      host_arg_buffer_saved = ctx.get_context().arg_buffer;
+      ctx.get_context().arg_buffer = device_arg_buffer;
+    }
+  } else if (ctx.arg_buffer_size > 0 && capture_arg_fast) {
+    if (std::getenv("QD_CAPTURE_BACKTRACE") != nullptr) {
+      _capbr_dump("fast", offloaded_tasks.empty() ? "<none>" : offloaded_tasks[0].name.c_str(),
+                  ctx.arg_buffer_size, launcher_ctx.arg_buffer_dev_ptr, ctx.get_context().arg_buffer);
+    }
+    device_arg_buffer = static_cast<char *>(launcher_ctx.arg_buffer_dev_ptr);
+    host_arg_buffer_saved = ctx.get_context().arg_buffer;
+    ctx.get_context().arg_buffer = device_arg_buffer;
+  } else if (ctx.arg_buffer_size > 0) {
+    if (pinned_enabled && (use_persistent_scratch || active_stream != nullptr)) {
+      if (launcher_ctx.pinned_host_arg_cap < ctx.arg_buffer_size) {
+        if (launcher_ctx.pinned_host_arg != nullptr) {
+          HostMemoryPool::get_instance().release(launcher_ctx.pinned_host_arg_cap, launcher_ctx.pinned_host_arg);
+          launcher_ctx.pinned_host_arg = nullptr;
+        }
+        const std::size_t new_cap = std::max<std::size_t>(ctx.arg_buffer_size, 2 * launcher_ctx.pinned_host_arg_cap);
+        launcher_ctx.pinned_host_arg =
+            static_cast<char *>(HostMemoryPool::get_instance().allocate(new_cap, /*alignment=*/128));
+        launcher_ctx.pinned_host_arg_cap = new_cap;
+      }
+      std::memcpy(launcher_ctx.pinned_host_arg, ctx.get_context().arg_buffer, ctx.arg_buffer_size);
+      host_arg_staging = launcher_ctx.pinned_host_arg;
+    }
     if (use_persistent_scratch) {
       if (ctx.arg_buffer_size > launcher_ctx.arg_buffer_capacity) {
         if (launcher_ctx.arg_buffer_dev_ptr != nullptr) {
-          CUDADriver::get_instance().mem_free_async(launcher_ctx.arg_buffer_dev_ptr, nullptr);
+          CUDADriver::get_instance().mem_free_async(launcher_ctx.arg_buffer_dev_ptr, active_stream);
         }
         const std::size_t new_cap = std::max<std::size_t>(ctx.arg_buffer_size, 2 * launcher_ctx.arg_buffer_capacity);
-        CUDADriver::get_instance().malloc_async(&launcher_ctx.arg_buffer_dev_ptr, new_cap, nullptr);
+      if (std::getenv("QD_CAPTURE_BACKTRACE") != nullptr) {
+      std::fprintf(stderr, "[malloc-site] arg-scratch-grow stream=%p\n", (void *)active_stream);
+    }
+      CUDADriver::get_instance().malloc_async(&launcher_ctx.arg_buffer_dev_ptr, new_cap, active_stream);
         launcher_ctx.arg_buffer_capacity = new_cap;
       }
       device_arg_buffer = static_cast<char *>(launcher_ctx.arg_buffer_dev_ptr);
     } else {
+    if (std::getenv("QD_CAPTURE_BACKTRACE") != nullptr) {
+      std::fprintf(stderr, "[malloc-site] arg-ephemeral stream=%p\n", (void *)active_stream);
+    }
       CUDADriver::get_instance().malloc_async(&ephemeral_arg_buffer, ctx.arg_buffer_size, active_stream);
       device_arg_buffer = static_cast<char *>(ephemeral_arg_buffer);
     }
-    CUDADriver::get_instance().memcpy_host_to_device_async(device_arg_buffer, ctx.get_context().arg_buffer,
+    CUDADriver::get_instance().memcpy_host_to_device_async(device_arg_buffer,
+                                                           host_arg_staging != nullptr ? host_arg_staging
+                                                                                       : ctx.get_context().arg_buffer,
                                                            ctx.arg_buffer_size, active_stream);
+    if (use_persistent_scratch && device_arg_buffer == launcher_ctx.arg_buffer_dev_ptr) {
+      // Shared-scratch upload: refresh the byte shadow the capture-window
+      // fast-reuse gate compares against. The staged bytes == ctx bytes by
+      // construction (staging copy or direct), so shadow from ctx directly.
+      update_arg_shadow(ctx.get_context().arg_buffer, ctx.arg_buffer_size);
+    }
     host_arg_buffer_saved = ctx.get_context().arg_buffer;
     ctx.get_context().arg_buffer = device_arg_buffer;
+    if (use_persistent_scratch && active_stream != nullptr) {
+      launcher_ctx.scratch_stream = static_cast<void *>(active_stream);
+    }
   }
 
   // Stage a device-side copy of `RuntimeContext` for the adstack sizer kernel on GPUs that cannot dereference plain
@@ -521,10 +999,17 @@ void KernelLauncher::launch_llvm_kernel(Handle handle, LaunchContextBuilder &ctx
   if (needs_sizer_device_ctx) {
     if (use_persistent_scratch) {
       if (launcher_ctx.runtime_context_dev_ptr == nullptr) {
-        CUDADriver::get_instance().malloc_async(&launcher_ctx.runtime_context_dev_ptr, sizeof(RuntimeContext), nullptr);
+    if (std::getenv("QD_CAPTURE_BACKTRACE") != nullptr) {
+      std::fprintf(stderr, "[malloc-site] rtctx-scratch stream=%p\n", (void *)active_stream);
+    }
+        CUDADriver::get_instance().malloc_async(&launcher_ctx.runtime_context_dev_ptr, sizeof(RuntimeContext),
+                                                active_stream);
       }
       device_context_ptr = launcher_ctx.runtime_context_dev_ptr;
     } else {
+    if (std::getenv("QD_CAPTURE_BACKTRACE") != nullptr) {
+      std::fprintf(stderr, "[malloc-site] rtctx-ephemeral stream=%p\n", (void *)active_stream);
+    }
       CUDADriver::get_instance().malloc_async(&ephemeral_context_ptr, sizeof(RuntimeContext), active_stream);
       device_context_ptr = ephemeral_context_ptr;
     }
@@ -546,9 +1031,30 @@ void KernelLauncher::launch_llvm_kernel(Handle handle, LaunchContextBuilder &ctx
   // Persistent scratch (default-stream path): no per-launch free for the per-handle `arg_buffer` / `runtime_context`
   // or the launcher-global `result_buffer`. All live until launcher destruction; the dtor handles the final
   // `mem_free_async`.  Ephemeral buffers (explicit-stream path) are freed below.
-  if (ctx.result_buffer_size > 0) {
-    CUDADriver::get_instance().memcpy_device_to_host_async(host_result_buffer, device_result_buffer,
-                                                           ctx.result_buffer_size, active_stream);
+  // CPU-10 补充 27: no result readback inside a capture window — kernels
+  // with host-consumed results also hit the synchronize() poison guard, so
+  // the window is discarded and the segment re-run eagerly either way.
+  if (ctx.result_buffer_size > 0 && !capture_guard) {
+    if (pinned_enabled) {
+      // capture-safe + true-async on the device side; the final host-visible
+      // copy out of pinned staging is a blocking DtoH (result kernels are a
+      // tiny minority of launches).
+      if (launcher_ctx.pinned_host_result_cap < ctx.result_buffer_size) {
+        if (launcher_ctx.pinned_host_result != nullptr) {
+          HostMemoryPool::get_instance().release(launcher_ctx.pinned_host_result_cap, launcher_ctx.pinned_host_result);
+          launcher_ctx.pinned_host_result = nullptr;
+        }
+        const std::size_t new_cap = std::max<std::size_t>(ctx.result_buffer_size, 2 * launcher_ctx.pinned_host_result_cap);
+        launcher_ctx.pinned_host_result =
+            static_cast<char *>(HostMemoryPool::get_instance().allocate(new_cap, /*alignment=*/128));
+        launcher_ctx.pinned_host_result_cap = new_cap;
+      }
+      CUDADriver::get_instance().memcpy_device_to_host_async(launcher_ctx.pinned_host_result, device_result_buffer,
+                                                             ctx.result_buffer_size, active_stream);
+    } else {
+      CUDADriver::get_instance().memcpy_device_to_host_async(host_result_buffer, device_result_buffer,
+                                                             ctx.result_buffer_size, active_stream);
+    }
   }
   // Copy data back to host. On the default-stream fast path the kernel ran on the null stream, so a sync
   // `cuMemcpyDtoH` (host-blocking, on null stream) sees the kernel's writes without an explicit cross-stream barrier
@@ -556,7 +1062,8 @@ void KernelLauncher::launch_llvm_kernel(Handle handle, LaunchContextBuilder &ctx
   // stream - the explicit `stream_synchronize(nullptr)` calls collapse to no-ops. Outside the fast path the barriers
   // remain load-bearing for cross-stream visibility (per-group kernel writes vs `active_stream` DtoH).
   if (transfers.size() > 0) {
-    if (!default_stream_path) {
+    const bool need_post_sync = !default_stream_path && !(capture_guard && single_stream_explicit);
+    if (need_post_sync) {
       CUDADriver::get_instance().stream_synchronize(active_stream);
     }
     for (auto itr = transfers.begin(); itr != transfers.end(); itr++) {
@@ -569,7 +1076,7 @@ void KernelLauncher::launch_llvm_kernel(Handle handle, LaunchContextBuilder &ctx
                                                                ctx.array_runtime_sizes[idx.arg_id], active_stream);
       }
     }
-    if (!default_stream_path) {
+    if (need_post_sync) {
       CUDADriver::get_instance().stream_synchronize(active_stream);
     }
     for (auto itr = transfers.begin(); itr != transfers.end(); itr++) {
@@ -577,6 +1084,9 @@ void KernelLauncher::launch_llvm_kernel(Handle handle, LaunchContextBuilder &ctx
     }
   } else if (ctx.result_buffer_size > 0 && !default_stream_path) {
     CUDADriver::get_instance().stream_synchronize(active_stream);
+  }
+  if (ctx.result_buffer_size > 0 && pinned_enabled && launcher_ctx.pinned_host_result != nullptr && !capture_guard) {
+    std::memcpy(host_result_buffer, launcher_ctx.pinned_host_result, ctx.result_buffer_size);
   }
   // Free per-call ephemeral buffers (explicit-stream path).  The free is stream-ordered: it won't execute until all
   // preceding work on active_stream (including the kernel reads) has completed.
@@ -611,11 +1121,50 @@ KernelLauncher::~KernelLauncher() {
     if (launcher_ctx.runtime_context_dev_ptr != nullptr) {
       CUDADriver::get_instance().mem_free_async(launcher_ctx.runtime_context_dev_ptr, nullptr);
     }
+    if (launcher_ctx.pinned_host_arg != nullptr) {
+      HostMemoryPool::get_instance().release(launcher_ctx.pinned_host_arg_cap, launcher_ctx.pinned_host_arg);
+    }
+    if (launcher_ctx.pinned_host_result != nullptr) {
+      HostMemoryPool::get_instance().release(launcher_ctx.pinned_host_result_cap, launcher_ctx.pinned_host_result);
+    }
   }
   if (persistent_result_buffer_dev_ptr_ != nullptr) {
     CUDADriver::get_instance().mem_free_async(persistent_result_buffer_dev_ptr_, nullptr);
   }
 }
+
+namespace {
+// M120: per-kernel register cap (`qd.kernel(maxnreg=...)`). Codegen stamps the
+// cap as an nvvm.annotations "maxnreg" entry on every task function of the
+// kernel module; the annotation rides inside the (serialized) LLVM module, so
+// offline-cache-restored kernels keep it without any CompiledKernelData format
+// change. At module load we read it back and hand it to the driver JIT as
+// CU_JIT_MAX_REGISTERS — the semantic register-cap channel (the annotation
+// itself is honored by ptxas only when the NVPTX backend supports the key).
+int extract_maxnreg_from_annotations(llvm::Module &module) {
+  int max_reg = 0;
+  if (auto *annotations = module.getNamedMetadata("nvvm.annotations")) {
+    for (auto *op_node : annotations->operands()) {
+      if (op_node->getNumOperands() != 3) {
+        continue;
+      }
+      auto *key_md = llvm::dyn_cast<llvm::MDString>(op_node->getOperand(1));
+      if (key_md == nullptr || key_md->getString() != "maxnreg") {
+        continue;
+      }
+      auto *val_md = llvm::dyn_cast<llvm::ConstantAsMetadata>(op_node->getOperand(2));
+      if (val_md == nullptr) {
+        continue;
+      }
+      auto *val_ci = llvm::dyn_cast<llvm::ConstantInt>(val_md->getValue());
+      if (val_ci != nullptr) {
+        max_reg = std::max(max_reg, static_cast<int>(val_ci->getZExtValue()));
+      }
+    }
+  }
+  return max_reg;
+}
+}  // namespace
 
 KernelLauncher::Handle KernelLauncher::register_llvm_kernel(const LLVM::CompiledKernelData &compiled) {
   QD_ASSERT(compiled.arch() == Arch::cuda);
@@ -629,7 +1178,8 @@ KernelLauncher::Handle KernelLauncher::register_llvm_kernel(const LLVM::Compiled
     auto *executor = get_runtime_executor();
 
     auto data = compiled.get_internal_data().compiled_data.clone();
-    auto *jit_module = executor->create_jit_module(std::move(data.module));
+    const int maxnreg = data.module ? extract_maxnreg_from_annotations(*data.module) : 0;
+    auto *jit_module = executor->create_jit_module(std::move(data.module), maxnreg);
 
     // Populate ctx
     ctx.jit_module = jit_module;
