@@ -89,6 +89,13 @@ CUDAContext::CUDAContext() : profiler_(nullptr), driver_(CUDADriver::get_instanc
   driver_.device_get_attribute(&max_shared_memory_bytes_, CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN,
                                device_);
 
+  // §134 device capability API occupancy surface (queried once, device facts).
+  driver_.device_get_attribute(&multiprocessor_count_, CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, device_);
+  driver_.device_get_attribute(&max_threads_per_multiprocessor_, CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_MULTIPROCESSOR,
+                               device_);
+  driver_.device_get_attribute(&max_threads_per_block_, CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_BLOCK, device_);
+  driver_.device_get_attribute(&warp_size_, CU_DEVICE_ATTRIBUTE_WARP_SIZE, device_);
+
   int device_supports_pageable_memory_access = 0;
   driver_.device_get_attribute(&device_supports_pageable_memory_access, CU_DEVICE_ATTRIBUTE_PAGEABLE_MEMORY_ACCESS,
                                device_);

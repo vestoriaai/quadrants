@@ -1222,6 +1222,30 @@ void export_lang(nb::module_ &m) {
 #else
       QD_NOT_IMPLEMENTED
 #endif
+    } else if (key == "cuda_multiprocessor_count") {
+#if defined(QD_WITH_CUDA)
+      return static_cast<int64_t>(CUDAContext::get_instance().get_multiprocessor_count());
+#else
+      QD_NOT_IMPLEMENTED
+#endif
+    } else if (key == "cuda_max_threads_per_multiprocessor") {
+#if defined(QD_WITH_CUDA)
+      return static_cast<int64_t>(CUDAContext::get_instance().get_max_threads_per_multiprocessor());
+#else
+      QD_NOT_IMPLEMENTED
+#endif
+    } else if (key == "cuda_max_threads_per_block") {
+#if defined(QD_WITH_CUDA)
+      return static_cast<int64_t>(CUDAContext::get_instance().get_max_threads_per_block());
+#else
+      QD_NOT_IMPLEMENTED
+#endif
+    } else if (key == "cuda_warp_size") {
+#if defined(QD_WITH_CUDA)
+      return static_cast<int64_t>(CUDAContext::get_instance().get_warp_size());
+#else
+      QD_NOT_IMPLEMENTED
+#endif
     } else if (key == "cuda_clock_rate_khz") {
 #if defined(QD_WITH_CUDA)
       return CUDAContext::get_instance().get_clock_rate_khz();
