@@ -916,7 +916,7 @@ void QuadrantsLLVMContext::insert_nvvm_annotation(llvm::Function *func, std::str
   func->getParent()->getOrInsertNamedMetadata("nvvm.annotations")->addOperand(md_node);
 }
 
-void QuadrantsLLVMContext::mark_function_as_cuda_kernel(llvm::Function *func, int block_dim) {
+void QuadrantsLLVMContext::mark_function_as_cuda_kernel(llvm::Function *func, int block_dim, int min_blocks, int maxnreg) {
   // Mark kernel function as a CUDA __global__ function.
   // Use the ptx_kernel calling convention so the kernel marker survives
   // optimization passes (nvvm.annotations metadata gets stripped by O3).
@@ -924,9 +924,20 @@ void QuadrantsLLVMContext::mark_function_as_cuda_kernel(llvm::Function *func, in
   // Keep nvvm.annotations for launch bounds (maxntidx, minctasm).
   insert_nvvm_annotation(func, "kernel", 1);
   if (block_dim != 0) {
-    // CUDA launch bounds
+    // CUDA launch bounds; |min_blocks| is the `__launch_bounds__` second
+    // parameter (default 2 = the historical hard-coded value). M120 exposes it
+    // per-kernel via `qd.kernel(block_dim=..., min_blocks=...)` so ptxas can
+    // bound registers against a target occupancy (e.g. block_dim=64,
+    // min_blocks=8 -> 512 threads/SM -> <=128 regs on sm_86, the mjwarp
+    // __launch_bounds__(64,8) peer configuration).
     insert_nvvm_annotation(func, "maxntidx", block_dim);
-    insert_nvvm_annotation(func, "minctasm", 2);
+    insert_nvvm_annotation(func, "minctasm", min_blocks > 0 ? min_blocks : 2);
+  }
+  if (maxnreg > 0) {
+    // M120: per-function register cap (.maxnreg). The CU_JIT_MAX_REGISTERS
+    // module-load channel in jit_cuda.cpp is the semantic backstop; this
+    // annotation is honored when the NVPTX backend supports the key.
+    insert_nvvm_annotation(func, "maxnreg", maxnreg);
   }
 }
 

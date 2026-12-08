@@ -262,7 +262,11 @@ class Offloader {
         // offloaded->body is an empty block now.
         offloaded->grid_dim = config.saturating_grid_dim;
         if (s->block_dim == 0) {
-          offloaded->block_dim = Program::default_block_dim(config);
+          // M120: kernel-level default from qd.kernel(block_dim=...) wins over
+          // the Program default when set (explicit loop_config(block_dim=)
+          // already landed in s->block_dim and keeps priority).
+          const auto &kopts = kernel->compile_options;
+          offloaded->block_dim = kopts.block_dim.value_or(Program::default_block_dim(config));
         } else {
           offloaded->block_dim = s->block_dim;
         }

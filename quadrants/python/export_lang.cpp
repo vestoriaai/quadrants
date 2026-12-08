@@ -803,7 +803,24 @@ void export_lang(nb::module_ &m) {
       .def("make_launch_context", &Kernel::make_launch_context)
       .def(
           "ast_builder", [](Kernel *self) -> ASTBuilder * { return &self->context->builder(); },
-          nb::rv_policy::reference);
+          nb::rv_policy::reference)
+      // M120 per-kernel compile options (qd.kernel(fast_math=, block_dim=,
+      // min_blocks=, maxnreg=)); std::optional maps Python None -> nullopt
+      // (inherit Program config). Called by the Python Kernel.materialize right
+      // after create_kernel, i.e. before the first compile.
+      .def("set_kernel_options",
+           [](Kernel *self,
+              std::optional<bool> fast_math,
+              std::optional<int> block_dim,
+              std::optional<int> min_blocks,
+              std::optional<int> maxnreg) {
+             self->compile_options.fast_math = fast_math;
+             self->compile_options.block_dim = block_dim;
+             self->compile_options.min_blocks = min_blocks;
+             self->compile_options.maxnreg = maxnreg;
+           },
+           nb::arg("fast_math") = nb::none(), nb::arg("block_dim") = nb::none(),
+           nb::arg("min_blocks") = nb::none(), nb::arg("maxnreg") = nb::none());
 
   nb::class_<LaunchContextBuilder>(m, "KernelLaunchContext")
       .def("copy", &LaunchContextBuilder::copy)

@@ -8,15 +8,49 @@
 #include "quadrants/program/ndarray.h"
 #include "quadrants/program/launch_context_builder.h"
 
+#include <optional>
+
 namespace quadrants::lang {
 
 class Program;
+
+// M120: per-kernel compile options (`qd.kernel(fast_math=..., block_dim=...,
+// min_blocks=..., maxnreg=...)`). All fields nullopt = inherit the Program-level
+// CompileConfig: codegen and cache behavior are identical to before this struct
+// existed, and nothing is serialized into offline-cache keys unless at least one
+// option is set (default-path cache keys stay byte-identical).
+struct KernelCompileOptions {
+  // ① Per-kernel fast-math override (CUDA backend). nullopt = inherit
+  // CompileConfig::fast_math. Consumed at codegen (intrinsic selection
+  // __nv_fast_* vs __nv_*) and at PTX emission (LLVM TargetOptions FMA fusion /
+  // NoInfs/NoNaNs/NoSignedZeros; carried on the module as the `qd.fast_math`
+  // module flag and folded into the PTX cache key).
+  std::optional<bool> fast_math;
+  // ② Kernel-level default launch bounds: applies to top-level range_fors that
+  // have no explicit qd.loop_config(block_dim=) (consumed at the offload
+  // default-fill sites). Emitted as .maxntid (as before) plus .minnctapersm.
+  std::optional<int> block_dim;
+  // `__launch_bounds__` second parameter (.minnctapersm); engine default when
+  // unset stays 2 (the previous hard-coded value).
+  std::optional<int> min_blocks;
+  // Per-kernel register cap: nvvm.annotations "maxnreg" plus
+  // CU_JIT_MAX_REGISTERS at module load (the module is already per-kernel).
+  std::optional<int> maxnreg;
+
+  bool any_set() const {
+    return fast_math.has_value() || block_dim.has_value() || min_blocks.has_value() || maxnreg.has_value();
+  }
+};
 
 class QD_DLL_EXPORT Kernel : public Callable {
  public:
   std::vector<SNode *> no_activate;
 
   bool is_accessor{false};
+
+  // M120 per-kernel compile options (see struct comment). Set from Python right
+  // after kernel materialization, before first compile; never mutated later.
+  KernelCompileOptions compile_options{};
 
   Kernel(Program &program,
          const std::function<void()> &func,

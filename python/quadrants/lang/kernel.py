@@ -412,6 +412,12 @@ class Kernel(FuncBase):
         self.materialized_kernels: dict[CompiledKernelKeyType, KernelCxx] = {}
         self.has_print = False
         self.use_graph: bool = False
+        # M120 per-kernel compile options (qd.kernel(fast_math=, block_dim=,
+        # min_blocks=, maxnreg=)). Written by `_kernel_impl` right after
+        # construction (both primal and adjoint variants); applied onto the
+        # materialized KernelCxx in `materialize` before first compile. None =
+        # inherit the Program-level config with zero behavior change.
+        self._qd_kernel_options: dict | None = None
         # Opt-in flag set by `@qd.kernel(early_return=True)`. When True, the AST transformer rewrites early
         # `return`s (inside runtime if/for/while) into single-exit form (`__ret{i}` slots + `__done` flag +
         # guarded successors) before the regular walk, so warp-style guard-clause code compiles without
@@ -588,6 +594,13 @@ class Kernel(FuncBase):
                 # L2 entry from being written for this call.
                 return None
             self.fast_checksum = src_hasher.make_full_cache_key(self._l1_key, narrow_args_hash)
+            # M120: per-kernel compile options change codegen but not the source
+            # or the args hash, so they must split the L2 mapping (fast_checksum
+            # -> frontend_cache_key); otherwise two option variants of the same
+            # source overwrite each other's entry and load the wrong artifact.
+            if self._qd_kernel_options:
+                options_sig = repr(sorted(self._qd_kernel_options.items(), key=lambda kv: kv[0]))
+                self.fast_checksum = src_hasher.hash_iterable_strings((self.fast_checksum, options_sig))
             self.src_ll_cache_observations.cache_key_generated = True
 
             cache_value = src_hasher.load(self.fast_checksum)
@@ -770,6 +783,17 @@ class Kernel(FuncBase):
                 if _pass == 1:
                     assert key not in self.materialized_kernels
                     self.materialized_kernels[key] = quadrants_kernel
+                    # M120: forward per-kernel compile options onto the C++
+                    # Kernel before its first (lazy, at launch) compile. Options
+                    # enter the C++ offline-cache key, so cached variants stay
+                    # disjoint.
+                    if self._qd_kernel_options:
+                        quadrants_kernel.set_kernel_options(
+                            fast_math=self._qd_kernel_options.get("fast_math"),
+                            block_dim=self._qd_kernel_options.get("block_dim"),
+                            min_blocks=self._qd_kernel_options.get("min_blocks"),
+                            maxnreg=self._qd_kernel_options.get("maxnreg"),
+                        )
                     self._struct_ndarray_launch_info_by_key[key] = kernel_ctx.current_pass.struct_ndarray_launch_info
                     # Both folds bring data_oriented member accesses into the kernel's used-flat-names set, which
                     # dataclass-arg expansion is the only other contributor to. Without them the narrow args hash walks

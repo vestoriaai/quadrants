@@ -1132,6 +1132,39 @@ KernelLauncher::~KernelLauncher() {
   }
 }
 
+namespace {
+// M120: per-kernel register cap (`qd.kernel(maxnreg=...)`). Codegen stamps the
+// cap as an nvvm.annotations "maxnreg" entry on every task function of the
+// kernel module; the annotation rides inside the (serialized) LLVM module, so
+// offline-cache-restored kernels keep it without any CompiledKernelData format
+// change. At module load we read it back and hand it to the driver JIT as
+// CU_JIT_MAX_REGISTERS — the semantic register-cap channel (the annotation
+// itself is honored by ptxas only when the NVPTX backend supports the key).
+int extract_maxnreg_from_annotations(llvm::Module &module) {
+  int max_reg = 0;
+  if (auto *annotations = module.getNamedMetadata("nvvm.annotations")) {
+    for (auto *op_node : annotations->operands()) {
+      if (op_node->getNumOperands() != 3) {
+        continue;
+      }
+      auto *key_md = llvm::dyn_cast<llvm::MDString>(op_node->getOperand(1));
+      if (key_md == nullptr || key_md->getString() != "maxnreg") {
+        continue;
+      }
+      auto *val_md = llvm::dyn_cast<llvm::ConstantAsMetadata>(op_node->getOperand(2));
+      if (val_md == nullptr) {
+        continue;
+      }
+      auto *val_ci = llvm::dyn_cast<llvm::ConstantInt>(val_md->getValue());
+      if (val_ci != nullptr) {
+        max_reg = std::max(max_reg, static_cast<int>(val_ci->getZExtValue()));
+      }
+    }
+  }
+  return max_reg;
+}
+}  // namespace
+
 KernelLauncher::Handle KernelLauncher::register_llvm_kernel(const LLVM::CompiledKernelData &compiled) {
   QD_ASSERT(compiled.arch() == Arch::cuda);
 
@@ -1144,7 +1177,8 @@ KernelLauncher::Handle KernelLauncher::register_llvm_kernel(const LLVM::Compiled
     auto *executor = get_runtime_executor();
 
     auto data = compiled.get_internal_data().compiled_data.clone();
-    auto *jit_module = executor->create_jit_module(std::move(data.module));
+    const int maxnreg = data.module ? extract_maxnreg_from_annotations(*data.module) : 0;
+    auto *jit_module = executor->create_jit_module(std::move(data.module), maxnreg);
 
     // Populate ctx
     ctx.jit_module = jit_module;

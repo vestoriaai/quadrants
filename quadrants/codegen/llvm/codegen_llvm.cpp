@@ -4038,11 +4038,24 @@ LLVMCompiledTask TaskCodeGenLLVM::run_compilation() {
   eliminate_unused_functions();
 
   if (compile_config.arch == Arch::cuda) {
+    // M120: per-kernel compile options (qd.kernel(fast_math=, block_dim=,
+    // min_blocks=, maxnreg=)). Options unset on the kernel keep every value at
+    // the historical default, so default-path modules are byte-identical.
+    const auto &opts = kernel->compile_options;
+    const int kern_min_blocks = opts.min_blocks.value_or(2);
+    const int kern_maxnreg = opts.maxnreg.value_or(0);
+    if (opts.fast_math.has_value()) {
+      // Module-level flag consumed by JITSessionCUDA::compile_module_to_ptx
+      // (TargetOptions + PTX cache key). Only attached on override so default
+      // modules (and their cache keys) stay unchanged.
+      module->addModuleFlag(llvm::Module::Override, "qd.fast_math",
+                            *opts.fast_math ? 1 : 0);
+    }
     // CUDA specific metadata
     for (const auto &task : offloaded_tasks) {
       llvm::Function *func = module->getFunction(task.name);
       QD_ASSERT(func);
-      tlctx->mark_function_as_cuda_kernel(func, task.block_dim);
+      tlctx->mark_function_as_cuda_kernel(func, task.block_dim, kern_min_blocks, kern_maxnreg);
     }
   } else if (compile_config.arch == Arch::amdgpu) {
     for (const auto &task : offloaded_tasks) {

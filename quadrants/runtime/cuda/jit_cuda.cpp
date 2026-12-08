@@ -244,7 +244,18 @@ std::string JITSessionCUDA::compile_module_to_ptx(std::unique_ptr<llvm::Module> 
   llvm::raw_string_ostream llvm_ir_stream(llvm_ir_str);
   module->print(llvm_ir_stream, nullptr);
   llvm_ir_stream.flush();
-  std::string ptx_cache_key = ptx_cache_->make_cache_key(llvm_ir_str, this->config_.fast_math);
+  // M120: per-kernel fast-math override — modules compiled from a kernel with
+  // `qd.kernel(fast_math=...)` carry the effective value as a module flag; the
+  // flag is only attached on override, so default modules keep the config value
+  // and their cache keys unchanged. The flag MUST participate in the PTX cache
+  // key: fast-math changes PTX through the LLVM TargetOptions below without
+  // touching the pre-pipeline IR text (A/B cache cross-contamination guard).
+  bool fast_math_effective = this->config_.fast_math;
+  if (auto *fm_flag = llvm::mdconst::dyn_extract_or_null<llvm::ConstantInt>(
+          module->getModuleFlag("qd.fast_math"))) {
+    fast_math_effective = fm_flag->getZExtValue() != 0;
+  }
+  std::string ptx_cache_key = ptx_cache_->make_cache_key(llvm_ir_str, fast_math_effective);
   std::optional<std::string> maybe_ptx = ptx_cache_->load_ptx(ptx_cache_key);
   if (maybe_ptx.has_value()) {
     QD_TRACE("Loaded PTX from cache for module {}", module->getName().str());
@@ -265,7 +276,7 @@ std::string JITSessionCUDA::compile_module_to_ptx(std::unique_ptr<llvm::Module> 
   QD_ERROR_UNLESS(target, err_str);
 
   TargetOptions options;
-  if (this->config_.fast_math) {
+  if (fast_math_effective) {
     options.AllowFPOpFusion = FPOpFusion::Fast;
     // UnsafeFPMath was removed in LLVM 22; set the individual flags it implied
     options.NoInfsFPMath = 1;

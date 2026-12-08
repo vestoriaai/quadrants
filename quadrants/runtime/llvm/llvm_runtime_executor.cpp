@@ -224,8 +224,8 @@ QuadrantsLLVMContext *LlvmRuntimeExecutor::get_llvm_context() {
   return llvm_context_.get();
 }
 
-JITModule *LlvmRuntimeExecutor::create_jit_module(std::unique_ptr<llvm::Module> module) {
-  return jit_session_->add_module(std::move(module));
+JITModule *LlvmRuntimeExecutor::create_jit_module(std::unique_ptr<llvm::Module> module, int max_reg) {
+  return jit_session_->add_module(std::move(module), max_reg);
 }
 
 JITModule *LlvmRuntimeExecutor::get_runtime_jit_module() {

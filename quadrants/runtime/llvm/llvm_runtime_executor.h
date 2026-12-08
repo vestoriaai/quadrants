@@ -71,7 +71,9 @@ class LlvmRuntimeExecutor {
 
   QuadrantsLLVMContext *get_llvm_context();
 
-  JITModule *create_jit_module(std::unique_ptr<llvm::Module> module);
+  // M120: |max_reg| > 0 applies CU_JIT_MAX_REGISTERS at module load (per-kernel
+  // register cap; 0 keeps the default uncapped load).
+  JITModule *create_jit_module(std::unique_ptr<llvm::Module> module, int max_reg = 0);
 
   JITModule *get_runtime_jit_module();
 

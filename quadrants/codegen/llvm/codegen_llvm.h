@@ -204,6 +204,15 @@ class TaskCodeGenLLVM : public IRVisitor, public LLVMModuleBuilder {
     return compile_config.arch;
   }
 
+  // M120: per-kernel fast-math override resolution — the kernel option wins
+  // over the Program-level CompileConfig; nullopt keeps the historical behavior.
+  bool fast_math_effective() const {
+    if (kernel && kernel->compile_options.fast_math.has_value()) {
+      return *kernel->compile_options.fast_math;
+    }
+    return compile_config.fast_math;
+  }
+
   void initialize_context();
 
   llvm::Value *get_arg(int i);
