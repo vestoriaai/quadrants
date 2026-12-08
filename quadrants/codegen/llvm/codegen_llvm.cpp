@@ -822,13 +822,13 @@ void TaskCodeGenLLVM::visit(BinaryOpStmt *stmt) {
   } else if (op == BinaryOpType::mod) {
     llvm_val[stmt] = builder->CreateSRem(llvm_val[stmt->lhs], llvm_val[stmt->rhs]);
   } else if (op == BinaryOpType::logical_and) {
-    auto *lhs = builder->CreateIsNotNull(llvm_val[stmt->lhs]);
-    auto *rhs = builder->CreateIsNotNull(llvm_val[stmt->rhs]);
+    auto *lhs = emit_truth_i1(llvm_val[stmt->lhs]);
+    auto *rhs = emit_truth_i1(llvm_val[stmt->rhs]);
     llvm_val[stmt] = builder->CreateAnd(lhs, rhs);
     llvm_val[stmt] = builder->CreateZExtOrTrunc(llvm_val[stmt], tlctx->get_data_type(stmt->ret_type));
   } else if (op == BinaryOpType::logical_or) {
-    auto *lhs = builder->CreateIsNotNull(llvm_val[stmt->lhs]);
-    auto *rhs = builder->CreateIsNotNull(llvm_val[stmt->rhs]);
+    auto *lhs = emit_truth_i1(llvm_val[stmt->lhs]);
+    auto *rhs = emit_truth_i1(llvm_val[stmt->rhs]);
     llvm_val[stmt] = builder->CreateOr(lhs, rhs);
     llvm_val[stmt] = builder->CreateZExtOrTrunc(llvm_val[stmt], tlctx->get_data_type(stmt->ret_type));
   } else if (op == BinaryOpType::bit_and) {
@@ -1061,6 +1061,28 @@ void TaskCodeGenLLVM::visit(BinaryOpStmt *stmt) {
   }
 }
 
+// R-DEF-6 家族(2026-12-05, cuda-bringup; ledger §83.5): 任意 LLVM 值 → i1
+// 条件(A34 float-truthiness 语义 — 浮点 cond 走 FCmpUNE, 非 int-only ICmp)。
+llvm::Value *TaskCodeGenLLVM::emit_truth_i1(llvm::Value *v) {
+  // §83.5 层3 参照实证(2026-12-05): 数组 cond(含 float 数组)到达本点即打点
+  // (QD_TRUTH_DIAG=1)— 判定 CPU 参照路径是否构造该 cond。
+  if (v->getType()->isArrayTy() && std::getenv("QD_TRUTH_DIAG") != nullptr) {
+    auto *at = llvm::cast<llvm::ArrayType>(v->getType());
+    std::fprintf(stderr, "[truth-diag] array cond: elems=%llu elem_is_float=%d\n",
+                 static_cast<unsigned long long>(at->getNumElements()),
+                 at->getElementType()->isFloatingPointTy() ? 1 : 0);
+  }
+  if (v->getType()->isFloatingPointTy()) {
+    return builder->CreateFCmpUNE(v, llvm::ConstantFP::get(v->getType(), 0.0));
+  }
+  if (auto *fvt = llvm::dyn_cast<llvm::FixedVectorType>(v->getType())) {
+    if (fvt->getElementType()->isFloatingPointTy()) {
+      return builder->CreateFCmpUNE(v, llvm::ConstantFP::get(fvt, 0.0));
+    }
+  }
+  return builder->CreateIsNotNull(v);
+}
+
 void TaskCodeGenLLVM::visit(TernaryOpStmt *stmt) {
   QD_ASSERT(stmt->op_type == TernaryOpType::select);
   // V1 vector passthrough (A42-park fix, cont.): an exempt-class select
@@ -1090,8 +1112,16 @@ void TaskCodeGenLLVM::visit(TernaryOpStmt *stmt) {
     llvm::Value *cond = llvm_val[stmt->op1];
     if (!cond->getType()->isVectorTy() && !cond->getType()->isArrayTy()) {
       cond = builder->CreateVectorSplat(width, to_i1(cond));
-    } else if (stmt->op1->is<MatrixInitStmt>() && cond->getType()->isArrayTy()) {
-      const int lanes = (int)stmt->op1->as<MatrixInitStmt>()->values.size();
+    } else if (cond->getType()->isArrayTy()) {
+      // 六召工单修复(2026-12-05, cuda-bringup; ledger §83.5): generalize the
+      // array-cond reassembly to ANY array-typed cond. The original gate
+      // (op1 is MatrixInitStmt) aborted loudly when the cond array was
+      // produced by other means (local load / compare chain after later
+      // transforms) - the equality AD reverse kernel's lane-cond is exactly
+      // such an array (TestSkipEmptyEquality CUDA first-compile abort). The
+      // reassembly itself only depends on the LLVM array type, not on the
+      // producing statement, so the widening is semantics-preserving.
+      const int lanes = (int)cond->getType()->getArrayNumElements();
       auto *i1_vec_ty = llvm::FixedVectorType::get(llvm::Type::getInt1Ty(*llvm_context), width);
       llvm::Value *assembled = llvm::UndefValue::get(i1_vec_ty);
       for (int i = 0; i < std::min(lanes, (int)width); i++) {
@@ -1113,8 +1143,13 @@ void TaskCodeGenLLVM::visit(TernaryOpStmt *stmt) {
     llvm_val[stmt] = builder->CreateSelect(cond, llvm_val[stmt->op2], llvm_val[stmt->op3]);
     return;
   }
-  llvm_val[stmt] =
-      builder->CreateSelect(builder->CreateIsNotNull(llvm_val[stmt->op1]), llvm_val[stmt->op2], llvm_val[stmt->op3]);
+  // 六召工单修复(2026-12-05, cuda-bringup; ledger §83.5): float cond 不能走
+  // CreateIsNotNull(构造 ICmpInst 于浮点操作数 → LLVM AssertOK abort —
+  // equality AD 反向核 CUDA 首编静默 abort,T 线 TestSkipEmptyEquality 阻断)。
+  // 语义 = A34 float-truthiness(与 vec-exempt select 路径 to_i1 同款):
+  // FCmpUNE(cond, 0.0)。
+  llvm_val[stmt] = builder->CreateSelect(emit_truth_i1(llvm_val[stmt->op1]), llvm_val[stmt->op2],
+                                         llvm_val[stmt->op3]);
 }
 
 void TaskCodeGenLLVM::visit(IfStmt *if_stmt) {
@@ -1122,7 +1157,7 @@ void TaskCodeGenLLVM::visit(IfStmt *if_stmt) {
   llvm::BasicBlock *true_block = llvm::BasicBlock::Create(*llvm_context, "true_block", func);
   llvm::BasicBlock *false_block = llvm::BasicBlock::Create(*llvm_context, "false_block", func);
   llvm::BasicBlock *after_if = llvm::BasicBlock::Create(*llvm_context, "after_if", func);
-  llvm::Value *cond = builder->CreateIsNotNull(llvm_val[if_stmt->cond]);
+  llvm::Value *cond = emit_truth_i1(llvm_val[if_stmt->cond]);
   builder->CreateCondBr(cond, true_block, false_block);
   builder->SetInsertPoint(true_block);
   if (if_stmt->true_statements) {
@@ -1538,7 +1573,7 @@ void TaskCodeGenLLVM::visit(AssertStmt *stmt) {
   // avoid the subsequent out-of-bounds memory access. On GPU, asm("exit;") kills the thread directly when asserts
   // are enabled at runtime; otherwise the cold block falls through to the access, as before.
   bool use_ctx_variant = arch_is_cpu(current_arch());
-  auto *test = builder->CreateIsNotNull(llvm_val[stmt->cond]);
+  auto *test = emit_truth_i1(llvm_val[stmt->cond]);
 
   auto *assert_fail = llvm::BasicBlock::Create(*llvm_context, "assert_fail", func);
   auto *assert_cont = llvm::BasicBlock::Create(*llvm_context, "assert_cont", func);
@@ -2744,6 +2779,41 @@ std::tuple<llvm::Value *, llvm::Value *> TaskCodeGenLLVM::get_range_for_bounds(O
   }
   if (stmt->const_end) {
     end = tlctx->get_constant(stmt->end_value);
+  } else if (stmt->end_stmt != nullptr) {
+    // F7 (2026-12-04, cuda-bringup): demoted dynamic end - evaluate the
+    // cloned pure-integer expression (ConstStmt / scalar ArgLoadStmt /
+    // ExternalTensorShapeAlongAxisStmt / integral cast / integer binops,
+    // see offload.cpp cuda_demotable_range_end) right here in the task
+    // prologue instead of loading the global tmp that no preceding task
+    // wrote (the demotion transform skips that gtmp allocation). This is
+    // the consumer half of the demotion; without it the loop bound is
+    // garbage and every store of the task silently vanishes (K1,
+    // cuda_accel_ledger §76.20).
+    //
+    // The clone sits at the head of the offloaded body (statement ownership,
+    // A37 lesson), so the body emission above has already lowered its
+    // operand subtree INSIDE the per-thread body function - and llvm_val[]
+    // caches those inner-function values. Re-visiting the node alone would
+    // reference them from the outer task function (cross-function use,
+    // verifyFunction failure: ext_arr_to_ndarray *_kernel_0_range_for).
+    // Re-emit the whole subtree bottom-up so every operand is (re)created at
+    // the current outer insertion point; the stale inner subtree is dead and
+    // LLVM's DCE removes it.
+    std::function<void(Stmt *)> reemit_bottom_up = [&](Stmt *s) {
+      if (auto *bin = s->cast<BinaryOpStmt>()) {
+        reemit_bottom_up(bin->lhs);
+        reemit_bottom_up(bin->rhs);
+      } else if (auto *un = s->cast<UnaryOpStmt>()) {
+        if (un->operand != nullptr && un->is_cast()) {
+          reemit_bottom_up(un->operand);
+        }
+      }
+      s->accept(this);
+    };
+    reemit_bottom_up(stmt->end_stmt);
+    end = llvm_val[stmt->end_stmt];
+    end = builder->CreateIntCast(end, tlctx->get_data_type(PrimitiveType::i32),
+                                 is_signed(stmt->end_stmt->ret_type));
   } else {
     auto end_stmt = Stmt::make<GlobalTemporaryStmt>(stmt->end_offset, PrimitiveType::i32);
     end_stmt->accept(this);
@@ -3968,11 +4038,24 @@ LLVMCompiledTask TaskCodeGenLLVM::run_compilation() {
   eliminate_unused_functions();
 
   if (compile_config.arch == Arch::cuda) {
+    // M120: per-kernel compile options (qd.kernel(fast_math=, block_dim=,
+    // min_blocks=, maxnreg=)). Options unset on the kernel keep every value at
+    // the historical default, so default-path modules are byte-identical.
+    const auto &opts = kernel->compile_options;
+    const int kern_min_blocks = opts.min_blocks.value_or(2);
+    const int kern_maxnreg = opts.maxnreg.value_or(0);
+    if (opts.fast_math.has_value()) {
+      // Module-level flag consumed by JITSessionCUDA::compile_module_to_ptx
+      // (TargetOptions + PTX cache key). Only attached on override so default
+      // modules (and their cache keys) stay unchanged.
+      module->addModuleFlag(llvm::Module::Override, "qd.fast_math",
+                            *opts.fast_math ? 1 : 0);
+    }
     // CUDA specific metadata
     for (const auto &task : offloaded_tasks) {
       llvm::Function *func = module->getFunction(task.name);
       QD_ASSERT(func);
-      tlctx->mark_function_as_cuda_kernel(func, task.block_dim);
+      tlctx->mark_function_as_cuda_kernel(func, task.block_dim, kern_min_blocks, kern_maxnreg);
     }
   } else if (compile_config.arch == Arch::amdgpu) {
     for (const auto &task : offloaded_tasks) {

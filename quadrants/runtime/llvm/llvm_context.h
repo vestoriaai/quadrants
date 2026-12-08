@@ -103,7 +103,11 @@ class QuadrantsLLVMContext {
   static void eliminate_unused_functions(llvm::Module *module,
                                          std::function<bool(const std::string &)> export_indicator);
 
-  void mark_function_as_cuda_kernel(llvm::Function *func, int block_dim = 0);
+  // M120: |min_blocks| is the `__launch_bounds__` second parameter
+  // (.minnctapersm; default 2 = the previous hard-coded value), |maxnreg| > 0
+  // additionally emits the nvvm.annotations "maxnreg" register-cap hint
+  // (.maxnreg, honored when the NVPTX backend supports the key).
+  void mark_function_as_cuda_kernel(llvm::Function *func, int block_dim = 0, int min_blocks = 2, int maxnreg = 0);
 
   void mark_function_as_amdgpu_kernel(llvm::Function *func);
 

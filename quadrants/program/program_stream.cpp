@@ -1,5 +1,6 @@
 // StreamManager implementation and Program delegation.
 
+#include <cstdlib>
 #include "program_stream.h"
 
 #ifdef QD_WITH_CUDA
@@ -73,6 +74,12 @@ void StreamManager::set_current_stream(uint64 stream_handle) {
   if (arch_ == Arch::cuda) {
     CUDAContext::get_instance().make_current();
     CUDAContext::get_instance().set_stream(reinterpret_cast<void *>(stream_handle));
+    if (std::getenv("QD_CAPTURE_BACKTRACE") != nullptr) {
+      std::fprintf(stderr, "[set-current] arch=cuda handle=%p get_stream=%p\n",
+                   (void *)stream_handle, CUDAContext::get_instance().get_stream());
+    }
+  } else if (std::getenv("QD_CAPTURE_BACKTRACE") != nullptr) {
+    std::fprintf(stderr, "[set-current] SKIPPED: arch_=%d (not cuda)\n", (int)arch_);
   }
 #endif
 #ifdef QD_WITH_AMDGPU

@@ -174,6 +174,86 @@ void compile_to_offloads(IRNode *ir,
   irpass::offload(ir, config);
   irpass::analysis::verify_if_debug(ir, config);
 
+  // 九召(G 线 ② serial+range 双发射, 2026-12-06): erase PURE-DEAD serial tasks.
+  //
+  // The offloader buffers statements outside for-loops into 1x1 serial tasks
+  // flushed before the following range task (offload.cpp pending_serial_
+  // statements). For the mujoco solver family (update_constraint_efc /
+  // update_constraint_init_qfrc_constraint_dense / ...) that preamble is the
+  // scalarizer's hoisted scalar predeclarations: every store targets an alloca
+  // defined inside the same task, and the range task re-derives its own loop
+  // bound from the raw kernel args (IR census: serial body = consts + allocas +
+  // local stores + argloads + one mul; range task opens with the identical
+  // argload+mul bound recomputation). The serial task therefore has no global
+  // side effects and no cross-task data flow -- it is one full kernel launch
+  // (+4-8µs/step) of dead work per serial+range kernel.
+  //
+  // Erasure rule (conservative whitelist): a serial task is erasable iff every
+  // statement is one of Const/Alloca/LocalStore/ArgLoad/BinaryOp/UnaryOp/
+  // BitCast AND every LocalStoreStmt's destination is an AllocaStmt defined in
+  // the same task, AND the task is not a graph_do_while begin/end (it is not
+  // referenced by offloaded_ranges -- checked by the caller context: we run
+  // before StmtToOffloaded and only touch top-level serial tasks whose
+  // graph_do_while_level_id is -1), AND no other task consumed its values (no
+  // GlobalStoreStmt/ExternalStoreStmt exists to promote -- whitelisted above).
+  // Kill-switch: QD_SERIAL_ERASE=0.
+  {
+    static const bool serial_erase = std::getenv("QD_SERIAL_ERASE") == nullptr ||
+                                     std::string(std::getenv("QD_SERIAL_ERASE")) != "0";
+    if (serial_erase) {
+      auto *root_block = dynamic_cast<Block *>(ir);
+      if (root_block != nullptr) {
+        std::unordered_set<Stmt *> dead_tasks;
+        for (auto &it : root_block->statements) {
+          auto *s = it->cast<OffloadedStmt>();
+          if (s == nullptr || s->task_type != OffloadedStmt::TaskType::serial) {
+            continue;
+          }
+          if (s->graph_do_while_level_id != -1) {
+            continue;  // loop-attached serial work: never touch
+          }
+          bool pure = true;
+          std::unordered_set<Stmt *> local_allocas;
+          for (auto &st : s->body->statements) {
+            if (st->is<ConstStmt>() || st->is<AllocaStmt>()) {
+              if (st->is<AllocaStmt>()) {
+                local_allocas.insert(st.get());
+              }
+              continue;
+            }
+            if (auto *ls = st->cast<LocalStoreStmt>()) {
+              if (local_allocas.count(ls->dest) == 0) {
+                pure = false;  // stores into a foreign/local-outside alloca
+                break;
+              }
+              continue;
+            }
+            if (st->is<ArgLoadStmt>() || st->is<BinaryOpStmt>() || st->is<UnaryOpStmt>()) {
+              continue;
+            }
+            pure = false;
+            break;
+          }
+          if (pure) {
+            dead_tasks.insert(s);
+          }
+        }
+        if (!dead_tasks.empty()) {
+          for (auto &it : root_block->statements) {
+            auto *s = it->cast<OffloadedStmt>();
+            if (s != nullptr && dead_tasks.count(s) != 0) {
+              root_block->erase(s);
+            }
+          }
+          if (std::getenv("QD_ARGSTAGE_DEBUG") != nullptr) {
+            std::fprintf(stderr, "[serial-erase] erased %zu pure-dead serial task(s)\n",
+                         dead_tasks.size());
+          }
+        }
+      }
+    }
+  }
+
   dump_ir("after_offload");
 
   // Full per-task CSE now, before flag_access #2 splits a global's read/write pointers by access flag and before

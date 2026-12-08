@@ -257,7 +257,14 @@ class ASTTransformer(Builder):
             raise QuadrantsSyntaxError("The number of targets is not equal to value length")
 
         for i, target in enumerate(targets):
-            ASTTransformer.build_assign_basic(ctx, target, values[i], is_static_assign)
+            # Tuple-unpack targets rebind Python-style: when a slot name was
+            # first bound by an earlier unpack with a different element type,
+            # bind fresh storage instead of implicitly casting through the old
+            # alloca. Otherwise consecutive tuple-returning @qd.func calls
+            # alias their return slots through one typed storage
+            # (mujocoqd/compiler-line: _qcqp2's `int` slot 3 bound f3 as i32,
+            # then _qcqp3/_qcqp's f32 slot values were silently truncated).
+            ASTTransformer.build_assign_basic(ctx, target, values[i], is_static_assign, tuple_unpack_rebind=True)
 
         return None
 
@@ -291,7 +298,13 @@ class ASTTransformer(Builder):
             )
 
     @staticmethod
-    def build_assign_basic(ctx: FuncCompilePassContext, target: ast.Name, value, is_static_assign: bool):
+    def build_assign_basic(
+        ctx: FuncCompilePassContext,
+        target: ast.Name,
+        value,
+        is_static_assign: bool,
+        tuple_unpack_rebind: bool = False,
+    ):
         """Build basic assignment like this: target = value.
 
         Args:
@@ -300,6 +313,10 @@ class ASTTransformer(Builder):
            a string.
            value: A node representing the value.
            is_static_assign: A boolean value indicating whether this is a static assignment
+           tuple_unpack_rebind: True when the assignment is one slot of a tuple
+           unpack (``a, b = ...``). Such slot names rebind Python-style when the
+           incoming element type differs from the storage a previous assignment
+           declared, instead of implicitly casting through the old alloca.
         """
         is_local = isinstance(target, ast.Name)
         if is_local and target.id in ctx.kernel_args:
@@ -324,6 +341,20 @@ class ASTTransformer(Builder):
             var = build_stmt(ctx, target)
             if is_local:
                 ASTTransformer._check_reassign_type(target.id, var, value)
+                if (
+                    tuple_unpack_rebind
+                    and isinstance(var, expr.Expr)
+                    and isinstance(value, expr.Expr)
+                    and ASTTransformer._slot_element_types_differ(var, value)
+                ):
+                    # Tuple unpack rebinds the slot name to fresh storage
+                    # (expr_init = new alloca seeded with the value). Funneling
+                    # the value through the previous unpack's typed alloca with
+                    # an implicit cast silently truncated differently-typed
+                    # return slots across consecutive tuple-returning calls.
+                    var = impl.expr_init(value)
+                    ctx.current_scope()[target.id] = var
+                    return var
             try:
                 var._assign(value)
             except AttributeError:
@@ -331,6 +362,21 @@ class ASTTransformer(Builder):
                     f"Variable '{unparse(target).strip()}' cannot be assigned. Maybe it is not a Quadrants object?"
                 )
         return var
+
+    @staticmethod
+    def _slot_element_types_differ(var: expr.Expr, value: expr.Expr) -> bool:
+        """Whether assigning ``value`` into ``var``'s storage would change the
+        stored element type (the implicit-cast path of FrontendAssignStmt).
+        Falls back to whole-type comparison when element types are unavailable
+        (e.g. struct-typed slots), and to False when neither is computable so
+        the historical assign path is preserved."""
+        try:
+            return var.ptr.get_rvalue_type().element_type() != value.ptr.get_rvalue_type().element_type()
+        except Exception:
+            try:
+                return var.ptr.get_rvalue_type() != value.ptr.get_rvalue_type()
+            except Exception:
+                return False
 
     @staticmethod
     def build_NamedExpr(ctx: FuncCompilePassContext, node: ast.NamedExpr):

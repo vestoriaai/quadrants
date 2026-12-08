@@ -581,6 +581,63 @@ void export_lang(nb::module_ &m) {
       .def("get_graphics_device", [](Program *program) { return program->get_graphics_device(); })
       .def("compile_kernel", &Program::compile_kernel, nb::rv_policy::reference)
       .def("launch_kernel", &Program::launch_kernel)
+      .def("capture_begin", static_cast<void (Program::*)()>(&Program::capture_begin))
+      .def("capture_begin", static_cast<void (Program::*)(uint64)>(&Program::capture_begin), nb::arg("stream_handle"))
+      .def("set_default_cuda_stream", [](Program *p, uint64 h) { p->set_default_cuda_stream(h); })
+      .def("reset_current_cuda_stream", [](Program *p) { p->reset_current_cuda_stream(); })
+      .def("capture_active", &Program::capture_active)
+      // E-F0 (mathdx bridge, spec §2.4): the engine's launch stream — external
+      // driver-API launches must target it to be captured into step graphs.
+      // Same resolution the internal launcher uses (program.cpp launch_kernel).
+      .def("get_current_cuda_stream",
+           [](Program * /*p*/) {
+             return reinterpret_cast<uint64>(
+                 quadrants::lang::CUDAContext::get_instance().get_stream());
+           })
+      .def("capture_end", &Program::capture_end)
+      // CPU-10 补充 27: whole-step graph capture (segment capture + replay).
+      // step_capture_begin/end bracket a recorded launch segment; end
+      // instantiates it as one cudaGraph and returns the handle (or -1 if the
+      // window was poisoned — the caller must re-run the segment eagerly).
+      // step_graph_launch replays the segment with a single cuGraphLaunch.
+      .def("step_capture_begin", &Program::step_capture_begin)
+      .def("step_capture_end", &Program::step_capture_end)
+      .def("step_capture_abort", &Program::step_capture_abort)
+      .def("step_graph_launch", &Program::step_graph_launch, nb::arg("handle"))
+      .def("step_graph_destroy", &Program::step_graph_destroy, nb::arg("handle"))
+      .def("step_graph_count", &Program::step_graph_count)
+      // D6 (step-graph conditional iteration): wrap a retained segment graph
+      // in a device-side conditional-WHILE (QD_SOLVER_GRAPH_WHILE).
+      .def("step_capture_end_retained", &Program::step_capture_end_retained)
+      .def("step_graph_wrap_while",
+           [](Program *self, int64 iter_handle, intptr_t cond_array_dev, int32_t max_iterations) {
+             return self->step_graph_wrap_while(iter_handle, reinterpret_cast<void *>(cond_array_dev),
+                                                max_iterations);
+           },
+           nb::arg("iter_handle"), nb::arg("cond_array_dev"), nb::arg("max_iterations"))
+      .def("step_graph_launch_while", &Program::step_graph_launch_while, nb::arg("handle"))
+      // D6-R2 (warp-style two-phase capture; no child indirection)
+      // §92 整步单图(E-F5): 嵌套 WHILE —— 整步 capture 窗口内插 device 条件迭代
+      .def("step_while_nested_alloc",
+           [](Program *self, uintptr_t cond_array_dev, int32_t max_iterations) {
+             return self->step_while_nested_alloc(reinterpret_cast<void *>(cond_array_dev),
+                                                  max_iterations);
+           },
+           nb::arg("cond_array_dev"), nb::arg("max_iterations"))
+      .def("step_while_nested_begin", [](Program *self) { return self->step_while_nested_begin(); })
+      .def("step_while_nested_end", [](Program *self) { self->step_while_nested_end(); })
+      .def("step_while_capture_begin",
+           [](Program *self, intptr_t cond_array_dev, int32_t max_iterations) {
+             return self->step_while_capture_begin(reinterpret_cast<void *>(cond_array_dev), max_iterations);
+           },
+           nb::arg("cond_array_dev"), nb::arg("max_iterations"))
+      .def("step_while_capture_end", &Program::step_while_capture_end)
+      .def("step_graph_is_while", &Program::step_graph_is_while, nb::arg("handle"))
+      .def("step_graph_while_dbg_read", &Program::step_graph_while_dbg_read, nb::arg("handle"))
+      .def(
+          "set_capture_private_args",
+          [](Program * /*self*/, bool on) { Program::set_capture_private_args(on); },
+          nb::arg("on"))
       .def(
           "launch_kernel_batch",
           [](Program *self, const nb::list &items) {
@@ -746,7 +803,24 @@ void export_lang(nb::module_ &m) {
       .def("make_launch_context", &Kernel::make_launch_context)
       .def(
           "ast_builder", [](Kernel *self) -> ASTBuilder * { return &self->context->builder(); },
-          nb::rv_policy::reference);
+          nb::rv_policy::reference)
+      // M120 per-kernel compile options (qd.kernel(fast_math=, block_dim=,
+      // min_blocks=, maxnreg=)); std::optional maps Python None -> nullopt
+      // (inherit Program config). Called by the Python Kernel.materialize right
+      // after create_kernel, i.e. before the first compile.
+      .def("set_kernel_options",
+           [](Kernel *self,
+              std::optional<bool> fast_math,
+              std::optional<int> block_dim,
+              std::optional<int> min_blocks,
+              std::optional<int> maxnreg) {
+             self->compile_options.fast_math = fast_math;
+             self->compile_options.block_dim = block_dim;
+             self->compile_options.min_blocks = min_blocks;
+             self->compile_options.maxnreg = maxnreg;
+           },
+           nb::arg("fast_math") = nb::none(), nb::arg("block_dim") = nb::none(),
+           nb::arg("min_blocks") = nb::none(), nb::arg("maxnreg") = nb::none());
 
   nb::class_<LaunchContextBuilder>(m, "KernelLaunchContext")
       .def("copy", &LaunchContextBuilder::copy)

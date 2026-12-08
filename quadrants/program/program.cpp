@@ -2,6 +2,7 @@
 
 #include <iostream>
 #include <cstdio>
+#include <utility>
 #include "program.h"
 
 #include <mutex>
@@ -41,6 +42,14 @@
 #if defined(_M_X64) || defined(__x86_64)
 // For _MM_SET_FLUSH_ZERO_MODE
 #include <xmmintrin.h>
+#if defined(QD_WITH_CUDA)
+#include "quadrants/rhi/cuda/cuda_context.h"
+// D6 (step-graph conditional iteration): the pre-built loop-control kernel
+// fatbin + the CUDA-12.4 conditional-node param layout (GraphNodeParams) and
+// the shared per-SM fatbin loader on GraphManager.
+#include "quadrants/runtime/cuda/graph_manager.h"
+#include "quadrants/runtime/cuda/graph_step_while_cond_fatbin.h"
+#endif
 #endif  // defined(_M_X64) || defined(__x86_64)
 
 namespace quadrants::lang {
@@ -181,6 +190,11 @@ void Program::launch_kernel_in_batch(const CompiledKernelData &compiled_kernel_d
 }
 
 void Program::launch_kernel(const CompiledKernelData &compiled_kernel_data, LaunchContextBuilder &ctx) {
+  // CPU-10 补充 26 (capture diag): per-launch current-stream trace
+  if (std::getenv("QD_CAPTURE_BACKTRACE") != nullptr) {
+    std::fprintf(stderr, "[lk] cur_stream=%p\n",
+                 quadrants::lang::CUDAContext::get_instance().get_stream());
+  }
   // Diagnose-snapshot capture strategy depends on when the overflow check fires relative to ctx lifetime:
   //   - SPIR-V backends poll the overflow flag at `synchronize()` time, by which point the launch ctx is
   //     long gone; capture eagerly here, before the CPU launcher's `set_host_accessible_ndarray_ptrs`
@@ -302,6 +316,14 @@ void Program::synchronize_and_assert() {
 }
 
 void Program::check_adstack_overflow_and_assert() {
+  // CPU-10 补充 26 (capture line): the overflow poll reads a device flag
+  // (host-blocking synchronize) — illegal while a stream-capture window is
+  // open. Skip the poll during capture; the flag stays pending and the next
+  // post-capture poll reports it (at-most-one-batch delay, detector semantics
+  // preserved).
+  if (capture_active()) {
+    return;
+  }
   program_impl_->check_adstack_overflow_and_assert();
 }
 
@@ -431,6 +453,12 @@ void Program::dump_cache_data_to_disk() {
   program_impl_->dump_cache_data_to_disk();
 }
 
+// CPU-10 补充 28: graph-lifetime private pinned stagings (frozen arg bytes
+// re-read by the replayed memcpy nodes). Declared before first use (finalize).
+namespace {
+std::vector<std::pair<void *, std::size_t>> g_capture_private_pinned;
+}  // namespace
+
 void Program::finalize() {
   if (finalized_) {
     return;
@@ -450,6 +478,53 @@ void Program::finalize() {
   }
 
   Stmt::reset_counter();
+
+#ifdef QD_WITH_CUDA
+  if (compile_config_.arch == Arch::cuda) {
+    // CPU-10 补充 27: release captured whole-step graph execs at teardown
+    // (each wraps a cudaGraphExec; the capture stream itself is torn down
+    // with the CUDA context).
+    for (void *exec : step_graph_execs_) {
+      if (exec != nullptr) {
+        CUDAContext::get_instance().make_current();
+        CUDADriver::get_instance().graph_exec_destroy(exec);
+      }
+    }
+    step_graph_execs_.clear();
+    // D6: release retained segment cuGraphs + while-wrapper graphs and their
+    // device iteration counters.
+    for (void *def : step_graph_defs_) {
+      if (def != nullptr) {
+        CUDAContext::get_instance().make_current();
+        CUDADriver::get_instance().graph_destroy(def);
+      }
+    }
+    step_graph_defs_.clear();
+    for (auto &meta : step_graph_while_) {
+      if (meta.graph != nullptr) {
+        CUDAContext::get_instance().make_current();
+        CUDADriver::get_instance().graph_destroy(meta.graph);
+      }
+      if (meta.iters_dev != nullptr) {
+        CUDAContext::get_instance().make_current();
+        CUDADriver::get_instance().mem_free(meta.iters_dev);
+      }
+    }
+    step_graph_while_.clear();
+    // CPU-10 补充 28: release the graph-lifetime private-args pinned stagings.
+    // F4 fix (2026-12-04): the stagings come from HostMemoryPool (mmap-backed
+    // sub-allocator), NOT cuMemAllocHost — releasing them via
+    // CUDADriver::mem_free_host fails with CUDA_ERROR_INVALID_VALUE (observed
+    // at finalize in the F4 cold-slot probe). Use the pool's own release,
+    // matching the allocate() call site in kernel_launcher.cpp.
+    for (auto &[ptr, bytes] : g_capture_private_pinned) {
+      if (ptr != nullptr) {
+        HostMemoryPool::get_instance().release(bytes, ptr);
+      }
+    }
+    g_capture_private_pinned.clear();
+  }
+#endif
 
   finalized_ = true;
   num_instances_ -= 1;
@@ -487,7 +562,14 @@ Ndarray *Program::create_ndarray(const DataType type,
   auto arr = std::make_unique<Ndarray>(this, type, shape, layout, dbg_info, host_visible);
   if (zero_fill) {
     Arch arch = compile_config().arch;
-    if (arch_is_cpu(arch) || arch == Arch::cuda || arch == Arch::amdgpu) {
+    // CPU-10 补充 32: on CUDA the allocation path (CudaDevice::allocate_memory) already
+    // sync-memsets every fresh buffer to zero, so the extra fill here was a redundant
+    // second managed-memory memset per creation (~2µs driver work each; the AD twin
+    // pool allocates ~291 buffers/cycle → measurable). Keep the explicit fill on
+    // cpu/amdgpu where the allocation path does not guarantee zeroed memory.
+    if (arch == Arch::cuda) {
+      adstack_cache_->bump_ndarray_data_gen(&arr->ndarray_alloc_);
+    } else if (arch_is_cpu(arch) || arch == Arch::amdgpu) {
       fill_ndarray_fast_u32(arr.get(), /*data=*/0);  // NOLINT
     } else {
       Stream *stream = program_impl_->get_compute_device()->get_compute_stream();
@@ -503,7 +585,1205 @@ Ndarray *Program::create_ndarray(const DataType type,
   return arr_ptr;
 }
 
+std::atomic<int> g_program_capture_depth{0};
+void *g_program_capture_stream{nullptr};
+
+bool program_capture_depth() {
+  return g_program_capture_depth.load(std::memory_order_relaxed) > 0;
+}
+
+void *program_capture_stream() {
+  return g_program_capture_stream;
+}
+
+void Program::reset_current_cuda_stream() {
+  // CPU-10 补充 26 (capture line): during a stream-capture window the reset
+  // would yank every launch off the capturing stream (kernel.py's per-launch
+  // finally calls this) — keep launches ON the capture stream so they are
+  // recorded; the window's own teardown restores stream state.
+  if (program_capture_depth() > 0) {
+    return;
+  }
+  stream_manager().set_current_stream(reinterpret_cast<uint64>(default_stream_));  // 0 ⇒ legacy null stream
+}
+
+void Program::set_default_cuda_stream(uint64 stream_handle) {
+  default_stream_ = reinterpret_cast<void *>(stream_handle);
+  // the default stream IS the launch stream from this moment (whole-step
+  // stream capture sets it once; every qd_stream=None launch inherits it)
+  stream_manager().set_current_stream(reinterpret_cast<uint64>(stream_handle));
+}
+
+void Program::capture_begin() {
+  ++g_program_capture_depth;
+}
+
+void Program::capture_begin(uint64 stream_handle) {
+  g_program_capture_stream = reinterpret_cast<void *>(stream_handle);
+  ++g_program_capture_depth;
+}
+
+void Program::capture_end() {
+  QD_ASSERT(g_program_capture_depth.load() > 0);
+  if (--g_program_capture_depth == 0 && !capture_deferred_erases_.empty()) {
+    // CPU-10 补充 26 (capture line): the parked Ndarrays were created INSIDE
+    // the capture window — their device memory is graph memory nodes
+    // (malloc_async/memset on the capture stream). Freeing them at
+    // capture_end would (a) free stream-ordered memory with a mismatched
+    // free path (INVALID_VALUE) and (b) pull memory out from under the
+    // instantiated graph. They stay resident with the graph; the entries
+    // are reclaimed at program teardown (ndarrays_ map destruction).
+    // Productized graph lifecycle will tie them to the graph exec release.
+    capture_deferred_erases_.clear();
+    capture_deferred_erases_.shrink_to_fit();
+    g_program_capture_stream = nullptr;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// CPU-10 补充 27: whole-step CUDA graph (segment capture + replay).
+//
+// A recorded launch segment re-issued inside cuStreamBeginCapture materializes
+// as one cudaGraph; each later step replays it with one cuGraphLaunch. The
+// launcher keeps per-launch host work but routes the dispatches to the capture
+// stream (program default stream) and SKIPS the per-launch H2D arg upload /
+// DtoH result readback: the per-handle persistent device scratch already holds
+// the args (written by the warmup eager steps), and graph replay relies on the
+// step-invariant arg content the plan-layer audit guarantees.
+// ---------------------------------------------------------------------------
+
+namespace {
+// Poison flag for the OPEN capture window. Process-global like
+// g_program_capture_depth because the launcher's capture guards are
+// process-global too (kernel_launcher.cpp reads program_capture_depth()).
+std::atomic<bool> g_step_capture_poisoned{false};
+// CPU-10 补充 28: per-launch private-args mode for the open window. The
+// Python record layer detects kernels launched MULTIPLE times per step with
+// different args and toggles this around their capture-time launches: the
+// per-HANDLE persistent arg scratch is shared by every node of that kernel,
+// so a graph replay would feed all its nodes the LAST written args (eager is
+// serial-safe; graph nodes all read the frozen content). Private-args launches
+// get their own graph-lifetime pinned+device buffers instead.
+std::atomic<bool> g_capture_private_args{false};
+}  // namespace
+
+// D6-R2: while-body 捕获 pending 状态(进程全局 — 与捕获窗口 poison 同纪律;
+// 单线程求解会话下等价于 per-program 语义)。
+Program::StepWhilePending Program::step_while_pending_{};
+void *Program::freeze_upload_stream_{nullptr};
+
+void *Program::freeze_upload_stream() {
+  return freeze_upload_stream_;
+}
+
+void Program::set_capture_private_args(bool on) {
+  g_capture_private_args.store(on, std::memory_order_relaxed);
+}
+
+bool Program::capture_private_args() {
+  return g_capture_private_args.load(std::memory_order_relaxed);
+}
+
+void Program::capture_register_private_pinned(void *ptr, std::size_t bytes) {
+  g_capture_private_pinned.push_back({ptr, bytes});
+}
+
+void Program::step_capture_poison(const std::string &reason) {
+  if (!g_step_capture_poisoned.exchange(true, std::memory_order_relaxed)) {
+    QD_WARN("step-graph capture poisoned: {}", reason);
+  }
+}
+
+namespace {
+// cuStreamBeginCaptureToGraph 的 CUgraphEdgeData(CUDA 13 头布局: 3 x u8 + 5
+// 保留字节)。零初始化 = CU_GRAPH_DEPENDENCY_TYPE_DEFAULT = 两节点标准全
+// 序列化 + 内存可见性 — nested_end 恢复整步捕获时 WHILE→post 依赖边的语义。
+struct GraphEdgeData {
+  unsigned char from_port{0};
+  unsigned char to_port{0};
+  unsigned char type{0};
+  unsigned char reserved[5] = {0, 0, 0, 0, 0};
+};
+static_assert(sizeof(GraphEdgeData) == 8, "CUgraphEdgeData layout");
+}  // namespace
+
+bool Program::step_capture_begin() {
+#ifdef QD_WITH_CUDA
+  if (compile_config_.arch != Arch::cuda) {
+    return false;
+  }
+  // 新窗口不含 nested WHILE(除非本窗口内再次走 step_while_nested_end)
+  step_while_nested_captured_ = false;
+  if (program_capture_depth() > 0) {
+    step_capture_poison("nested step_capture_begin");
+    return false;
+  }
+  CUDAContext::get_instance().make_current();
+  if (step_capture_stream_ == nullptr) {
+    // Dedicated non-blocking stream: capture forbids the legacy null stream,
+    // and a private stream keeps the window isolated from torch's streams.
+    step_capture_stream_ = reinterpret_cast<void *>(stream_manager().create_stream());
+    if (step_capture_stream_ == nullptr) {
+      return false;
+    }
+  }
+  g_step_capture_poisoned.store(false, std::memory_order_relaxed);
+  // Make every qd_stream=None launch inherit the capture stream, and remember
+  // it as the default so reset_current_cuda_stream() keeps launches on-stream.
+  set_default_cuda_stream(reinterpret_cast<uint64>(step_capture_stream_));
+  capture_begin(reinterpret_cast<uint64>(step_capture_stream_));
+  // RELAXED: an unsafe op on ANOTHER stream (torch allocator etc.) must not
+  // abort our window; ops on the capture stream itself are still all captured.
+  constexpr uint32 CU_STREAM_CAPTURE_MODE_RELAXED = 2;
+  auto err = CUDADriver::get_instance().stream_begin_capture.call(step_capture_stream_, CU_STREAM_CAPTURE_MODE_RELAXED);
+  if (err != 0) {
+    capture_end();
+    default_stream_ = nullptr;
+    stream_manager().set_current_stream(0);
+    QD_WARN("cuStreamBeginCapture failed: {}", CUDADriver::get_instance().stream_begin_capture.get_error_message(err));
+    return false;
+  }
+  return true;
+#else
+  return false;
+#endif
+}
+
+int64 Program::step_capture_end() {
+#ifdef QD_WITH_CUDA
+  QD_ASSERT(step_capture_stream_ != nullptr);
+  CUDAContext::get_instance().make_current();
+  // §102 层1: nested-while(整步单图)窗口由本调用关闭 → 物化后引擎侧发射一次
+  // 完成该步(消费后即复位; 任何失败路径同样不保留, 避免污染后续普通窗口)。
+  const bool whole_window = std::exchange(step_while_nested_captured_, false);
+  void *graph = nullptr;
+  auto err = CUDADriver::get_instance().stream_end_capture.call(step_capture_stream_, &graph);
+  // Restore stream state before any failure return: the post-window eager
+  // path must launch on the legacy stream again.
+  capture_end();
+  default_stream_ = nullptr;
+  stream_manager().set_current_stream(0);
+  if (err != 0 || graph == nullptr) {
+    QD_WARN("cuStreamEndCapture failed (poisoned window?): {}",
+            CUDADriver::get_instance().stream_end_capture.get_error_message(err));
+    return -1;
+  }
+  if (g_step_capture_poisoned.load(std::memory_order_relaxed)) {
+    CUDADriver::get_instance().graph_destroy(graph);
+    return -1;
+  }
+  void *exec = nullptr;
+  CUDADriver::get_instance().graph_instantiate(&exec, graph, nullptr, nullptr, 0);
+  CUDADriver::get_instance().graph_destroy(graph);
+  if (exec == nullptr) {
+    return -1;
+  }
+  step_graph_execs_.push_back(exec);
+  step_graph_defs_.push_back(nullptr);
+  step_graph_while_.push_back({});
+  if (whole_window) {
+    // 捕获 pass 从不执行捕获 ops — 与 3 段形态(pre/iter/post 显式
+    // step_graph_launch 序列)不同, whole 形态无调用方发射; 此处单次发射即
+    // 捕获调用的那一步(exactly-once: 捕获窗内 ops 未执行过)。
+    CUDADriver::get_instance().graph_launch(exec, CUDAContext::get_instance().get_stream());
+  }
+  return static_cast<int64>(step_graph_execs_.size()) - 1;
+#else
+  return -1;
+#endif
+}
+
+int64 Program::step_capture_end_retained() {
+#ifdef QD_WITH_CUDA
+  QD_ASSERT(step_capture_stream_ != nullptr);
+  CUDAContext::get_instance().make_current();
+  // retained 关闭路径不属于 nested-whole 流程; 清除防跨窗口误发射
+  step_while_nested_captured_ = false;
+  void *graph = nullptr;
+  auto err = CUDADriver::get_instance().stream_end_capture.call(step_capture_stream_, &graph);
+  // Restore stream state before any failure return: the post-window eager
+  // path must launch on the legacy stream again.
+  capture_end();
+  default_stream_ = nullptr;
+  stream_manager().set_current_stream(0);
+  if (err != 0 || graph == nullptr) {
+    QD_WARN("cuStreamEndCapture failed (poisoned window?): {}",
+            CUDADriver::get_instance().stream_end_capture.get_error_message(err));
+    return -1;
+  }
+  if (g_step_capture_poisoned.load(std::memory_order_relaxed)) {
+    CUDADriver::get_instance().graph_destroy(graph);
+    return -1;
+  }
+  void *exec = nullptr;
+  CUDADriver::get_instance().graph_instantiate(&exec, graph, nullptr, nullptr, 0);
+  if (exec == nullptr) {
+    CUDADriver::get_instance().graph_destroy(graph);
+    return -1;
+  }
+  // D6: unlike step_capture_end, the materialized cuGraph is retained so
+  // step_graph_wrap_while can inject it as a child graph node.
+  step_graph_execs_.push_back(exec);
+  step_graph_defs_.push_back(graph);
+  step_graph_while_.push_back({});
+  return static_cast<int64>(step_graph_execs_.size()) - 1;
+#else
+  return -1;
+#endif
+}
+
+void Program::step_capture_abort() {
+#ifdef QD_WITH_CUDA
+  // 窗口作废: 若曾计划 nested-whole 自动发射, 一并取消(调用方全步 eager 重跑)
+  step_while_nested_captured_ = false;
+  if (step_while_pending_.active) {
+    // D6-R2: 异常路径(except → abort)丢弃 body 捕获 + 暂停中的 G_main, 释放
+    // R2 资源; 其后通用 abort 逻辑关闭窗口簿记。
+    auto &p = step_while_pending_;
+    CUDAContext::get_instance().make_current();
+    auto &driver = CUDADriver::get_instance();
+    if (step_capture_stream_ != nullptr && program_capture_depth() > 0) {
+      void *discard = nullptr;
+      driver.stream_end_capture.call(step_capture_stream_, &discard);
+      if (discard != nullptr) {
+        driver.graph_destroy.call(discard);
+      }
+    }
+    if (p.main_graph != nullptr) {
+      driver.graph_destroy.call(p.main_graph);
+    }
+    if (p.iters_dev != nullptr) {
+      driver.mem_free.call(p.iters_dev);
+    }
+    if (p.dbg_dev != nullptr) {
+      driver.mem_free.call(p.dbg_dev);
+    }
+    step_while_pending_ = {};
+  }
+  if (program_capture_depth() == 0) {
+    return;
+  }
+  if (step_capture_stream_ != nullptr) {
+    CUDAContext::get_instance().make_current();
+    // End the capture and discard the graph (ops recorded in an aborted
+    // capture are never executed, so the caller re-runs the segment eagerly).
+    void *graph = nullptr;
+    CUDADriver::get_instance().stream_end_capture.call(step_capture_stream_, &graph);
+    if (graph != nullptr) {
+      CUDADriver::get_instance().graph_destroy(graph);
+    }
+  }
+  capture_end();
+  default_stream_ = nullptr;
+  stream_manager().set_current_stream(0);
+#endif
+}
+
+void Program::step_graph_launch(int64 handle) {
+#ifdef QD_WITH_CUDA
+  if (handle < 0 || (std::size_t)handle >= step_graph_execs_.size() || step_graph_execs_[handle] == nullptr) {
+    QD_WARN("step_graph_launch: bad handle {}", handle);
+    return;
+  }
+  CUDAContext::get_instance().make_current();
+  CUDADriver::get_instance().graph_launch(step_graph_execs_[handle], CUDAContext::get_instance().get_stream());
+#endif
+}
+
+void Program::step_graph_destroy(int64 handle) {
+#ifdef QD_WITH_CUDA
+  if (handle < 0 || (std::size_t)handle >= step_graph_execs_.size()) {
+    return;
+  }
+  if (step_graph_execs_[handle] != nullptr) {
+    CUDAContext::get_instance().make_current();
+    CUDADriver::get_instance().graph_exec_destroy(step_graph_execs_[handle]);
+    step_graph_execs_[handle] = nullptr;
+  }
+  if ((std::size_t)handle < step_graph_defs_.size() && step_graph_defs_[handle] != nullptr) {
+    // D6: retained segment graph (step_capture_end_retained) not consumed by
+    // a wrap — release it with the handle.
+    CUDAContext::get_instance().make_current();
+    CUDADriver::get_instance().graph_destroy(step_graph_defs_[handle]);
+    step_graph_defs_[handle] = nullptr;
+  }
+  if ((std::size_t)handle < step_graph_while_.size() && step_graph_while_[handle].graph != nullptr) {
+    // D6: while wrapper — release the root graph + the owned device counter.
+    // (The consumed iter segment's exec/graph were destroyed at wrap time.)
+    auto &meta = step_graph_while_[handle];
+    CUDAContext::get_instance().make_current();
+    CUDADriver::get_instance().graph_destroy(meta.graph);
+    meta.graph = nullptr;
+    if (meta.iters_dev != nullptr) {
+      CUDADriver::get_instance().mem_free(meta.iters_dev);
+      meta.iters_dev = nullptr;
+    }
+  }
+#endif
+}
+
+bool Program::step_graph_is_while(int64 handle) const {
+  return handle >= 0 && (std::size_t)handle < step_graph_while_.size() &&
+         step_graph_while_[handle].graph != nullptr;
+}
+
+std::vector<int32_t> Program::step_graph_while_dbg_read(int64 handle) {
+  intptr_t ptr = step_graph_while_dbg(handle);
+  if (ptr == 0) {
+    return {};
+  }
+  CUDAContext::get_instance().make_current();
+  int32_t host[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+  CUDADriver::get_instance().memcpy_device_to_host.call(host, reinterpret_cast<void *>(ptr), sizeof(host));
+  return std::vector<int32_t>(host, host + 8);
+}
+
+bool Program::step_while_body_capture() {
+  return step_while_pending_.active;
+}
+
+bool Program::step_while_capture_begin(void *cond_array_dev, int32_t max_iterations) {
+#ifdef QD_WITH_CUDA
+  if (step_while_pending_.active) {
+    QD_WARN("step_while_capture_begin: previous R2 capture not closed");
+    return false;
+  }
+  if (compile_config_.arch != Arch::cuda) {
+    return false;
+  }
+  if (program_capture_depth() > 0) {
+    return false;  // 拒绝不 poison 外层窗口(M 线套件安全纪律)
+  }
+  if (max_iterations <= 0 || cond_array_dev == nullptr) {
+    QD_WARN("step_while_capture_begin: bad args (max={} cond={})", max_iterations, cond_array_dev != nullptr);
+    return false;
+  }
+  CUDAContext::get_instance().make_current();
+  if (freeze_upload_stream_ == nullptr) {
+    freeze_upload_stream_ = reinterpret_cast<void *>(stream_manager().create_stream());
+  }
+  ensure_step_while_kernels_loaded();
+  if (step_while_reset_func_ == nullptr) {
+    return false;
+  }
+  auto &driver = CUDADriver::get_instance();
+  void *iters_dev = nullptr;
+  if (driver.malloc.call(&iters_dev, sizeof(int32_t)) != CUDA_SUCCESS || iters_dev == nullptr) {
+    return false;
+  }
+  void *dbg_dev = nullptr;
+  if (driver.malloc.call(&dbg_dev, 8 * sizeof(int32_t)) != CUDA_SUCCESS || dbg_dev == nullptr) {
+    driver.mem_free.call(iters_dev);
+    return false;
+  }
+  // dbg 清零必须在捕获开始前(sync H2D 在捕获流上是非法节点)
+  int32_t dbg_zero[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+  driver.memcpy_host_to_device.call(dbg_dev, dbg_zero, 8 * sizeof(int32_t));
+
+  // ---- 窗口簿记(与 step_capture_begin 同款) ----
+  if (step_capture_stream_ == nullptr) {
+    step_capture_stream_ = reinterpret_cast<void *>(stream_manager().create_stream());
+    if (step_capture_stream_ == nullptr) {
+      driver.mem_free.call(iters_dev);
+      driver.mem_free.call(dbg_dev);
+      return false;
+    }
+  }
+  g_step_capture_poisoned.store(false, std::memory_order_relaxed);
+  set_default_cuda_stream(reinterpret_cast<uint64>(step_capture_stream_));
+  capture_begin(reinterpret_cast<uint64>(step_capture_stream_));
+  constexpr uint32 CU_STREAM_CAPTURE_MODE_RELAXED = 2;
+  if (driver.stream_begin_capture.call(step_capture_stream_, CU_STREAM_CAPTURE_MODE_RELAXED) != CUDA_SUCCESS) {
+    capture_end();
+    default_stream_ = nullptr;
+    stream_manager().set_current_stream(0);
+    driver.mem_free.call(iters_dev);
+    driver.mem_free.call(dbg_dev);
+    QD_WARN("step_while_capture_begin: cuStreamBeginCapture failed");
+    return false;
+  }
+
+  auto fail_mid = [&](const char *why, bool capture_open) {
+    if (capture_open) {
+      void *discard = nullptr;
+      driver.stream_end_capture.call(step_capture_stream_, &discard);
+      if (discard != nullptr) {
+        driver.graph_destroy.call(discard);
+      }
+      capture_end();
+      default_stream_ = nullptr;
+      stream_manager().set_current_stream(0);
+    }
+    driver.mem_free.call(iters_dev);
+    driver.mem_free.call(dbg_dev);
+    QD_WARN("step_while_capture_begin: {}", why);
+    return false;
+  };
+
+  // 节点 1: reset(captured → G_main root)。句柄值还未创建, reset 不需要。
+  void *reset_arg = &iters_dev;
+  void *reset_args[1] = {reset_arg};
+  if (driver.launch_kernel.call(step_while_reset_func_, 1, 1, 1, 1, 1, 1, 0, step_capture_stream_,
+                                reset_args, nullptr) != CUDA_SUCCESS) {
+    return fail_mid("reset kernel capture failed", true);
+  }
+  // GetCaptureInfo → G_main + frontier=[reset]
+  uint32_t cap_status = 0;
+  unsigned long long cap_id = 0;
+  void *g_main = nullptr;
+  void **deps = nullptr;
+  std::size_t ndeps = 0;
+  if (driver.stream_get_capture_info_v2.call(step_capture_stream_, &cap_status, &cap_id, &g_main, &deps,
+                                             &ndeps) != CUDA_SUCCESS ||
+      g_main == nullptr) {
+    return fail_mid("GetCaptureInfo failed (no graph)", true);
+  }
+  // 句柄: default=1 + ASSIGN_DEFAULT(八召 relaunch-stability 判定)
+  void *cu_ctx = CUDAContext::get_instance().get_context();
+  unsigned long long cond_handle = 0;
+  if (driver.graph_conditional_handle_create.call(&cond_handle, g_main, cu_ctx,
+                                                  /*defaultLaunchValue=*/1,
+                                                  /*flags=*/1) != CUDA_SUCCESS ||
+      cond_handle == 0) {
+    return fail_mid("conditional handle create failed", true);
+  }
+  // 节点 2: cond_init(captured, dep=frontier)。参数句柄值已就绪。
+  void *handle_arg = &cond_handle;
+  void *nsolving_arg = &cond_array_dev;
+  void *iters_arg = &iters_dev;
+  int32_t max_it = max_iterations;
+  void *max_arg = &max_it;
+  void *dbg_arg = &dbg_dev;
+  void *init_args[5] = {handle_arg, nsolving_arg, iters_arg, max_arg, dbg_arg};
+  if (driver.launch_kernel.call(step_while_cond_init_func_, 1, 1, 1, 1, 1, 1, 0, step_capture_stream_,
+                                init_args, nullptr) != CUDA_SUCCESS) {
+    return fail_mid("cond_init kernel capture failed", true);
+  }
+  // GetCaptureInfo → frontier=[cond_init]
+  deps = nullptr;
+  ndeps = 0;
+  if (driver.stream_get_capture_info_v2.call(step_capture_stream_, &cap_status, &cap_id, &g_main, &deps,
+                                             &ndeps) != CUDA_SUCCESS ||
+      deps == nullptr || ndeps == 0) {
+    return fail_mid("GetCaptureInfo(2) failed", true);
+  }
+  // pause: EndCapture(G_main)。G_main = reset -> cond_init。
+  void *ended = nullptr;
+  if (driver.stream_end_capture.call(step_capture_stream_, &ended) != CUDA_SUCCESS || ended != g_main) {
+    return fail_mid("pause EndCapture mismatch", false);  // capture already ended by driver
+  }
+  if (g_step_capture_poisoned.load(std::memory_order_relaxed)) {
+    driver.graph_destroy.call(g_main);
+    return fail_mid("poisoned during prelude capture", false);
+  }
+  // 显式 WHILE 节点(dep = cond_init 前沿) → body graph out
+  quadrants::lang::cuda::GraphNodeParams cond_node_params{};
+  cond_node_params.type = 13;  // CU_GRAPH_NODE_TYPE_CONDITIONAL
+  cond_node_params.handle = cond_handle;
+  cond_node_params.condType = 1;  // CU_GRAPH_COND_TYPE_WHILE
+  cond_node_params.size = 1;
+  cond_node_params.phGraph_out = nullptr;
+  cond_node_params.ctx = cu_ctx;
+  void *n_cond = nullptr;
+  if (driver.graph_add_node.call(&n_cond, g_main, deps, ndeps, &cond_node_params) != CUDA_SUCCESS ||
+      n_cond == nullptr) {
+    driver.graph_destroy.call(g_main);
+    driver.mem_free.call(iters_dev);
+    driver.mem_free.call(dbg_dev);
+    QD_WARN("step_while_capture_begin: WHILE node add failed");
+    return false;
+  }
+  void **body_graphs = (void **)cond_node_params.phGraph_out;
+  if (body_graphs == nullptr || body_graphs[0] == nullptr) {
+    driver.graph_destroy.call(g_main);
+    driver.mem_free.call(iters_dev);
+    driver.mem_free.call(dbg_dev);
+    QD_WARN("step_while_capture_begin: conditional node produced no body graph");
+    return false;
+  }
+  void *body_graph = body_graphs[0];
+  // 切换捕获目标: body graph 直接捕获(无 child 间接 — R2 核心)
+  if (driver.stream_begin_capture_to_graph.call(step_capture_stream_, body_graph, nullptr, nullptr, 0,
+                                                CU_STREAM_CAPTURE_MODE_RELAXED) != CUDA_SUCCESS) {
+    driver.graph_destroy.call(g_main);
+    driver.mem_free.call(iters_dev);
+    driver.mem_free.call(dbg_dev);
+    QD_WARN("step_while_capture_begin: BeginCaptureToGraph(body) failed");
+    return false;
+  }
+  step_while_pending_ = StepWhilePending{true, g_main,  body_graph, cond_handle,
+                                         cond_array_dev, max_it, iters_dev, dbg_dev};
+  return true;
+#else
+  return false;
+#endif
+}
+
+int64 Program::step_while_capture_end() {
+#ifdef QD_WITH_CUDA
+  if (!step_while_pending_.active) {
+    QD_WARN("step_while_capture_end: no pending R2 capture");
+    return -1;
+  }
+  auto p = step_while_pending_;
+  CUDAContext::get_instance().make_current();
+  auto &driver = CUDADriver::get_instance();
+  auto release = [&]() {
+    if (p.main_graph != nullptr) {
+      driver.graph_destroy.call(p.main_graph);
+    }
+    driver.mem_free.call(p.iters_dev);
+    driver.mem_free.call(p.dbg_dev);
+    step_while_pending_ = {};
+  };
+  // 体尾条件节点(captured into body; 参数在发射时被驱动快照)
+  void *handle_arg = &p.handle;
+  void *nsolving_arg = &p.cond_dev;
+  void *iters_arg = &p.iters_dev;
+  int32_t max_it = p.max_iterations;
+  void *max_arg = &max_it;
+  void *dbg_arg = &p.dbg_dev;
+  void *tail_args[5] = {handle_arg, nsolving_arg, iters_arg, max_arg, dbg_arg};
+  if (driver.launch_kernel.call(step_while_cond_tail_func_, 1, 1, 1, 1, 1, 1, 0, step_capture_stream_,
+                                tail_args, nullptr) != CUDA_SUCCESS) {
+    // 捕获仍开: 双保险收尾(discard body + 簿记)后释放
+    void *discard = nullptr;
+    driver.stream_end_capture.call(step_capture_stream_, &discard);
+    if (discard != nullptr) {
+      driver.graph_destroy.call(discard);
+    }
+    capture_end();
+    default_stream_ = nullptr;
+    stream_manager().set_current_stream(0);
+    release();
+    QD_WARN("step_while_capture_end: tail kernel capture failed");
+    return static_cast<int64>(-1);
+  }
+  void *ended = nullptr;
+  uint32_t end_err = driver.stream_end_capture.call(step_capture_stream_, &ended);
+  // 两相捕获到此全部结束: 窗口簿记关闭(单次)
+  capture_end();
+  default_stream_ = nullptr;
+  stream_manager().set_current_stream(0);
+  if (end_err != CUDA_SUCCESS || ended == nullptr || ended != p.body_graph) {
+    QD_WARN("step_while_capture_end: body EndCapture mismatch (err {})", end_err);
+    release();
+    return static_cast<int64>(-1);
+  }
+  if (g_step_capture_poisoned.load(std::memory_order_relaxed)) {
+    QD_WARN("step_while_capture_end: poisoned window");
+    release();
+    return static_cast<int64>(-1);
+  }
+  void *exec = nullptr;
+  uint32_t inst_err = driver.graph_instantiate.call(&exec, p.main_graph, nullptr, nullptr, 0);
+  if (inst_err != CUDA_SUCCESS || exec == nullptr) {
+    QD_WARN("step_while_capture_end: instantiate failed (CUDA error {})", inst_err);
+    release();
+    return static_cast<int64>(-1);
+  }
+  step_graph_execs_.push_back(exec);
+  step_graph_defs_.push_back(nullptr);
+  step_graph_while_.push_back({p.main_graph, p.iters_dev, p.dbg_dev});
+  step_while_pending_ = {};
+  int64 handle = static_cast<int64>(step_graph_execs_.size()) - 1;
+  QD_TRACE("step_while_capture_end: R2 wrapper handle {}", handle);
+  return handle;
+#else
+  return static_cast<int64>(-1);
+#endif
+}
+
+// ---------------------------------------------------------------------------
+// §92 整步单图(E-F5): 嵌套 WHILE —— 在已开启的整步 capture 窗口内插入
+// device 条件迭代节点(pre → WHILE(iter body) → post = 单图单发射)。
+// 三个方法: alloc(开窗前同步分配 iters/dbg)、begin(在整步窗内:
+// reset→handle→cond_init→EndCapture 暂停→AddWhileNode→切换 body 捕获)、
+// end(cond_tail→EndCapture(body)→恢复整步捕获)。
+// ---------------------------------------------------------------------------
+
+bool Program::step_while_nested_alloc(void *cond_array_dev, int32_t max_iterations) {
+#ifdef QD_WITH_CUDA
+  if (compile_config_.arch != Arch::cuda) {
+    return false;
+  }
+  // 必须在整步开窗前调用(同步 malloc/memset 在捕获窗内非法)
+  if (program_capture_depth() > 0) {
+    return false;
+  }
+  if (max_iterations <= 0 || cond_array_dev == nullptr) {
+    QD_WARN("step_while_nested_alloc: bad args (max={} cond={})", max_iterations,
+            cond_array_dev != nullptr);
+    return false;
+  }
+  if (step_while_nested_.alloc_done) {
+    return false;
+  }
+  CUDAContext::get_instance().make_current();
+  ensure_step_while_kernels_loaded();
+  if (step_while_reset_func_ == nullptr) {
+    return false;
+  }
+  auto &driver = CUDADriver::get_instance();
+  void *iters_dev = nullptr;
+  if (driver.malloc.call(&iters_dev, sizeof(int32_t)) != CUDA_SUCCESS || iters_dev == nullptr) {
+    return false;
+  }
+  void *dbg_dev = nullptr;
+  if (driver.malloc.call(&dbg_dev, 8 * sizeof(int32_t)) != CUDA_SUCCESS || dbg_dev == nullptr) {
+    driver.mem_free.call(iters_dev);
+    return false;
+  }
+  // dbg 清零必须在捕获开始前(sync H2D 在捕获流上是非法节点)
+  int32_t dbg_zero[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+  driver.memcpy_host_to_device.call(dbg_dev, dbg_zero, 8 * sizeof(int32_t));
+  step_while_nested_ = StepWhileNested{true, iters_dev, dbg_dev,
+                                       cond_array_dev, max_iterations};
+  QD_TRACE("step_while_nested_alloc: iters/dbg staged (max={})", max_iterations);
+  return true;
+#else
+  return false;
+#endif
+}
+
+bool Program::step_while_nested_begin() {
+#ifdef QD_WITH_CUDA
+  // 前置: 整步 capture 窗口已开启(step_capture_begin)且 pre ops 已入图
+  if (!step_while_nested_.alloc_done || step_capture_stream_ == nullptr ||
+      program_capture_depth() == 0) {
+    QD_WARN("step_while_nested_begin: window/precondition missing (alloc={} stream={} depth={})",
+            step_while_nested_.alloc_done, step_capture_stream_ != nullptr,
+            program_capture_depth());
+    return false;
+  }
+  auto &driver = CUDADriver::get_instance();
+  constexpr uint32_t CU_STREAM_CAPTURE_MODE_RELAXED = 2;
+  // 统一失败收尾: EndCapture(若仍在捕获)→ discard 析构 → 窗口簿记关闭 →
+  // 调用方全步 eager 重跑(捕获 ops 从未执行 — exactly-once)。
+  auto fail_nested = [&](const char *why) {
+    void *discard = nullptr;
+    if (driver.stream_end_capture.call(step_capture_stream_, &discard) == CUDA_SUCCESS &&
+        discard != nullptr) {
+      driver.graph_destroy.call(discard);
+    }
+    capture_end();
+    default_stream_ = nullptr;
+    stream_manager().set_current_stream(0);
+    step_while_pending_ = {};
+    step_while_nested_ = StepWhileNested{};
+    QD_WARN("step_while_nested_begin: {} (whole-step window discarded, eager fallback)", why);
+    return false;
+  };
+  // 节点 1: reset(iters 清零; dep = pre 前沿 — 同流顺序天然依赖)
+  void *reset_arg = &step_while_nested_.iters_dev;
+  void *reset_args[1] = {reset_arg};
+  if (driver.launch_kernel.call(step_while_reset_func_, 1, 1, 1, 1, 1, 1, 0,
+                                step_capture_stream_, reset_args, nullptr) != CUDA_SUCCESS) {
+    return fail_nested("reset capture failed");
+  }
+  // GetCaptureInfo → g_whole + frontier=[reset]
+  uint32_t cap_status = 0;
+  unsigned long long cap_id = 0;
+  void *g_whole = nullptr;
+  void **deps = nullptr;
+  std::size_t ndeps = 0;
+  if (driver.stream_get_capture_info_v2.call(step_capture_stream_, &cap_status, &cap_id, &g_whole,
+                                             &deps, &ndeps) != CUDA_SUCCESS ||
+      g_whole == nullptr) {
+    return fail_nested("GetCaptureInfo failed (no graph)");
+  }
+  // 句柄: default=1 + ASSIGN_DEFAULT(八召 relaunch-stability 判定)
+  void *cu_ctx = CUDAContext::get_instance().get_context();
+  unsigned long long cond_handle = 0;
+  if (driver.graph_conditional_handle_create.call(&cond_handle, g_whole, cu_ctx,
+                                                  /*defaultLaunchValue=*/1,
+                                                  /*flags=*/1) != CUDA_SUCCESS ||
+      cond_handle == 0) {
+    return fail_nested("conditional handle create failed");
+  }
+  // 节点 2: cond_init(dep=frontier)
+  void *handle_arg = &cond_handle;
+  void *nsolving_arg = &step_while_nested_.cond_dev;
+  void *iters_arg = &step_while_nested_.iters_dev;
+  int32_t max_it = step_while_nested_.max_iterations;
+  void *max_arg = &max_it;
+  void *dbg_arg = &step_while_nested_.dbg_dev;
+  void *init_args[5] = {handle_arg, nsolving_arg, iters_arg, max_arg, dbg_arg};
+  if (driver.launch_kernel.call(step_while_cond_init_func_, 1, 1, 1, 1, 1, 1, 0,
+                                step_capture_stream_, init_args, nullptr) != CUDA_SUCCESS) {
+    return fail_nested("cond_init capture failed");
+  }
+  // GetCaptureInfo → frontier2=[cond_init]
+  deps = nullptr;
+  ndeps = 0;
+  if (driver.stream_get_capture_info_v2.call(step_capture_stream_, &cap_status, &cap_id, &g_whole,
+                                             &deps, &ndeps) != CUDA_SUCCESS ||
+      deps == nullptr || ndeps == 0) {
+    return fail_nested("GetCaptureInfo(2) failed");
+  }
+  // EndCapture 暂停整步捕获(G_whole = pre + reset + cond_init)
+  void *ended = nullptr;
+  if (driver.stream_end_capture.call(step_capture_stream_, &ended) != CUDA_SUCCESS ||
+      ended != g_whole) {
+    QD_WARN("step_while_nested_begin: pause EndCapture mismatch ({} vs {})",
+            (void *)ended, g_whole);
+    if (ended != nullptr) {
+      driver.graph_destroy.call(ended);
+    }
+    step_while_nested_ = StepWhileNested{};
+    capture_end();
+    default_stream_ = nullptr;
+    stream_manager().set_current_stream(0);
+    return false;
+  }
+  if (g_step_capture_poisoned.load(std::memory_order_relaxed)) {
+    driver.graph_destroy.call(g_whole);
+    step_while_nested_ = StepWhileNested{};
+    capture_end();
+    default_stream_ = nullptr;
+    stream_manager().set_current_stream(0);
+    QD_WARN("step_while_nested_begin: poisoned during pre capture");
+    return false;
+  }
+  // 显式 WHILE 节点(dep = frontier2) → body graph out
+  quadrants::lang::cuda::GraphNodeParams cond_node_params{};
+  cond_node_params.type = 13;  // CU_GRAPH_NODE_TYPE_CONDITIONAL
+  cond_node_params.handle = cond_handle;
+  cond_node_params.condType = 1;  // CU_GRAPH_COND_TYPE_WHILE
+  cond_node_params.size = 1;
+  cond_node_params.phGraph_out = nullptr;
+  cond_node_params.ctx = cu_ctx;
+  void *n_cond = nullptr;
+  if (driver.graph_add_node.call(&n_cond, g_whole, deps, ndeps, &cond_node_params) != CUDA_SUCCESS ||
+      n_cond == nullptr) {
+    driver.graph_destroy.call(g_whole);
+    step_while_nested_ = StepWhileNested{};
+    capture_end();
+    default_stream_ = nullptr;
+    stream_manager().set_current_stream(0);
+    QD_WARN("step_while_nested_begin: WHILE node add failed");
+    return false;
+  }
+  void **body_graphs = (void **)cond_node_params.phGraph_out;
+  if (body_graphs == nullptr || body_graphs[0] == nullptr) {
+    driver.graph_destroy.call(g_whole);
+    step_while_nested_ = StepWhileNested{};
+    capture_end();
+    default_stream_ = nullptr;
+    stream_manager().set_current_stream(0);
+    QD_WARN("step_while_nested_begin: conditional node produced no body graph");
+    return false;
+  }
+  void *body_graph = body_graphs[0];
+  // 切换捕获目标: body graph 直接捕获(无 child 间接 — R2 核心)
+  if (driver.stream_begin_capture_to_graph.call(step_capture_stream_, body_graph, nullptr, nullptr, 0,
+                                                CU_STREAM_CAPTURE_MODE_RELAXED) != CUDA_SUCCESS) {
+    driver.graph_destroy.call(g_whole);
+    step_while_nested_ = StepWhileNested{};
+    capture_end();
+    default_stream_ = nullptr;
+    stream_manager().set_current_stream(0);
+    QD_WARN("step_while_nested_begin: BeginCaptureToGraph(body) failed");
+    return false;
+  }
+  // 复用 StepWhilePending: body 激活期 launcher 的 in-body 冻结/直读分支生效;
+  // n_cond 供 nested_end 恢复整步捕获时作上游依赖种子。
+  step_while_pending_ = StepWhilePending{true, g_whole, body_graph, cond_handle,
+                                         step_while_nested_.cond_dev,
+                                         step_while_nested_.max_iterations,
+                                         step_while_nested_.iters_dev,
+                                         step_while_nested_.dbg_dev,
+                                         n_cond};
+  QD_TRACE("step_while_nested_begin: WHILE node embedded (body capture active)");
+  return true;
+#else
+  return false;
+#endif
+}
+
+void Program::step_while_nested_end() {
+#ifdef QD_WITH_CUDA
+  if (!step_while_pending_.active) {
+    QD_WARN("step_while_nested_end: no active nested while");
+    return;
+  }
+  CUDAContext::get_instance().make_current();
+  auto &driver = CUDADriver::get_instance();
+  constexpr uint32_t CU_STREAM_CAPTURE_MODE_RELAXED = 2;
+  // 体尾条件节点(captured into body; 参数在发射时被驱动快照)
+  void *handle_arg = &step_while_pending_.handle;
+  void *nsolving_arg = &step_while_pending_.cond_dev;
+  void *iters_arg = &step_while_pending_.iters_dev;
+  int32_t max_it = step_while_pending_.max_iterations;
+  void *max_arg = &max_it;
+  void *dbg_arg = &step_while_pending_.dbg_dev;
+  void *tail_args[5] = {handle_arg, nsolving_arg, iters_arg, max_arg, dbg_arg};
+  if (driver.launch_kernel.call(step_while_cond_tail_func_, 1, 1, 1, 1, 1, 1, 0,
+                                step_capture_stream_, tail_args, nullptr) != CUDA_SUCCESS) {
+    // 捕获仍开(body): 双保险收尾(discard body)后由调用方回落 eager
+    void *discard = nullptr;
+    driver.stream_end_capture.call(step_capture_stream_, &discard);
+    if (discard != nullptr) {
+      driver.graph_destroy.call(discard);
+    }
+    // 整步窗口已死: 关闭簿记, nested 状态复位(调用方收到 QD_WARN 后自行回落)
+    capture_end();
+    default_stream_ = nullptr;
+    stream_manager().set_current_stream(0);
+    driver.mem_free.call(step_while_pending_.iters_dev);
+    driver.mem_free.call(step_while_pending_.dbg_dev);
+    step_while_pending_ = {};
+    step_while_nested_ = StepWhileNested{};
+    QD_WARN("step_while_nested_end: tail kernel capture failed");
+    return;
+  }
+  void *ended = nullptr;
+  uint32_t end_err = driver.stream_end_capture.call(step_capture_stream_, &ended);
+  if (end_err != CUDA_SUCCESS || ended == nullptr || ended != step_while_pending_.body_graph) {
+    QD_WARN("step_while_nested_end: body EndCapture mismatch (err {})", end_err);
+    // 同上: body 捕获已死, 整步窗口关闭, 回落 eager
+    capture_end();
+    default_stream_ = nullptr;
+    stream_manager().set_current_stream(0);
+    driver.mem_free.call(step_while_pending_.iters_dev);
+    driver.mem_free.call(step_while_pending_.dbg_dev);
+    step_while_pending_ = {};
+    step_while_nested_ = StepWhileNested{};
+    return;
+  }
+  // 恢复整步捕获: post ops 继续入 G_whole。必须以 WHILE 条件节点为上游种子
+  // (cuStreamBeginCaptureToGraph 的 dependencies 只描述捕获期首个节点的上游;
+  // 不传 = post 段成为无上游 root, 回放期与整个 solver 环并发 — §102 层2
+  // 结构性竞态)。零初始化 edge data = 标准全序列化 + 内存可见性。
+  GraphEdgeData resume_edge{};  // zero = CU_GRAPH_DEPENDENCY_TYPE_DEFAULT, full serialization
+  const void *resume_deps[1] = {step_while_pending_.cond_node};
+  if (driver.stream_begin_capture_to_graph.call(step_capture_stream_, step_while_pending_.main_graph,
+                                                resume_deps, &resume_edge, 1,
+                                                CU_STREAM_CAPTURE_MODE_RELAXED) != CUDA_SUCCESS) {
+    QD_WARN("step_while_nested_end: resume BeginCaptureToGraph(G_whole) failed");
+    capture_end();
+    default_stream_ = nullptr;
+    stream_manager().set_current_stream(0);
+    driver.mem_free.call(step_while_pending_.iters_dev);
+    driver.mem_free.call(step_while_pending_.dbg_dev);
+    step_while_pending_ = {};
+    step_while_nested_ = StepWhileNested{};
+    return;
+  }
+  // 整步单图窗口将由此后的 step_capture_end 物化并自动发射一次(§102 层1)
+  step_while_nested_captured_ = true;
+  // iters/dbg 的生命周期移交 finalize(step_graph_while_ 条目, graph=null 不重复析构)
+  step_graph_while_.push_back({nullptr, step_while_pending_.iters_dev, step_while_pending_.dbg_dev});
+  step_while_pending_ = {};
+  step_while_nested_ = StepWhileNested{};
+  QD_TRACE("step_while_nested_end: body complete, whole-step capture resumed (dep=WHILE node seeded)");
+#endif
+}
+
+intptr_t Program::step_graph_while_dbg(int64 handle) {
+  if (handle < 0 || (std::size_t)handle >= step_graph_while_.size() ||
+      step_graph_while_[handle].dbg_dev == nullptr) {
+    return 0;
+  }
+  return reinterpret_cast<intptr_t>(step_graph_while_[handle].dbg_dev);
+}
+
+void Program::step_graph_launch_while(int64 handle) {
+  step_graph_launch(handle);
+}
+
+void Program::ensure_step_while_kernels_loaded() {
+  if (step_while_reset_func_ != nullptr) {
+    return;
+  }
+#ifdef QD_WITH_CUDA
+  static_assert(kStepWhileKernelFatbinCount > 0,
+                "Step-while condition kernel fatbin table is empty -- regenerate with "
+                "scripts/build_step_while_cond_fatbin.py");
+  auto &driver = CUDADriver::get_instance();
+  uint32_t ret = quadrants::lang::cuda::GraphManager::load_first_matching_fatbin(kStepWhileKernelFatbins, kStepWhileKernelFatbinCount,
+                                                         &step_while_module_);
+  if (ret != CUDA_SUCCESS) {
+    // Expected on GPUs/driver floors the bundled table does not cover (the
+    // table ships sm_86 first; see the build script). The caller reports -1
+    // and the solver falls back to the eager loop.
+    QD_WARN("step-graph while: condition kernel fatbin load failed (CUDA error {}); "
+            "graph-conditional solver loop unavailable on this device (SM {})",
+            ret, CUDAContext::get_instance().get_compute_capability());
+    return;
+  }
+  driver.module_get_function.call(&step_while_reset_func_, step_while_module_, "_qd_step_while_reset");
+  driver.module_get_function.call(&step_while_cond_init_func_, step_while_module_, "_qd_step_while_cond_init");
+  driver.module_get_function.call(&step_while_cond_tail_func_, step_while_module_, "_qd_step_while_cond_tail");
+  QD_TRACE("Loaded step-while condition kernels from pre-built fatbin");
+#endif
+}
+
+int64 Program::step_graph_wrap_while(int64 iter_handle, void *cond_array_dev, int32_t max_iterations) {
+#ifdef QD_WITH_CUDA
+  if (iter_handle < 0 || (std::size_t)iter_handle >= step_graph_execs_.size() ||
+      (std::size_t)iter_handle >= step_graph_defs_.size()) {
+    QD_WARN("step_graph_wrap_while: bad iter handle {}", iter_handle);
+    return -1;
+  }
+  void *iter_exec = step_graph_execs_[iter_handle];
+  void *iter_graph = step_graph_defs_[iter_handle];
+  if (iter_exec == nullptr || iter_graph == nullptr) {
+    QD_WARN("step_graph_wrap_while: iter handle {} is not a retained segment "
+            "(capture with step_capture_end_retained, or already consumed)", iter_handle);
+    return -1;
+  }
+  if (step_graph_while_[iter_handle].graph != nullptr) {
+    QD_WARN("step_graph_wrap_while: iter handle {} is itself a while wrapper", iter_handle);
+    return -1;
+  }
+  if (max_iterations <= 0) {
+    QD_WARN("step_graph_wrap_while: max_iterations must be positive, got {}", max_iterations);
+    return -1;
+  }
+  if (cond_array_dev == nullptr) {
+    QD_WARN("step_graph_wrap_while: cond_array_dev is null");
+    return -1;
+  }
+  CUDAContext::get_instance().make_current();
+  ensure_step_while_kernels_loaded();
+  if (step_while_reset_func_ == nullptr) {
+    return -1;
+  }
+
+  auto &driver = CUDADriver::get_instance();
+  // Per-wrapper device iteration counter (the E2 cap guard reads and
+  // increments it; the reset node zeroes it on every wrapper launch).
+  void *iters_dev = nullptr;
+  if (driver.malloc.call(&iters_dev, sizeof(int32_t)) != CUDA_SUCCESS || iters_dev == nullptr) {
+    QD_WARN("step_graph_wrap_while: failed to allocate the device iteration counter");
+    return -1;
+  }
+  // D6 debug scratch: [0]=init runs [1]=entry iters [2]=max [3]=*nsolving
+  // [4]=tail runs [5]=last done [6]=last *nsolving. Zeroed here and re-zeroed
+  // on every wrapper launch by the reset node's sibling (the dbg init write is
+  // inclusive-OR'd by the kernels via atomicAdd on slots 0/4 only).
+  void *dbg_dev = nullptr;
+  if (driver.malloc.call(&dbg_dev, 8 * sizeof(int32_t)) != CUDA_SUCCESS || dbg_dev == nullptr) {
+    driver.mem_free.call(iters_dev);
+    driver.mem_free.call(dbg_dev);
+    QD_WARN("step_graph_wrap_while: failed to allocate the debug scratch");
+    return -1;
+  }
+  int32_t dbg_zero[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+  driver.memcpy_host_to_device.call(dbg_dev, dbg_zero, 8 * sizeof(int32_t));
+
+  void *wrapper_graph = nullptr;
+  if (driver.graph_create.call(&wrapper_graph, 0) != CUDA_SUCCESS || wrapper_graph == nullptr) {
+    driver.mem_free.call(iters_dev);
+    driver.mem_free.call(dbg_dev);
+    QD_WARN("step_graph_wrap_while: cuGraphCreate failed");
+    return -1;
+  }
+
+  // Warp-form handle protocol (docs/D6_conditional_iteration_立项.md §5.1):
+  // default 0 with NO CU_GRAPH_COND_ASSIGN_DEFAULT flag — the entry condition
+  // kernel evaluates the strict loop-entry state, and every body iteration's
+  // tail kernel re-writes the handle (loop continuation is fully device-side
+  // state, no launch-time re-arm dependency). This also nests safely (the
+  // R1 lesson: ASSIGN_DEFAULT only re-arms at top-level launch).
+  void *cu_ctx = CUDAContext::get_instance().get_context();
+  unsigned long long cond_handle = 0;
+  // Handle protocol (prototype-proven form, _probe/d6_conditional_graph/
+  // semantics_suite "5x relaunch stability"): defaultLaunchValue=1 +
+  // CU_GRAPH_COND_ASSIGN_DEFAULT — the driver re-arms the handle to 1 at
+  // every graph launch; the entry condition kernel then immediately overrides
+  // it with the strict cap evaluation (reset -> cond_init is the first
+  // dependency edge, so no body iteration observes the pre-override 1), and
+  // the tail kernel rewrites the handle per body iteration. NOTE: the 立项
+  // doc §5.1 recommended the flags=0 warp-form; empirically that form does
+  // not re-arm on relaunch of a single exec (unit probe [4]/[4b] anomalies)
+  // while the ASSIGN_DEFAULT form is relaunch-stable. Nesting is out of scope:
+  // the wrapper is always a top-level launch, where ASSIGN_DEFAULT is exactly
+  // the documented semantics.
+  if (driver.graph_conditional_handle_create.call(&cond_handle, wrapper_graph, cu_ctx,
+                                             /*defaultLaunchValue=*/1,
+                                             /*flags=*/1 /* CU_GRAPH_COND_ASSIGN_DEFAULT */) != CUDA_SUCCESS ||
+      cond_handle == 0) {
+    driver.graph_destroy.call(wrapper_graph);
+    driver.mem_free.call(iters_dev);
+    driver.mem_free.call(dbg_dev);
+    driver.mem_free.call(dbg_dev);
+    QD_WARN("step_graph_wrap_while: conditional handle create failed");
+    return -1;
+  }
+
+  // Node 1: reset (iters = 0). Root node, no deps.
+  void *reset_arg = &iters_dev;
+  void *reset_args[1] = {reset_arg};
+  quadrants::lang::cuda::CudaKernelNodeParams reset_params{};
+  reset_params.func = step_while_reset_func_;
+  reset_params.gridDimX = 1;
+  reset_params.gridDimY = 1;
+  reset_params.gridDimZ = 1;
+  reset_params.blockDimX = 1;
+  reset_params.blockDimY = 1;
+  reset_params.blockDimZ = 1;
+  reset_params.sharedMemBytes = 0;
+  reset_params.kernelParams = reset_args;
+  reset_params.extra = nullptr;
+  void *n_reset = nullptr;
+  if (driver.graph_add_kernel_node.call(&n_reset, wrapper_graph, nullptr, 0, &reset_params) != CUDA_SUCCESS ||
+      n_reset == nullptr) {
+    driver.graph_destroy.call(wrapper_graph);
+    driver.mem_free.call(iters_dev);
+    driver.mem_free.call(dbg_dev);
+    driver.mem_free.call(dbg_dev);
+    QD_WARN("step_graph_wrap_while: reset kernel node add failed");
+    return -1;
+  }
+
+  // Node 2: entry condition kernel. Loop entry is governed by the cap only
+  // (the eager loop's first iteration runs unconditionally; nsolving enters
+  // the tail condition from iteration 2 on, matching the eager
+  // run-body-then-check-break semantics).
+  void *handle_arg = &cond_handle;
+  void *nsolving_arg = &cond_array_dev;
+  void *iters_arg = &iters_dev;
+  int32_t max_it = max_iterations;
+  void *max_arg = &max_it;
+  void *dbg_arg = &dbg_dev;
+  void *init_args[5] = {handle_arg, nsolving_arg, iters_arg, max_arg, dbg_arg};
+  quadrants::lang::cuda::CudaKernelNodeParams init_params{};
+  init_params.func = step_while_cond_init_func_;
+  init_params.gridDimX = 1;
+  init_params.gridDimY = 1;
+  init_params.gridDimZ = 1;
+  init_params.blockDimX = 1;
+  init_params.blockDimY = 1;
+  init_params.blockDimZ = 1;
+  init_params.sharedMemBytes = 0;
+  init_params.kernelParams = init_args;
+  init_params.extra = nullptr;
+  void *n_init = nullptr;
+  if (driver.graph_add_kernel_node.call(&n_init, wrapper_graph, &n_reset, 1, &init_params) != CUDA_SUCCESS ||
+      n_init == nullptr) {
+    driver.graph_destroy.call(wrapper_graph);
+    driver.mem_free.call(iters_dev);
+    driver.mem_free.call(dbg_dev);
+    driver.mem_free.call(dbg_dev);
+    QD_WARN("step_graph_wrap_while: cond_init kernel node add failed");
+    return -1;
+  }
+
+  // Node 3: the conditional WHILE node (body graph read back from phGraph_out).
+  quadrants::lang::cuda::GraphNodeParams cond_node_params{};
+  cond_node_params.type = 13;  // CU_GRAPH_NODE_TYPE_CONDITIONAL
+  cond_node_params.handle = cond_handle;
+  cond_node_params.condType = 1;  // CU_GRAPH_COND_TYPE_WHILE
+  cond_node_params.size = 1;
+  cond_node_params.phGraph_out = nullptr;  // CUDA replaces this with its owned array
+  cond_node_params.ctx = cu_ctx;
+  void *n_cond = nullptr;
+  if (driver.graph_add_node.call(&n_cond, wrapper_graph, &n_init, 1, &cond_node_params) != CUDA_SUCCESS ||
+      n_cond == nullptr) {
+    driver.graph_destroy.call(wrapper_graph);
+    driver.mem_free.call(iters_dev);
+    driver.mem_free.call(dbg_dev);
+    driver.mem_free.call(dbg_dev);
+    QD_WARN("step_graph_wrap_while: conditional node add failed (driver < CUDA 12.4 "
+            "or unsupported graph form?)");
+    return -1;
+  }
+  void **body_graphs = (void **)cond_node_params.phGraph_out;
+  if (body_graphs == nullptr || body_graphs[0] == nullptr) {
+    driver.graph_destroy.call(wrapper_graph);
+    driver.mem_free.call(iters_dev);
+    driver.mem_free.call(dbg_dev);
+    driver.mem_free.call(dbg_dev);
+    QD_WARN("step_graph_wrap_while: conditional node produced no body graph");
+    return -1;
+  }
+  void *body_graph = body_graphs[0];
+
+  // Body node 1: the captured iteration segment, injected as a child graph
+  // node (clone semantics: the source graph may be destroyed afterwards).
+  void *n_child = nullptr;
+  if (driver.graph_add_child_node.call(&n_child, body_graph, nullptr, 0, iter_graph) != CUDA_SUCCESS ||
+      n_child == nullptr) {
+    driver.graph_destroy.call(wrapper_graph);
+    driver.mem_free.call(iters_dev);
+    driver.mem_free.call(dbg_dev);
+    driver.mem_free.call(dbg_dev);
+    QD_WARN("step_graph_wrap_while: child graph node add failed");
+    return -1;
+  }
+
+  // Body node 2 (tail): the E2 cap + convergence condition kernel. Runs after
+  // every completed iteration: cont = (nsolving != 0) && (done < cap).
+  void *tail_args[5] = {handle_arg, nsolving_arg, iters_arg, max_arg, dbg_arg};
+  quadrants::lang::cuda::CudaKernelNodeParams tail_params{};
+  tail_params.func = step_while_cond_tail_func_;
+  tail_params.gridDimX = 1;
+  tail_params.gridDimY = 1;
+  tail_params.gridDimZ = 1;
+  tail_params.blockDimX = 1;
+  tail_params.blockDimY = 1;
+  tail_params.blockDimZ = 1;
+  tail_params.sharedMemBytes = 0;
+  tail_params.kernelParams = tail_args;
+  tail_params.extra = nullptr;
+  void *n_tail = nullptr;
+  if (driver.graph_add_kernel_node.call(&n_tail, body_graph, &n_child, 1, &tail_params) != CUDA_SUCCESS ||
+      n_tail == nullptr) {
+    driver.graph_destroy.call(wrapper_graph);
+    driver.mem_free.call(iters_dev);
+    driver.mem_free.call(dbg_dev);
+    driver.mem_free.call(dbg_dev);
+    QD_WARN("step_graph_wrap_while: cond_tail kernel node add failed");
+    return -1;
+  }
+
+  void *exec = nullptr;
+  uint32_t inst_err = driver.graph_instantiate.call(&exec, wrapper_graph, nullptr, nullptr, 0);
+  if (inst_err != CUDA_SUCCESS || exec == nullptr) {
+    driver.graph_destroy.call(wrapper_graph);
+    driver.mem_free.call(iters_dev);
+    driver.mem_free.call(dbg_dev);
+    QD_WARN("step_graph_wrap_while: instantiate failed (CUDA error {}; single-instance "
+            "limit? destroy the previous wrapper first)", inst_err);
+    return -1;
+  }
+
+  // The wrap consumes the iter segment: its exec is superseded by the wrapper
+  // (replays go through the wrapper only) and the child node cloned the graph
+  // content. Drain the slots so the handle cannot be launched/wrapped again.
+  driver.graph_exec_destroy.call(iter_exec);
+  driver.graph_destroy.call(iter_graph);
+  step_graph_execs_[iter_handle] = nullptr;
+  step_graph_defs_[iter_handle] = nullptr;
+
+  step_graph_execs_.push_back(exec);
+  step_graph_defs_.push_back(nullptr);
+  step_graph_while_.push_back({wrapper_graph, iters_dev, dbg_dev});
+  int64 handle = static_cast<int64>(step_graph_execs_.size()) - 1;
+  QD_TRACE("step_graph_wrap_while: wrapper handle {} (cap={}, iter segment {} consumed)",
+           handle, max_iterations, iter_handle);
+  return handle;
+#else
+  return -1;
+#endif
+}
+
 void Program::delete_ndarray(Ndarray *ndarray) {
+  // CPU-10 补充 26 (capture line): name the array being freed when a capture
+  // window is suspected — QD_CAPTURE_BACKTRACE=1 prints shape/dtype/ptr.
+  if (std::getenv("QD_CAPTURE_BACKTRACE") != nullptr) {
+    const auto &shape = ndarray->shape;
+    std::string shape_s;
+    for (int d : shape)
+      shape_s += fmt::format("{}x", d);
+    std::size_t total = 1;
+    for (int d : shape)
+      total *= (std::size_t)std::max(d, 0);
+    fmt::print(stderr, "[del-ndarray] alloc_id={} shape={} total_elems={}\n", ndarray->ndarray_alloc_.alloc_id,
+               shape_s, total);
+  }
   // [Note] Ndarray memory deallocation Ndarray's memory allocation is managed by Quadrants and Python can control this
   // via Quadrants indirectly. For example, when an ndarray is GC-ed in Python, it signals Quadrants to free its memory
   // allocation. But Quadrants will make sure **no pending kernels to be executed needs the ndarray** before it actually
@@ -511,6 +1791,13 @@ void Program::delete_ndarray(Ndarray *ndarray) {
   // valid in Python. This isn't the best implementation, ndarrays should be managed by quadrants runtime instead of
   // this giant program and it should be freed when: - Python GC signals quadrants that it's no longer useful - All
   // kernels using it are executed.
+  if (capture_active()) {
+    // capture window open: park the MAP ENTRY — erasing it now would destroy
+    // the Ndarray and run its mem_free_async device free, which is illegal
+    // while capturing. The entry is erased at capture_end instead.
+    capture_deferred_erases_.push_back(ndarray);
+    return;
+  }
   if (ndarrays_.count(ndarray) && !program_impl_->used_in_kernel(ndarray->ndarray_alloc_.alloc_id)) {
     ndarrays_.erase(ndarray);
   }

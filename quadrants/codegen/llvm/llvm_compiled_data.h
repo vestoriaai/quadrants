@@ -111,6 +111,27 @@ struct AdStackSizingInfo {
             max_reducer_specs);
 };
 
+struct RangeBoundOp {
+  // Post-order host-evaluable integer op for dynamic CUDA range_for end bounds:
+  //   0 = Const(val)
+  //   1 = ArgScalar(arg0 = arg_id[0], arg1 = width_bytes, val = is_signed)
+  //   2 = ArgShape(arg0 = arg_id[0], arg1 = axis)
+  //   3 = Mul, 4 = Add, 5 = Sub, 6 = Max, 7 = Min
+  int32_t kind{0};
+  int64_t val{0};
+  int32_t arg0{0};
+  int32_t arg1{0};
+  QD_IO_DEF(kind, val, arg0, arg1);
+};
+
+struct RangeBoundInfo {
+  bool valid{false};
+  bool const_begin{false};
+  int32_t begin_value{0};
+  std::vector<RangeBoundOp> end_ops;
+  QD_IO_DEF(valid, const_begin, begin_value, end_ops);
+};
+
 class OffloadedTask {
  public:
   std::string name;
@@ -153,6 +174,7 @@ class OffloadedTask {
   // data ptr cannot detect content mutations the user performed outside Quadrants's tracking. Mirrors the SPIR-V
   // `KernelContextAttributes::arr_access` READ-bit set.
   std::vector<int> arr_reads;
+  RangeBoundInfo range_bound{};
 
   explicit OffloadedTask(const std::string &name = "",
                          int block_dim = 0,
@@ -177,7 +199,8 @@ class OffloadedTask {
             ad_stack,
             snode_writes,
             arr_writes,
-            arr_reads);
+            arr_reads,
+            range_bound);
 };
 
 struct LLVMCompiledTask {

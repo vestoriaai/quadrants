@@ -19,6 +19,8 @@ class Module;
 
 namespace quadrants::lang {
 
+bool program_capture_depth();
+
 class StructCompiler;
 class Program;
 
@@ -168,6 +170,13 @@ class LlvmProgramImpl : public ProgramImpl {
   }
 
   void synchronize_and_assert() override {
+    // CPU-10 补充 26 (cuda capture line): qd.sync() inside a stream-capture
+    // window is illegal (host-blocking null-stream synchronize). During
+    // capture the window itself serializes the work; the overflow check is
+    // deferred to the next post-capture sync.
+    if (quadrants::lang::program_capture_depth()) {
+      return;
+    }
     runtime_exec_->synchronize();
     if (!finalizing_) {
       runtime_exec_->check_adstack_overflow();

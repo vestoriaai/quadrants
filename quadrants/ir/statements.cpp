@@ -484,6 +484,12 @@ std::unique_ptr<Stmt> OffloadedStmt::clone() const {
   if (body) {
     new_stmt->body = body->clone();
     new_stmt->body->set_parent_stmt(new_stmt.get());
+    if (end_stmt) {
+      int idx = body->locate(end_stmt);
+      if (idx >= 0 && idx < static_cast<int>(new_stmt->body->statements.size())) {
+        new_stmt->end_stmt = new_stmt->body->statements[idx].get();
+      }
+    }
   }
   if (bls_epilogue) {
     new_stmt->bls_epilogue = bls_epilogue->clone();

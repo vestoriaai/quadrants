@@ -21,8 +21,10 @@ import numpy as np
 
 from quadrants._lib import core as _qd_core
 from quadrants.lang import impl
-from quadrants.lang.expr import make_constant_expr
+from quadrants.lang.exception import QuadrantsTypeError
+from quadrants.lang.expr import Expr, make_constant_expr
 from quadrants.lang.kernel_impl import func
+from quadrants.lang.matrix import make_matrix_with_shape
 from quadrants.lang.ops import clz
 from quadrants.lang.simt.subgroup import (
     ballot,
@@ -32,7 +34,7 @@ from quadrants.lang.simt.subgroup import (
     shuffle_down,
     shuffle_up,
 )
-from quadrants.lang.util import to_numpy_type
+from quadrants.lang.util import is_matrix_class, to_numpy_type
 from quadrants.types.annotations import template
 from quadrants.types.primitive_types import i32, u32, u64
 
@@ -588,14 +590,72 @@ def exclusive_xor_tiled(value, log2_size: template()):
 # ``quadrants.lang.simt.subgroup`` (``all_true`` / ``any_true`` / ``all_equal``).
 
 
+def _expand_tensor_reduce(value, tiled_reduce):
+    """Expand a full-subgroup reduction over a kernel-scope vector aggregate (``qd.math.vecN``) into one scalar
+    subgroup reduction per component, at kernel-trace time.
+
+    The codegen layer only lowers ``subgroupShuffle*`` intrinsics for primitive dtypes, so a vector value cannot flow
+    through the shuffle tree directly.  Instead the aggregate is decomposed into its scalar components here -- while
+    the calling kernel is still being traced -- each component runs the ordinary scalar reduction (identical IR to a
+    hand-written per-component expansion), and the reduced components are reassembled into a vector of the same
+    shape/dtype.
+
+    **Semantic invariant**: the reduction order per component is exactly the hand-written scalar expansion (component
+    ``c`` sees the same ``log2_size``-step shuffle tree it would see standalone), so results are bit-identical to
+    ``N`` separate scalar reductions.  Component trees are independent -- no cross-component shuffle, no extra
+    subgroup op, and the shuffle count in the generated code is ``N x`` the scalar form.
+
+    Supported inputs: 1-D vectors up to any length (``vec2``/``vec3``/``vec4``/...), either as a kernel-scope tensor
+    ``Expr`` (what ``qd.math.vec3(a, b, c)`` produces inside a kernel) or as a ``Matrix``/``Vector`` instance.  The
+    returned value is a kernel-scope tensor ``Expr`` of the same shape and element dtype.
+
+    Returns ``None`` (without side effects) when ``value`` is scalar, so callers fall through to the direct scalar
+    reduction path.
+    """
+    expr_value = None
+    if isinstance(value, Expr):
+        if value.is_tensor():
+            expr_value = value
+    elif is_matrix_class(value):
+        expr_value = Expr(value)
+    if expr_value is None:
+        return None
+    shape = expr_value.get_shape()
+    if len(shape) != 1:
+        raise QuadrantsTypeError(
+            f"subgroup vector reductions support 1-D vectors only, got shape {shape}; "
+            "reduce components explicitly for matrices."
+        )
+    n = shape[0]
+    dtype = expr_value.element_type()
+    ast_builder = impl.get_runtime().compiling_callable.ast_builder()
+    reduced = [tiled_reduce(impl.subscript(ast_builder, expr_value, i)) for i in range(n)]
+    return make_matrix_with_shape(reduced, [n], dtype)
+
+
 def reduce_add(value):
     """``reduce_add_tiled`` over the entire subgroup -- lane 0 ends up with the sum across all ``group_size()``
-    lanes."""
+    lanes.
+
+    ``value`` may also be a kernel-scope vector (``qd.math.vecN``): the reduction is expanded at trace time into one
+    scalar reduction per component -- bit-identical to the hand-written ``N``-reduction expansion -- and a vector of
+    the same shape is returned.  See `_expand_tensor_reduce`.
+    """
+    expanded = _expand_tensor_reduce(value, lambda c: reduce_add_tiled(c, log2_group_size()))
+    if expanded is not None:
+        return expanded
     return reduce_add_tiled(value, log2_group_size())
 
 
 def reduce_all_add(value):
-    """``reduce_all_add_tiled`` over the entire subgroup -- every lane ends up with the sum across all lanes."""
+    """``reduce_all_add_tiled`` over the entire subgroup -- every lane ends up with the sum across all lanes.
+
+    ``value`` may also be a kernel-scope vector (``qd.math.vecN``); the reduction is expanded per component at trace
+    time (butterfly form, bit-identical to ``N`` scalar ``reduce_all_add``).  See `_expand_tensor_reduce`.
+    """
+    expanded = _expand_tensor_reduce(value, lambda c: reduce_all_add_tiled(c, log2_group_size()))
+    if expanded is not None:
+        return expanded
     return reduce_all_add_tiled(value, log2_group_size())
 
 

@@ -71,6 +71,9 @@ static void kernel_printf_via_pybuf(const char *fmt, ...) {
 #endif
 
 namespace quadrants::lang {
+
+bool program_capture_depth();
+void *program_capture_stream();
 namespace {
 void assert_failed_host(const char *msg) {
   // A53/A21: kernel prints now land in py_cout (buffered when a wrapped
@@ -221,8 +224,8 @@ QuadrantsLLVMContext *LlvmRuntimeExecutor::get_llvm_context() {
   return llvm_context_.get();
 }
 
-JITModule *LlvmRuntimeExecutor::create_jit_module(std::unique_ptr<llvm::Module> module) {
-  return jit_session_->add_module(std::move(module));
+JITModule *LlvmRuntimeExecutor::create_jit_module(std::unique_ptr<llvm::Module> module, int max_reg) {
+  return jit_session_->add_module(std::move(module), max_reg);
 }
 
 JITModule *LlvmRuntimeExecutor::get_runtime_jit_module() {
@@ -253,6 +256,16 @@ Program *LlvmRuntimeExecutor::get_program() const {
 void LlvmRuntimeExecutor::synchronize() {
   if (config_.arch == Arch::cuda) {
 #if defined(QD_WITH_CUDA)
+    // CPU-10 补充 27: a synchronize inside a whole-step capture window is
+    // illegal (the driver rejects cuStreamSynchronize while capturing and
+    // the error path is fatal). Result-returning kernels reach here via
+    // fetch_result_uint64/runtime_ops.sync(); inside a window, skip the
+    // drain and poison the window — the Python capture owner re-runs the
+    // segment eagerly, which restores the eager sync semantics.
+    if (quadrants::lang::program_capture_depth() > 0) {
+      quadrants::lang::Program::step_capture_poison("synchronize() inside capture window");
+      return;
+    }
     CUDADriver::get_instance().stream_synchronize(nullptr);
 #else
     QD_ERROR("No CUDA support");
@@ -505,7 +518,31 @@ void LlvmRuntimeExecutor::fill_ndarray(const DeviceAllocation &alloc, std::size_
   auto ptr = get_device_alloc_info_ptr(alloc);
   if (config_.arch == Arch::cuda) {
 #if defined(QD_WITH_CUDA)
-    CUDADriver::get_instance().memsetd32((void *)ptr, data, size);
+    // CPU-10 补充 26 (capture line): during a capture window the array's
+    // memory is a capture-stream allocation (graph memory node) — a sync
+    // memset on it is both illegal and premature. Submit the zero as an
+    // async memset on the capture stream → a memset node inside the graph.
+    if (program_capture_depth() > 0) {
+      CUDADriver::get_instance().memsetd32_async((void *)ptr, data, size, program_capture_stream());
+    } else {
+      // CPU-10 补充 33: async on the launch stream (nullptr = legacy). The sync
+      // variant cost a full driver round trip per fill (~8µs × 162/cycle on the
+      // AD gradient wipe; solver_niter/ctrl fills on the forward path too).
+      // Stream ordering preserves the exact same visibility for all subsequent
+      // same-stream launches and for host reads (which go through read()/
+      // synchronize() first), so semantics are unchanged.
+      // K4 fix (2026-12-04, cuda-bringup): "launch stream" must be the CURRENT
+      // launch stream (thread_local CUDAContext::stream_), not hardcoded
+      // legacy. With a session stream (CU_STREAM_NON_BLOCKING — no implicit
+      // legacy sync, §76.3) the legacy-async wipe races tape-AD reverse atomics
+      // on the session stream: ad_ift's per-segment `.grad.fill(0.0)` wipes
+      // landed after/partially-during accumulation → magnitude drift +
+      // non-determinism + wrong fixed point 6.749e+06 (ctrl.grad |max| 4.05e8
+      // → 6.749e6 vs correct 5.341e+07). stream_ == nullptr (default setup)
+      // keeps legacy ⇒ bit-identical to the previous behavior.
+      CUDADriver::get_instance().memsetd32_async(
+          (void *)ptr, data, size, CUDAContext::get_instance().get_stream());
+    }
 #else
     QD_NOT_IMPLEMENTED
 #endif

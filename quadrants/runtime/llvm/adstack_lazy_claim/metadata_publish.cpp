@@ -35,6 +35,10 @@
 
 namespace quadrants::lang {
 
+// R-DEF-4 family (ledger §83.1.7): capture-window state probe (program.cpp).
+bool program_capture_depth();
+
+
 std::size_t LlvmRuntimeExecutor::publish_adstack_metadata(const AdStackSizingInfo &ad_stack,
                                                           std::size_t num_threads,
                                                           LaunchContextBuilder *ctx,
@@ -161,8 +165,17 @@ std::size_t LlvmRuntimeExecutor::publish_adstack_metadata(const AdStackSizingInf
     const std::size_t header_bytes = 3 * sizeof(uint64_t);
     const std::size_t array_bytes = n_stacks * sizeof(uint64_t);
     const std::size_t total_bytes = header_bytes + 2 * array_bytes;
-    auto wait_pending = [this]() {
+    const bool in_window = program_capture_depth() > 0;
+    auto wait_pending = [this, in_window]() {
       if (!pinned_metadata_event_pending_) {
+        return;
+      }
+      if (in_window) {
+        // R-DEF-4 family (§83.1.7): the pending event is a captured node on
+        // the window stream - syncing it in-window = CUDA_ERROR_CAPTURED_EVENT.
+        // The in-window path below stages into a FRESH per-publish pinned
+        // buffer, so there is no staging reuse to wait for.
+        pinned_metadata_event_pending_ = false;
         return;
       }
 #if defined(QD_WITH_CUDA)
@@ -177,6 +190,45 @@ std::size_t LlvmRuntimeExecutor::publish_adstack_metadata(const AdStackSizingInf
 #endif
       pinned_metadata_event_pending_ = false;
     };
+    if (in_window) {
+#if defined(QD_WITH_CUDA)
+      // R-DEF-4 family: per-publish FRESH pinned staging (parked, process
+      // lifetime). The shared-scratch + event-wait reuse pattern relies on
+      // eager serialization which capture windows do not provide: the H2Ds
+      // are graph nodes, and a host-side staging overwrite before replay
+      // would corrupt every earlier node reading the same staging. Fresh
+      // staging per publish = every H2D node reads its own frozen bytes at
+      // replay - semantically identical to the eager serial contract.
+      static std::vector<uint64_t *> s_window_scratches;
+      void *pinned_fresh_v = nullptr;
+      CUDADriver::get_instance().mem_alloc_host(&pinned_fresh_v, total_bytes);
+      auto *pinned_fresh = static_cast<uint64_t *>(pinned_fresh_v);
+      s_window_scratches.push_back(pinned_fresh);
+      pinned_fresh[0] = stride_combined_u64;
+      pinned_fresh[1] = stride_float_u64;
+      pinned_fresh[2] = stride_int_u64;
+      std::memcpy(pinned_fresh + 3, offsets_src, array_bytes);
+      std::memcpy(pinned_fresh + 3 + n_stacks, max_sizes_src, array_bytes);
+      void *active_stream = CUDAContext::get_instance().get_stream();
+      CUDADriver::get_instance().memcpy_host_to_device_async(runtime_adstack_stride_field_ptr_, pinned_fresh,
+                                                             sizeof(uint64_t), active_stream);
+      if (runtime_adstack_stride_float_field_ptr_ != nullptr) {
+        CUDADriver::get_instance().memcpy_host_to_device_async(runtime_adstack_stride_float_field_ptr_, pinned_fresh + 1,
+                                                               sizeof(uint64_t), active_stream);
+      }
+      if (runtime_adstack_stride_int_field_ptr_ != nullptr) {
+        CUDADriver::get_instance().memcpy_host_to_device_async(runtime_adstack_stride_int_field_ptr_, pinned_fresh + 2,
+                                                               sizeof(uint64_t), active_stream);
+      }
+      CUDADriver::get_instance().memcpy_host_to_device_async(offsets_dev_ptr, pinned_fresh + 3, array_bytes,
+                                                             active_stream);
+      CUDADriver::get_instance().memcpy_host_to_device_async(max_sizes_dev_ptr, pinned_fresh + 3 + n_stacks, array_bytes,
+                                                             active_stream);
+      // No event_record in-window: nothing to defer (fresh staging), and a
+      // captured event record + later sync is the R-DEF-4 family trap.
+      return;
+#endif
+    }
     if (total_bytes > pinned_metadata_scratch_capacity_) {
       wait_pending();
       if (pinned_metadata_scratch_ != nullptr) {

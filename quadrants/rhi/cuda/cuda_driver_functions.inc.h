@@ -34,6 +34,7 @@ PER_CUDA_FUNCTION(malloc_managed, cuMemAllocManaged, void **, std::size_t, uint3
 PER_CUDA_FUNCTION(memset, cuMemsetD8_v2, void *, uint8, std::size_t);
 PER_CUDA_FUNCTION(memset_async, cuMemsetD8Async, void *, uint8, std::size_t, void *);
 PER_CUDA_FUNCTION(memsetd32, cuMemsetD32_v2, void *, uint32, std::size_t);
+PER_CUDA_FUNCTION(memsetd32_async, cuMemsetD32Async, void *, uint32, std::size_t, void *);
 PER_CUDA_FUNCTION(mem_free, cuMemFree_v2, void *);
 PER_CUDA_FUNCTION(mem_free_async_impl, cuMemFreeAsync, void *, void *);
 PER_CUDA_FUNCTION(mem_alloc_host, cuMemAllocHost_v2, void **, std::size_t);
@@ -84,11 +85,25 @@ PER_CUDA_FUNCTION(graph_create, cuGraphCreate, void **, uint32);
 PER_CUDA_FUNCTION(graph_add_kernel_node, cuGraphAddKernelNode, void **, void *, const void *, std::size_t, const void *);
 PER_CUDA_FUNCTION(graph_add_empty_node, cuGraphAddEmptyNode, void **, void *, const void *, std::size_t);
 PER_CUDA_FUNCTION(graph_add_node, cuGraphAddNode, void **, void *, const void *, std::size_t, void *);
+// D6 (step-graph conditional iteration): inject an already-captured segment
+// graph as a child graph node. The node clones the source graph's content, so
+// the source cuGraph may be destroyed right after this call succeeds.
+PER_CUDA_FUNCTION(graph_add_child_node, cuGraphAddChildGraphNode, void **, void *, const void *, std::size_t, void *);
 PER_CUDA_FUNCTION(graph_instantiate, cuGraphInstantiate, void **, void *, void *, char *, std::size_t);
 PER_CUDA_FUNCTION(graph_launch, cuGraphLaunch, void *, void *);
 PER_CUDA_FUNCTION(graph_destroy, cuGraphDestroy, void *);
 PER_CUDA_FUNCTION(graph_exec_destroy, cuGraphExecDestroy, void *);
 PER_CUDA_FUNCTION(graph_conditional_handle_create, cuGraphConditionalHandleCreate, void *, void *, void *, uint32, uint32);
+// Whole-step graph capture (cuda bring-up CPU-10 补充 27): stream capture is
+// how a recorded multi-kernel segment materializes into one cudaGraph that a
+// single cuGraphLaunch replays. mode: 0=Global 1=ThreadLocal 2=Relaxed.
+PER_CUDA_FUNCTION(stream_begin_capture, cuStreamBeginCapture, void *, uint32);
+PER_CUDA_FUNCTION(stream_end_capture, cuStreamEndCapture, void *, void **);
+// D6-R2 (warp-style two-phase capture): query the capturing graph + frontier,
+// capture directly INTO a (conditional-body) graph, so the while body holds
+// real nodes -- no child-graph indirection.
+PER_CUDA_FUNCTION(stream_get_capture_info_v2, cuStreamGetCaptureInfo_v2, void *, uint32 *, unsigned long long *, void **, void ***, std::size_t *);
+PER_CUDA_FUNCTION(stream_begin_capture_to_graph, cuStreamBeginCaptureToGraph, void *, void *, const void **, const void *, std::size_t, uint32);
 
 // JIT linker (for loading condition kernel with cudadevrt)
 PER_CUDA_FUNCTION(link_create, cuLinkCreate_v2, uint32, void *, void *, void **);

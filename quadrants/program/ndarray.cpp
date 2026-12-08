@@ -196,22 +196,31 @@ TypedConstant Ndarray::read(const std::vector<int> &I) const {
   prog_->synchronize();
   size_t index = flatten_index(total_physical_shape_, I);
   size_t size = data_type_size(get_element_data_type());
-  quadrants::lang::Device::AllocParams alloc_params;
-  alloc_params.host_write = false;
-  alloc_params.host_read = true;
-  alloc_params.size = size;
-  alloc_params.usage = AllocUsage::Storage;
-  auto [staging_buf_, res] = this->ndarray_alloc_.device->allocate_memory_unique(alloc_params);
-  QD_ASSERT(res == RhiResult::success);
-  staging_buf_->device->memcpy_internal(staging_buf_->get_ptr(), this->ndarray_alloc_.get_ptr(/*offset=*/index * size),
-                                        size);
+  // CPU-10 补充 30: cache the D2H staging buffer. `read_int` sits on the solver's per-iteration
+  // convergence path; the per-call staging allocation is MANAGED (host_read param) and
+  // allocate_memory() sync-memsets it — a memset on a GPU-resident managed page costs ~100µs of
+  // driver work per read (CUPTI "Memset (Managed)" 2×109µs/step on humanoid). Element size is
+  // constant per array, so one cached staging serves every read; released with the Ndarray.
+  Device *device = this->ndarray_alloc_.device;
+  if (!read_staging_) {
+    quadrants::lang::Device::AllocParams alloc_params;
+    alloc_params.host_write = false;
+    alloc_params.host_read = true;
+    alloc_params.size = size;
+    alloc_params.usage = AllocUsage::Storage;
+    auto [staging, res] = device->allocate_memory_unique(alloc_params);
+    QD_ASSERT(res == RhiResult::success);
+    read_staging_ = std::move(staging);
+  }
+  DeviceAllocation &staging_buf = *read_staging_;
+  device->memcpy_internal(staging_buf.get_ptr(), this->ndarray_alloc_.get_ptr(/*offset=*/index * size), size);
 
   char *device_arr_ptr{nullptr};
-  QD_ASSERT(staging_buf_->device->map(*staging_buf_, (void **)&device_arr_ptr) == RhiResult::success);
+  QD_ASSERT(device->map(staging_buf, (void **)&device_arr_ptr) == RhiResult::success);
 
   TypedConstant data(get_element_data_type());
   std::memcpy(&data.value_bits, device_arr_ptr, size);
-  staging_buf_->device->unmap(*staging_buf_);
+  device->unmap(staging_buf);
 
   if (get_element_data_type()->is_primitive(PrimitiveTypeID::f16)) {
     float float32 = fp16_ieee_to_fp32_value(data.val_u16);

@@ -162,6 +162,7 @@ def _kernel_impl(
     graph: bool = False,
     checkpoints: bool = False,
     early_return: bool = False,
+    compile_options: dict | None = None,
 ) -> QuadrantsCallable:
     # Can decorators determine if a function is being defined inside a class?
     # https://stackoverflow.com/a/8793684/12003165
@@ -175,6 +176,12 @@ def _kernel_impl(
     primal.use_checkpoints = checkpoints
     primal.use_early_return = early_return
     adjoint.use_checkpoints = checkpoints
+    # M120: per-kernel compile options (qd.kernel(fast_math=, block_dim=,
+    # min_blocks=, maxnreg=)). Applied to both primal and adjoint variants at
+    # materialization time (see Kernel.materialize); None values = inherit the
+    # Program-level config (historical behavior).
+    primal._qd_kernel_options = compile_options
+    adjoint._qd_kernel_options = compile_options
     # Having |primal| contains |grad| makes the tape work.
     primal.grad = adjoint
 
@@ -217,7 +224,15 @@ def _kernel_impl(
 # TODO: This callable should be Callable[[F], F].
 # See comments below.
 def kernel(
-    _fn: None = None, *, pure: bool = False, graph: bool = False, checkpoints: bool = False
+    _fn: None = None,
+    *,
+    pure: bool = False,
+    graph: bool = False,
+    checkpoints: bool = False,
+    fast_math: bool | None = None,
+    block_dim: int | None = None,
+    min_blocks: int | None = None,
+    maxnreg: int | None = None,
 ) -> Callable[[Any], Any]: ...
 
 
@@ -228,7 +243,17 @@ def kernel(
 # However, by making it return Any, we can make the pure parameter
 # change now, without breaking pyright.
 @overload
-def kernel(_fn: Any, *, pure: bool = False, graph: bool = False, checkpoints: bool = False) -> Any: ...
+def kernel(
+    _fn: Any,
+    *,
+    pure: bool = False,
+    graph: bool = False,
+    checkpoints: bool = False,
+    fast_math: bool | None = None,
+    block_dim: int | None = None,
+    min_blocks: int | None = None,
+    maxnreg: int | None = None,
+) -> Any: ...
 
 
 def kernel(
@@ -239,6 +264,10 @@ def kernel(
     graph: bool = False,
     checkpoints: bool = False,
     early_return: bool = False,
+    fast_math: bool | None = None,
+    block_dim: int | None = None,
+    min_blocks: int | None = None,
+    maxnreg: int | None = None,
 ):
     """
     Marks a function as a Quadrants kernel.
@@ -259,6 +288,23 @@ def kernel(
             ``with qd.checkpoint(cp_id, yield_on=flag):`` blocks in the kernel body become pause points the host can
             resume from via ``kernel.resume(from_checkpoint=cp_id)``. Requires ``graph=True``.
             ``qd.checkpoint(...)`` in the body is rejected unless this flag is set.
+        fast_math: M120 per-kernel fast-math override (CUDA). ``None`` inherits the
+            Program-level flag set via ``qd.init(fast_math=...)``; ``False`` compiles
+            this kernel IEEE-strict regardless of the global setting (per-kernel
+            fp intrinsic selection + module-level FMA-fusion/NoInf/NoNaN target
+            options), ``True`` forces fast-math on. Compile-time static: both
+            variants coexist in the compile caches under distinct keys.
+        block_dim: M120 kernel-level default CUDA block size for top-level ``for``
+            loops that don't set ``qd.loop_config(block_dim=...)`` explicitly
+            (explicit loop_config wins). Emitted as the PTX ``.maxntid`` launch
+            bound, so ptxas can bound registers against the block size.
+        min_blocks: M120 ``__launch_bounds__`` second parameter (``.minnctapersm``):
+            minimum CTAs per SM the compiler should reserve, e.g.
+            ``qd.kernel(block_dim=64, min_blocks=8)`` is the mjwarp
+            ``__launch_bounds__(64, 8)`` peer form. Default (``None``) keeps the
+            engine default of 2.
+        maxnreg: M120 per-kernel register cap (``.maxnreg`` / ``CU_JIT_MAX_REGISTERS``).
+            ``None`` = uncapped (hardware/compiler default).
 
     Example::
 
@@ -270,6 +316,21 @@ def kernel(
         >>>     for i in x:
         >>>         x[i] = i
     """
+
+    compile_options: dict | None = None
+    if fast_math is not None or block_dim is not None or min_blocks is not None or maxnreg is not None:
+        compile_options = {
+            "fast_math": fast_math,
+            "block_dim": block_dim,
+            "min_blocks": min_blocks,
+            "maxnreg": maxnreg,
+        }
+        if block_dim is not None and (block_dim <= 0 or block_dim % 32 != 0):
+            raise QuadrantsSyntaxError(f"@qd.kernel block_dim={block_dim} must be a positive multiple of 32 on CUDA.")
+        if min_blocks is not None and min_blocks <= 0:
+            raise QuadrantsSyntaxError(f"@qd.kernel min_blocks={min_blocks} must be >= 1.")
+        if maxnreg is not None and (maxnreg < 8 or maxnreg > 255):
+            raise QuadrantsSyntaxError(f"@qd.kernel maxnreg={maxnreg} must be within [8, 255].")
 
     def decorator(fn: F, has_kernel_params: bool = True) -> F:
         # Adjust stack frame: +1 if called via decorator factory (@kernel()), else as-is (@kernel)
@@ -283,7 +344,14 @@ def kernel(
                 f"@qd.kernel({fn.__name__!r}, checkpoints=True) requires graph=True; "
                 "the checkpoint resume model is only meaningful for graph kernels."
             )
-        wrapped = _kernel_impl(fn, level_of_class_stackframe=level, graph=graph, checkpoints=checkpoints, early_return=early_return)
+        wrapped = _kernel_impl(
+            fn,
+            level_of_class_stackframe=level,
+            graph=graph,
+            checkpoints=checkpoints,
+            early_return=early_return,
+            compile_options=compile_options,
+        )
         wrapped.is_pure = pure is not None and pure or fastcache
         if pure is not None:
             _warnings.warn_once(
