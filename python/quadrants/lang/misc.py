@@ -215,6 +215,32 @@ def is_dtype_supported(arch, dtype):
     return True
 
 
+def hp_dtype(per_kernel=None, env="QD_CCD_HP"):
+    """Scalar dtype for high-precision intermediates, resolved at trace time.
+
+    Optional helper form (§136: mujoqo types.hp_dtype semantics sunk into the
+    engine; ledger A2/A3, gap G4). Strategy chain, highest priority first:
+
+    1. `env` override (default "QD_CCD_HP"; value "f32", case-insensitive,
+       selects the explicit f32 tier, e.g. consumer-grade GPUs whose f64
+       throughput is 1/64 of f32);
+    2. per-kernel override via `per_kernel` (caller passes f32/f64 for this
+       kernel only);
+    3. default auto: f64 where the backend has it, else auto-downgrade to f32
+       (`is_dtype_supported` carries the verdict; A55: CUDA/CPU=f64 keeps the
+       MuJoCo-f64 parity semantics, Metal=f32 since SPIR-V has no f64).
+
+    Reads `env` at trace time (kernel compile time), never on the hot path.
+    Returns quadrants dtype singletons, value-identical per (arch, env) to the
+    pre-sink mujoqo form.
+    """
+    if env and os.environ.get(env, "").lower() == "f32":
+        return f32
+    if per_kernel is not None:
+        return per_kernel
+    return f64 if is_dtype_supported(impl.current_cfg().arch, f64) else f32
+
+
 def reset():
     """Resets Quadrants to its initial state.
     This will destroy all the allocated fields and kernels, and restore
@@ -948,4 +974,5 @@ __all__ = [
     "mesh_patch_idx",
     "is_extension_enabled",
     "is_dtype_supported",
+    "hp_dtype",
 ]
