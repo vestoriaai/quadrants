@@ -288,23 +288,39 @@ def kernel(
             ``with qd.checkpoint(cp_id, yield_on=flag):`` blocks in the kernel body become pause points the host can
             resume from via ``kernel.resume(from_checkpoint=cp_id)``. Requires ``graph=True``.
             ``qd.checkpoint(...)`` in the body is rejected unless this flag is set.
-        fast_math: M120 per-kernel fast-math override (CUDA). ``None`` inherits the
+        fast_math: M120 per-kernel fast-math override. ``None`` inherits the
             Program-level flag set via ``qd.init(fast_math=...)``; ``False`` compiles
             this kernel IEEE-strict regardless of the global setting (per-kernel
             fp intrinsic selection + module-level FMA-fusion/NoInf/NoNaN target
             options), ``True`` forces fast-math on. Compile-time static: both
             variants coexist in the compile caches under distinct keys.
-        block_dim: M120 kernel-level default CUDA block size for top-level ``for``
+            Backend coverage (§127 audit): **CUDA** = full chain (per-kernel
+            intrinsics + module flag + PTX/offline cache keys). **CPU** =
+            effective through the shared LLVM ``KernelCompiler`` IR passes
+            (FastMathFlags; A47 reassoc gate still applies) -- verified
+            empirically in §125, this goes beyond the M120 task-book wording.
+            **Metal** = ignored per-kernel (only the Program-level device flag,
+            A69, exists). **AMDGPU** = half-effective (IR/codegen stage honors
+            it via the shared LLVM path, but the JIT TargetOptions and hsaco
+            cache key still use the Program-level config).
+        block_dim: M120 kernel-level default block size for top-level ``for``
             loops that don't set ``qd.loop_config(block_dim=...)`` explicitly
-            (explicit loop_config wins). Emitted as the PTX ``.maxntid`` launch
-            bound, so ptxas can bound registers against the block size.
+            (explicit loop_config wins). Backend semantics (§127 audit):
+            **CUDA** = PTX ``.maxntid`` launch bound + ``__launch_bounds__``
+            register cap; **Metal** = advisory group size only
+            (advisory_num_threads_per_group); **CPU** = parallel-loop thread
+            bucketing granularity. The "positive multiple of 32" validation is
+            applied uniformly on every backend (conservative on cpu/metal,
+            where it is required only by the CUDA .maxntid encoding).
         min_blocks: M120 ``__launch_bounds__`` second parameter (``.minnctapersm``):
             minimum CTAs per SM the compiler should reserve, e.g.
             ``qd.kernel(block_dim=64, min_blocks=8)`` is the mjwarp
             ``__launch_bounds__(64, 8)`` peer form. Default (``None``) keeps the
-            engine default of 2.
+            engine default of 2. **CUDA-only**: accepted and silently ignored
+            on cpu/metal/amdgpu (§127 audit).
         maxnreg: M120 per-kernel register cap (``.maxnreg`` / ``CU_JIT_MAX_REGISTERS``).
-            ``None`` = uncapped (hardware/compiler default).
+            ``None`` = uncapped (hardware/compiler default). **CUDA-only**:
+            accepted and silently ignored on cpu/metal/amdgpu (§127 audit).
 
     Example::
 
@@ -326,7 +342,7 @@ def kernel(
             "maxnreg": maxnreg,
         }
         if block_dim is not None and (block_dim <= 0 or block_dim % 32 != 0):
-            raise QuadrantsSyntaxError(f"@qd.kernel block_dim={block_dim} must be a positive multiple of 32 on CUDA.")
+            raise QuadrantsSyntaxError(f"@qd.kernel block_dim={block_dim} must be a positive multiple of 32.")
         if min_blocks is not None and min_blocks <= 0:
             raise QuadrantsSyntaxError(f"@qd.kernel min_blocks={min_blocks} must be >= 1.")
         if maxnreg is not None and (maxnreg < 8 or maxnreg > 255):
