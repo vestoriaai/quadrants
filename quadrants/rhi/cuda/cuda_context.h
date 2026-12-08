@@ -37,6 +37,10 @@ class CUDAContext {
   KernelProfilerBase *profiler_;
   CUDADriver &driver_;
   int max_shared_memory_bytes_;
+  int multiprocessor_count_;
+  int max_threads_per_multiprocessor_;
+  int max_threads_per_block_;
+  int warp_size_;
   bool debug_;
   bool supports_mem_pool_;
   bool supports_pageable_memory_access_;
@@ -89,6 +93,25 @@ class CUDAContext {
 
   int get_max_shared_memory_bytes() const {
     return max_shared_memory_bytes_;
+  }
+
+  // Device occupancy surface (§134 device capability API). All queried once at
+  // context construction via cuDeviceGetAttribute; pure device facts, never
+  // part of any compile cache key.
+  int get_multiprocessor_count() const {
+    return multiprocessor_count_;
+  }
+
+  int get_max_threads_per_multiprocessor() const {
+    return max_threads_per_multiprocessor_;
+  }
+
+  int get_max_threads_per_block() const {
+    return max_threads_per_block_;
+  }
+
+  int get_warp_size() const {
+    return warp_size_;
   }
 
   int64_t get_clock_rate_khz() const;
