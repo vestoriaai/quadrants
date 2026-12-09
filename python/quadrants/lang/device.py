@@ -16,6 +16,8 @@
   (``Program::step_capture_begin/end/abort``)在后端可用 —— 与 C++ 侧
   step_capture_begin 的 arch 判定同源。
 - ``supports_f64``: 设备 f64 算术(SPIR-V/metal 无 f64, A69/A55 事实)。
+  §139 R1: 本字段为派生视图, 判定单点在 ``misc.is_dtype_supported``
+  (SPIR-V codegen 同源原子事实), 此处不再持有独立硬表。
 - occupancy 面: ``multiprocessor_count`` / ``max_threads_per_sm`` /
   ``max_threads_per_block`` + ``max_active_blocks_per_sm()`` 保守占用推导
   (线程/smem 预算级, 不含寄存器压力; per-kernel cuOccupancy 留后续)。
@@ -29,6 +31,8 @@ from typing import Optional
 
 from quadrants._lib import core as _qd_core
 from quadrants.lang import impl
+from quadrants.lang.misc import is_dtype_supported
+from quadrants.types.primitive_types import f64
 
 
 def _arch_is_cpu(arch) -> bool:
@@ -101,7 +105,9 @@ def capabilities_for_arch(arch) -> DeviceCapabilities:
             # Program::step_capture_begin/end/abort (cuStreamBeginCapture
             # window) 是 CUDA-only engine 件, 与 C++ 侧判定同源.
             supports_graph_capture=True,
-            supports_f64=True,
+            # §139 R1: f64 判定单点 = misc.is_dtype_supported(SPIR-V codegen
+            # 同源原子事实), 本表为派生视图(各臂同式, 不再各自持硬表).
+            supports_f64=is_dtype_supported(arch, f64),
             # discrete GPU: device memory is not host-mappable, host<->device
             # access goes through bridge copies.
             unified_memory=False,
@@ -123,7 +129,7 @@ def capabilities_for_arch(arch) -> DeviceCapabilities:
             supports_graph_capture=False,
             # SPIR-V path has no f64 at all (A69/A55; an f64 statement reaching
             # codegen dies with 'Type f64 not supported').
-            supports_f64=False,
+            supports_f64=is_dtype_supported(arch, f64),
             # Apple UMA: shared-memory ("host-visible") allocations are
             # directly readable from host (R5 直读路径); bridge kernels still
             # exist for device-only arrays.
@@ -141,7 +147,7 @@ def capabilities_for_arch(arch) -> DeviceCapabilities:
             shared_memory_bytes=0,
             subgroup_size=1,
             supports_graph_capture=False,
-            supports_f64=True,
+            supports_f64=is_dtype_supported(arch, f64),
             # host IS the device: allocations trivially host-visible, no bridge.
             unified_memory=True,
             host_bridge_required=False,
@@ -157,7 +163,7 @@ def capabilities_for_arch(arch) -> DeviceCapabilities:
             shared_memory_bytes=64 * 1024,
             subgroup_size=64,
             supports_graph_capture=False,
-            supports_f64=True,
+            supports_f64=is_dtype_supported(arch, f64),
             max_threads_per_block=1024,
         )
     if arch == _qd_core.vulkan:
@@ -170,7 +176,7 @@ def capabilities_for_arch(arch) -> DeviceCapabilities:
             shared_memory_bytes=32 * 1024,
             subgroup_size=None,
             supports_graph_capture=False,
-            supports_f64=False,
+            supports_f64=is_dtype_supported(arch, f64),
             max_threads_per_block=None,
         )
     raise RuntimeError(f"device capabilities not implemented for arch {arch.name}")
