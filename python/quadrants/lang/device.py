@@ -45,6 +45,8 @@ class DeviceCapabilities:
 
     ``None`` 表示该后端不暴露此事实(保守未知, 由调用方策略决定退档),
     ``0``/``False`` 表示事实为否。字段语义见模块 docstring。
+    含 ``cuda_`` 前缀字段 = CUDA 后端专属事实, 其余后端恒 ``None``
+    (§139: 命名即来源, 不改名为后端无关名)。
     """
 
     arch_name: str
