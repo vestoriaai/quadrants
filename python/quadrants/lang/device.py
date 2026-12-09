@@ -164,6 +164,10 @@ def capabilities_for_arch(arch) -> DeviceCapabilities:
             subgroup_size=64,
             supports_graph_capture=False,
             supports_f64=is_dtype_supported(arch, f64),
+            # discrete GPU (§139, §138 Q4③a): device memory not host-mappable,
+            # host<->device access crosses bridge copies (cuda 臂同语义).
+            unified_memory=False,
+            host_bridge_required=True,
             max_threads_per_block=1024,
         )
     if arch == _qd_core.vulkan:
