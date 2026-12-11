@@ -313,6 +313,15 @@ std::string get_hashed_offline_cache_key(const CompileConfig &config,
              << (opts.fp_contract.has_value() ? (*opts.fp_contract ? "1" : "0") : "-");
     kernel_options_key = opts_oss.str();
   }
+  // §161c: CUDA default-path codegen changed — arg desc loads now carry
+  // alias.scope tags (arg-alias-scope extension, see codegen_llvm.cpp). The
+  // artifacts differ from pre-§161c compiles of identical keys, so stamp the
+  // key for CUDA to prevent warm caches from silently reusing tag-less
+  // artifacts (perf-only staleness, but it would hide the fix). CPU keys stay
+  // byte-identical (CPU-3 semantics unchanged).
+  std::string cuda_codegen_stamp;
+  if (kernel != nullptr && config.arch == Arch::cuda)
+    cuda_codegen_stamp = "cuda-arg-alias-scope-161c";
   picosha2::hash256_one_by_one hasher;
   hasher.process(compile_config_key.begin(), compile_config_key.end());
   hasher.process(device_caps_key.begin(), device_caps_key.end());
@@ -321,6 +330,7 @@ std::string get_hashed_offline_cache_key(const CompileConfig &config,
   hasher.process(kernel_body_string.begin(), kernel_body_string.end());
   hasher.process(autodiff_mode.begin(), autodiff_mode.end());
   hasher.process(kernel_options_key.begin(), kernel_options_key.end());
+  hasher.process(cuda_codegen_stamp.begin(), cuda_codegen_stamp.end());
   hasher.finish();
 
   auto res = picosha2::get_hash_hex_string(hasher);
