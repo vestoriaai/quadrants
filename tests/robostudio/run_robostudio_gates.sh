@@ -1,4 +1,4 @@
-#!/bin/zsh
+#!/usr/bin/env zsh
 # robostudio-main union gate runner — one command, all robostudio gate families.
 #
 # Reproduces the consolidation checks plus gate 9 (reassociate flag),
@@ -56,15 +56,34 @@ trap 'rm -rf "$TMP"' EXIT
 
 [[ -x "$PY" ]] || { echo "FATAL: no venv python at $PY (create .venv-consolidated, see docs/build_robostudio.md)" >&2; exit 1; }
 
-PASS=0; NFAIL=0; TOTAL=22
+PASS=0; NFAIL=0; SKIP=0; TOTAL=22
 gate_pass() { echo "gate $1/$TOTAL [$2]: PASS"; (( PASS = PASS + 1 )); }
 gate_fail() { echo "gate $1/$TOTAL [$2]: FAIL -- $3"; (( NFAIL = NFAIL + 1 )); }
+gate_skip() { echo "gate $1/$TOTAL [$2]: SKIP -- $3"; (( SKIP = SKIP + 1 )); }
+
+# Host-face semantics (2026-12-11, local-gate line): gates/arm pinning the
+# Metal/SPIR-V/MSL face must SKIP - not FAIL, and not silently PASS as a
+# hollow CPU duplicate - on hosts without a metal device. Detector =
+# quadrants.lang.misc.is_arch_supported(qd.metal), the same predicate
+# adaptive_arch_select consults before its silent "falling back to CPU"
+# (which used to make metal-labelled arms run CPU codegen unannounced:
+# hollow PASSes for gates 4/7/13/16/17/20/22, and hard FAILs for the
+# genuinely metal-semantics gates 3/8/9/10/11 on Linux/NVIDIA hosts).
+METAL=1
+if ! "$PY" -c 'import sys, quadrants as qd; from quadrants.lang.misc import is_arch_supported; sys.exit(0 if is_arch_supported(qd.metal) else 1)' >/dev/null 2>&1; then
+  METAL=0
+  echo "host-face: metal UNSUPPORTED on this host (is_arch_supported(qd.metal)=False)"
+  echo "  -> metal/SPIR-V-face arms SKIP with registration; cpu-face arms still gate."
+fi
+# zsh is the canonical runner shell (mac convention); fall back to bash for
+# helper scripts on hosts without zsh (the helpers are POSIX-[[ ]] compatible).
+ZSH_BIN="$(command -v zsh 2>/dev/null || command -v bash)"
 
 # wait_gpu_idle: 0 if idle (possibly after waiting), 1 if still busy after 5 min
 wait_gpu_idle() {
   local deadline=$(( SECONDS + 300 )); local announced=0
   while true; do
-    if zsh "$ROOT/tests/robostudio/_gpu_busy.sh" >/dev/null 2>&1; then
+      if "$ZSH_BIN" "$ROOT/tests/robostudio/_gpu_busy.sh" >/dev/null 2>&1; then
       (( announced )) && echo "  gpu idle again; continuing"
       return 0
     fi
@@ -101,7 +120,10 @@ else
   else
     G3_OK=0; echo "  u8 cpu: expected ALL PASS:"; grep "^\[FAIL\]\|^RESULT" "$TMP/g3_cpu.log" || tail -8 "$TMP/g3_cpu.log"
   fi
-  if wait_gpu_idle; then
+  G3_SKIP=0
+  if (( ! METAL )); then
+    G3_SKIP=1; echo "  u8 metal: SKIP (metal unavailable on host; mps-device face untestable)"
+  elif wait_gpu_idle; then
     "${BORROW[@]}" "$PY" -u "$ROOT/tests/robostudio/gate_u8_dlpack.py" --arch metal >"$TMP/g3_metal.log" 2>&1
     if grep -q "^RESULT: 1 FAILURES: \['G1 f64 matrix cell'\]" "$TMP/g3_metal.log" \
        && (( $(grep -c "^\[FAIL\]" "$TMP/g3_metal.log") == 1 )); then
@@ -113,11 +135,25 @@ else
   else
     G3_OK=0; echo "  u8 metal: gpu-busy"
   fi
-  (( G3_OK )) && gate_pass 3 "u8 gate (cpu+metal)" || gate_fail 3 "u8 gate (cpu+metal)" "see arms above"
+  if (( G3_OK )); then
+    (( G3_SKIP )) && gate_pass 3 "u8 gate (cpu PASS; metal arm SKIP)" \
+                   || gate_pass 3 "u8 gate (cpu+metal)"
+  else
+    gate_fail 3 "u8 gate (cpu+metal)" "see arms above"
+  fi
 fi
 
 # 4  readback ----------------------------------------------------------------
-if wait_gpu_idle; then
+# The gate verdict keys on the byte-correctness sweep (its own 2026-10-11 pin
+# policy; metal-anchored wall pins are WARN-only). On metal-less hosts the
+# byte sweep runs as an explicit --arch cpu local form instead of silently
+# CPU-fallbacking a metal-labelled run.
+if (( ! METAL )); then
+  "$PY" -u "$ROOT/tests/robostudio/gate_readback_r2r3.py" --arch cpu >"$TMP/g4.log" 2>&1 \
+    && grep -q "^RESULT: PASS" "$TMP/g4.log" \
+    && gate_pass 4 "readback R2/R3 pins (local cpu form; metal face n/a)" \
+    || { gate_fail 4 "readback R2/R3 pins (local cpu form)" "output below"; cat "$TMP/g4.log"; }
+elif wait_gpu_idle; then
   "$PY" -u "$ROOT/tests/robostudio/gate_readback_r2r3.py" >"$TMP/g4.log" 2>&1 \
     && grep -q "^RESULT: PASS" "$TMP/g4.log" \
     && gate_pass 4 "readback R2/R3 pins" \
@@ -149,7 +185,9 @@ fi
 # 7  C2 spirv-vectorize bitwise parity ---------------------------------------
 # Two subprocess arms (scalar / vec) re-executed by the probe itself; PASS iff
 # every kernel's output hash is bitwise identical across arms.
-if [[ -x "$PY" ]]; then
+if (( ! METAL )); then
+  gate_skip 7 "C2 spirv-vectorize bitwise" "metal/SPIR-V dump face untestable on this host"
+elif [[ -x "$PY" ]]; then
   "$PY" -u "$ROOT/tests/robostudio/probe_spirv_vectorize.py" metal >"$TMP/g7.log" 2>&1 \
     && grep -q "ALL PASS" "$TMP/g7.log" \
     && gate_pass 7 "C2 spirv-vectorize bitwise" \
@@ -161,8 +199,11 @@ fi
 # 8  R5 host-visible ndarray readback ----------------------------------------
 # Byte parity default-vs-host_visible + obs-pattern ordering + relative perf
 # pins (metal perf arm waits for GPU idle; perf pins are relative in-process,
-# per the gate-4 absolute-pin lesson).
-if wait_gpu_idle; then
+# per the gate-4 absolute-pin lesson). Metal storage-mode (Shared/Private) and
+# bridge-kernel-tax semantics: untestable on metal-less hosts -> SKIP.
+if (( ! METAL )); then
+  gate_skip 8 "R5 host-visible readback" "metal storage-mode/bridge-tax face untestable on this host"
+elif wait_gpu_idle; then
   "$PY" -u "$ROOT/tests/robostudio/gate_r5_host_visible.py" >"$TMP/g8.log" 2>&1 \
     && grep -q "^RESULT: PASS" "$TMP/g8.log" \
     && gate_pass 8 "R5 host-visible readback" \
@@ -175,7 +216,12 @@ fi
 # Three subprocess arms (scalar / vec / rea): OFF-path bitwise parity (hard),
 # non-bitwise reassociated reductions (hard), implication semantics (hard),
 # 1e-5 accuracy vs f64 (hard); in-process interleaved perf pin is WARN-only.
-if wait_gpu_idle; then
+# Reassociation lives inside the C2 SPIR-V vector main loop (arm contract:
+# qd.init(arch=metal) x scalar/vec/rea). On a CPU fallback the flag is a
+# codegen no-op -> G2/G4 would false-FAIL; untestable on metal-less hosts.
+if (( ! METAL )); then
+  gate_skip 9 "reassociate flag" "metal/C2-vector-loop face untestable on this host"
+elif wait_gpu_idle; then
   "$PY" -u "$ROOT/tests/robostudio/probe_reassociate_flag.py" metal >"$TMP/g9.log" 2>&1 \
     && grep -q "ALL HARD GATES PASS" "$TMP/g9.log" \
     && gate_pass 9 "reassociate flag" \
@@ -189,7 +235,10 @@ fi
 # (group_size=1) + virtual-block (true concurrent threads) probe plus the algorithms CPU gate
 # whose three former expected-error staircase pins are now positive value gates.
 G10_OK=1
-if wait_gpu_idle; then
+G10_SKIP=0
+if (( ! METAL )); then
+  G10_SKIP=1; echo "  subgroup metal: SKIP (metal unavailable on host; SPIR-V/MSL subgroup face untestable)"
+elif wait_gpu_idle; then
   "$PY" -u "$ROOT/tests/robostudio/probe_subgroup_metal.py" metal >"$TMP/g10_metal.log" 2>&1
   if (( $? == 0 )) && grep -q "ALL PASS" "$TMP/g10_metal.log"; then
     echo "  subgroup metal: ALL PASS"
@@ -207,13 +256,22 @@ fi
   && grep -q "ALL PASS" "$TMP/g10_algos.log" \
   && echo "  algorithms cpu: ALL PASS" \
   || { G10_OK=0; echo "  algorithms cpu: expected ALL PASS:"; grep "^\[FAIL\]" "$TMP/g10_algos.log" || tail -8 "$TMP/g10_algos.log"; }
-(( G10_OK )) && gate_pass 10 "subgroup stack (metal+cpu)" || gate_fail 10 "subgroup stack (metal+cpu)" "see arms above"
+if (( G10_OK )); then
+  (( G10_SKIP )) && gate_pass 10 "subgroup stack (cpu PASS; metal arm SKIP)" \
+                 || gate_pass 10 "subgroup stack (metal+cpu)"
+else
+  gate_fail 10 "subgroup stack (metal+cpu)" "see arms above"
+fi
 
 # 11 C2 emitter fixes (mujocoqd/c2-emitter-fixes) ----------------------------------------------
 # Three HEAD C2 defects, one hard-gate arm each: arg-in-DAG env miss (G1),
 # k_elementwise store-loop admission + real float4 vectorization (G2), and the
 # coeff-0 remainder duplicate-registration (G3). Scalar arm = flags OFF.
-if wait_gpu_idle; then
+# G2 pins the float4 vectorization in the dumped SPIR-V: no SPIR-V on a CPU
+# fallback -> untestable on metal-less hosts -> SKIP.
+if (( ! METAL )); then
+  gate_skip 11 "c2-emitter-fixes" "metal/SPIR-V-dump face untestable on this host"
+elif wait_gpu_idle; then
   "$PY" -u "$ROOT/tests/robostudio/probe_c2_emitter_fixes.py" metal >"$TMP/g11.log" 2>&1 \
     && grep -q "ALL HARD GATES PASS" "$TMP/g11.log" \
     && gate_pass 11 "c2-emitter-fixes" \
@@ -236,15 +294,23 @@ fi
 # BOTH backends, and the degenerate invalid-order form must equal its twin
 # exactly (faithful-compilation pin; the original A10 "miscompile" was an
 # algorithm-order bug in the evidence, see the probe header + ledger).
+G13_SKIP=0
 "$PY" -u "$ROOT/tests/robostudio/probe_a10_nested_loop_order.py" cpu >"$TMP/g13_cpu.log" 2>&1 \
   && grep -q "RESULT: PASS" "$TMP/g13_cpu.log" && G13=1 || { G13=0; echo "  a10 cpu arm: expected RESULT: PASS:"; tail -8 "$TMP/g13_cpu.log"; }
-if wait_gpu_idle; then
+if (( ! METAL )); then
+  G13_SKIP=1; echo "  a10 metal arm: SKIP (metal unavailable on host)"
+elif wait_gpu_idle; then
   "$PY" -u "$ROOT/tests/robostudio/probe_a10_nested_loop_order.py" metal >"$TMP/g13_metal.log" 2>&1 \
     && grep -q "RESULT: PASS" "$TMP/g13_metal.log" && G13=$((G13 + 1)) || { echo "  a10 metal arm: expected RESULT: PASS:"; tail -8 "$TMP/g13_metal.log"; }
 else
   echo "  a10 metal arm: skipped (gpu-busy)"
 fi
-(( G13 == 2 )) && gate_pass 13 "a10 nested-loop order (cpu+metal)" || gate_fail 13 "a10 nested-loop order (cpu+metal)" "see arms above"
+if (( G13 == 2 || (G13 == 1 && G13_SKIP) )); then
+  (( G13_SKIP )) && gate_pass 13 "a10 nested-loop order (cpu PASS; metal arm SKIP)" \
+                 || gate_pass 13 "a10 nested-loop order (cpu+metal)"
+else
+  gate_fail 13 "a10 nested-loop order (cpu+metal)" "see arms above"
+fi
 
 # 14 A19 store-to-load-forwarding fallback (mujocoqd/a19-stlf-fallback) --------
 # The vendored mujoco_qd _sensor_touch kernel + ray closure, cpu only (the
@@ -286,17 +352,25 @@ done
 # control. Correctness gates the exit code; the 8M i64/i32 perf section is
 # informational (interleaved paired medians, >4x slowdown prints an alert).
 G16=0
+G16_SKIP=0
 "$PY" -u "$ROOT/tests/robostudio/probe_metal_i64.py" cpu >"$TMP/g16_cpu.log" 2>&1 \
   && grep -q "I64 PROBE \[cpu\]: ALL PASS" "$TMP/g16_cpu.log" && G16=1 \
   || { echo "  i64 cpu arm: expected I64 PROBE ALL PASS:"; tail -12 "$TMP/g16_cpu.log"; }
-if wait_gpu_idle; then
+if (( ! METAL )); then
+  G16_SKIP=1; echo "  i64 metal arm: SKIP (metal unavailable on host)"
+elif wait_gpu_idle; then
   "$PY" -u "$ROOT/tests/robostudio/probe_metal_i64.py" metal >"$TMP/g16_metal.log" 2>&1 \
     && grep -q "I64 PROBE \[metal\]: ALL PASS" "$TMP/g16_metal.log" && G16=$((G16 + 1)) \
     || { echo "  i64 metal arm: expected I64 PROBE ALL PASS:"; tail -12 "$TMP/g16_metal.log"; }
 else
   echo "  i64 metal arm: skipped (gpu-busy)"
 fi
-(( G16 == 2 )) && gate_pass 16 "i64 segmented sort (cpu+metal)" || gate_fail 16 "i64 segmented sort (cpu+metal)" "see arms above"
+if (( G16 == 2 || (G16 == 1 && G16_SKIP) )); then
+  (( G16_SKIP )) && gate_pass 16 "i64 segmented sort (cpu PASS; metal arm SKIP)" \
+                 || gate_pass 16 "i64 segmented sort (cpu+metal)"
+else
+  gate_fail 16 "i64 segmented sort (cpu+metal)" "see arms above"
+fi
 
 # 17 early-return compound forms (mujocoqd/a7-m2-compound) ---------------------
 # @qd.kernel/@qd.func(early_return=True) root fix: compound slots (vec/mat
@@ -308,17 +382,25 @@ fi
 # pins the pre-existing 7 forms AND the F1-F14 matrix (numpy twins), incl. the
 # box_box / ray_mesh_with_bvh return shapes. cpu+metal dual arm.
 G17=0
+G17_SKIP=0
 "$PY" -u "$ROOT/tests/robostudio/probe_early_return_forms.py" cpu >"$TMP/g17_cpu.log" 2>&1 \
   && grep -q "EARLY_RETURN GATE \[cpu\]: ALL PASS" "$TMP/g17_cpu.log" && G17=1 \
   || { echo "  early-return cpu arm: expected EARLY_RETURN GATE ALL PASS:"; tail -12 "$TMP/g17_cpu.log"; }
-if wait_gpu_idle; then
+if (( ! METAL )); then
+  G17_SKIP=1; echo "  early-return metal arm: SKIP (metal unavailable on host)"
+elif wait_gpu_idle; then
   "$PY" -u "$ROOT/tests/robostudio/probe_early_return_forms.py" metal >"$TMP/g17_metal.log" 2>&1 \
     && grep -q "EARLY_RETURN GATE \[metal\]: ALL PASS" "$TMP/g17_metal.log" && G17=$((G17 + 1)) \
     || { echo "  early-return metal arm: expected EARLY_RETURN GATE ALL PASS:"; tail -12 "$TMP/g17_metal.log"; }
 else
   echo "  early-return metal arm: skipped (gpu-busy)"
 fi
-(( G17 == 2 )) && gate_pass 17 "early-return compound forms (cpu+metal)" || gate_fail 17 "early-return compound forms (cpu+metal)" "see arms above"
+if (( G17 == 2 || (G17 == 1 && G17_SKIP) )); then
+  (( G17_SKIP )) && gate_pass 17 "early-return compound forms (cpu PASS; metal arm SKIP)" \
+                 || gate_pass 17 "early-return compound forms (cpu+metal)"
+else
+  gate_fail 17 "early-return compound forms (cpu+metal)" "see arms above"
+fi
 
 # 18 qd-native BVH (mujocoqd/bvh) ------------------------------------------------
 # quadrants/bvh.py (file-loaded from the worktree; the venv runtime provides
@@ -327,6 +409,7 @@ fi
 # narrowing) + refit + empty/n=1/leaf_size/determinism. cpu arm must pass;
 # metal arm runs the same 27 assertions.
 G18=0
+G18_SKIP=0
 BVH_BORROW=(env PYTHONPATH="$QSP:${QD_GATE_WARP_SP:-/Users/mini0/Code/mujoqo/_port.venv/lib/python3.12/site-packages}")
 if ! "${BVH_BORROW[@]}" "$PY" -c "import quadrants, warp; assert '$V' in quadrants.__file__, quadrants.__file__" 2>"$TMP/g18_borrow.log"; then
   gate_fail 18 "qd-native BVH" "warp-borrow preflight failed (QD_GATE_WARP_SP=$QD_GATE_WARP_SP)"
@@ -337,7 +420,9 @@ else
   else
     G18=0; echo "  bvh cpu: expected ALL PASS:"; grep "^\[FAIL\]\|^RESULT" "$TMP/g18_cpu.log" || tail -8 "$TMP/g18_cpu.log"
   fi
-  if wait_gpu_idle; then
+  if (( ! METAL )); then
+    G18_SKIP=1; echo "  bvh metal: SKIP (metal unavailable on host)"
+  elif wait_gpu_idle; then
     "${BVH_BORROW[@]}" "$PY" -u "$ROOT/tests/robostudio/gate_bvh.py" metal >"$TMP/g18_metal.log" 2>&1
     if (( $? == 0 )) && grep -q "RESULT: BVH GATE \[metal\]: ALL PASS" "$TMP/g18_metal.log"; then
       echo "  bvh metal: ALL PASS"
@@ -347,7 +432,12 @@ else
   else
     G18=0; echo "  bvh metal: gpu-busy"
   fi
-  (( G18 )) && gate_pass 18 "qd-native BVH (cpu+metal)" || gate_fail 18 "qd-native BVH (cpu+metal)" "see arms above"
+  if (( G18 == 2 || (G18 == 1 && G18_SKIP) )); then
+    (( G18_SKIP )) && gate_pass 18 "qd-native BVH (cpu PASS; metal arm SKIP)" \
+                   || gate_pass 18 "qd-native BVH (cpu+metal)"
+  else
+    gate_fail 18 "qd-native BVH (cpu+metal)" "see arms above"
+  fi
 fi
 # 19 CPU head-declaration state per-iteration (mujocoqd/cpu-head-state-per-iteration) ---
 # Head-declared scalars written AND read inside an UNSERIALIZED top-level loop
@@ -373,17 +463,25 @@ fi
 # rejected. Pre-fix wheels abort (cpu) / loudly reject (metal) - the gate
 # process itself failing IS the regression signal (see ledger A34).
 G20=0
+G20_SKIP=0
 "$PY" -u "$ROOT/tests/robostudio/probe_bool_cast.py" cpu >"$TMP/g20_cpu.log" 2>&1 \
   && grep -q "BOOL CAST GATE \\[cpu\\]: ALL PASS" "$TMP/g20_cpu.log" && G20=1 \
   || { echo "  bool-cast cpu arm: expected ALL PASS:"; tail -12 "$TMP/g20_cpu.log"; }
-if wait_gpu_idle; then
+if (( ! METAL )); then
+  G20_SKIP=1; echo "  bool-cast metal arm: SKIP (metal unavailable on host)"
+elif wait_gpu_idle; then
   "$PY" -u "$ROOT/tests/robostudio/probe_bool_cast.py" metal >"$TMP/g20_metal.log" 2>&1 \
     && grep -q "BOOL CAST GATE \\[metal\\]: ALL PASS" "$TMP/g20_metal.log" && G20=$((G20 + 1)) \
     || { echo "  bool-cast metal arm: expected ALL PASS:"; tail -12 "$TMP/g20_metal.log"; }
 else
   echo "  bool-cast metal arm: skipped (gpu-busy)"
 fi
-(( G20 == 2 )) && gate_pass 20 "bool-cast C truthiness (cpu+metal)" || gate_fail 20 "bool-cast C truthiness (cpu+metal)" "see arms above"
+if (( G20 == 2 || (G20 == 1 && G20_SKIP) )); then
+  (( G20_SKIP )) && gate_pass 20 "bool-cast C truthiness (cpu PASS; metal arm SKIP)" \
+                 || gate_pass 20 "bool-cast C truthiness (cpu+metal)"
+else
+  gate_fail 20 "bool-cast C truthiness (cpu+metal)" "see arms above"
+fi
 
 # 21 real_func x composite values (mujocoqd/familyr-realfunc-composite) --------
 # CPU-only (real_func on SPIR-V stays loudly rejected per the M3 fallback).
@@ -403,10 +501,13 @@ G21=0
 # Info arm: fast_math=1 on metal prints the contracted value (default path
 # unchanged == old behaviour). One qd.init per process -> one process per arm.
 G22=0
+G22_SKIP=0
 "$PY" -u "$ROOT/tests/robostudio/probe_metal_fastmath.py" cpu 0 >"$TMP/g22_cpu0.log" 2>&1 \
   && grep -q "FASTMATH GATE \\[cpu fast_math=0\\]: PASS" "$TMP/g22_cpu0.log" && G22=$((G22 + 1)) \
   || { echo "  fastmath cpu strict arm: expected PASS:"; tail -6 "$TMP/g22_cpu0.log"; }
-if wait_gpu_idle; then
+if (( ! METAL )); then
+  G22_SKIP=1; echo "  fastmath metal arms: SKIP (metal unavailable on host)"
+elif wait_gpu_idle; then
   "$PY" -u "$ROOT/tests/robostudio/probe_metal_fastmath.py" metal 0 >"$TMP/g22_metal0.log" 2>&1 \
     && grep -q "FASTMATH GATE \\[metal fast_math=0\\]: PASS" "$TMP/g22_metal0.log" && G22=$((G22 + 1)) \
     || { echo "  fastmath metal strict arm: expected PASS:"; tail -6 "$TMP/g22_metal0.log"; }
@@ -417,8 +518,13 @@ if wait_gpu_idle; then
 else
   echo "  fastmath metal arms: skipped (gpu-busy)"
 fi
-(( G22 == 3 )) && gate_pass 22 "metal fast_math flag (cpu strict + metal strict/fast)" || gate_fail 22 "metal fast_math flag" "see arms above"
+if (( G22 == 3 || (G22 == 1 && G22_SKIP) )); then
+  (( G22_SKIP )) && gate_pass 22 "metal fast_math flag (cpu strict PASS; metal arms SKIP)" \
+                 || gate_pass 22 "metal fast_math flag (cpu strict + metal strict/fast)"
+else
+  gate_fail 22 "metal fast_math flag" "see arms above"
+fi
 
-echo "UNION GATE: $PASS/$TOTAL PASS"
+echo "UNION GATE: $PASS/$TOTAL PASS, $SKIP SKIP(host-face), $NFAIL FAIL"
 if (( NFAIL > 0 )); then echo "(logs kept in $TMP)"; trap - EXIT; exit 1; fi
 exit 0

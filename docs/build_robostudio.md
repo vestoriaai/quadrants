@@ -82,8 +82,15 @@ metal arms. `GATE_VERBOSE=1` cats the probe logs.
 scripts + runner live in this repo, `tests/robostudio/`:
 
 ```sh
-zsh tests/robostudio/run_robostudio_gates.sh [venv]   # 6/6 required
+zsh tests/robostudio/run_robostudio_gates.sh [venv]   # 22 gates
 ```
+
+Host-face semantics (2026-12-11): on hosts without a metal device the runner
+probes `is_arch_supported(qd.metal)` up front; metal/SPIR-V-face gates (7
+spirv-vectorize, 8 R5, 9 reassociate, 11 c2-emitter) SKIP with registration,
+dual-arm gates run their cpu arm and label the metal arm SKIP, and gate 4
+runs an explicit `--arch cpu` local form (byte-sweep verdict). Exit 0 iff zero
+FAIL; tally line: `UNION GATE: X/22 PASS, Y SKIP(host-face), Z FAIL`.
 
 reproduces all four families PLUS the stale-field battery and the C0S
 single-init battery (default venv `~/Code/quadrants/.venv-consolidated`).

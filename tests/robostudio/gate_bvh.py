@@ -319,13 +319,23 @@ if HAS_WARP:
             n = n + int(1)
 
     wp.init()
-    wb = wp.Bvh(wp.array(lo_np, dtype=wp.vec3), wp.array(up_np, dtype=wp.vec3))
-    buf = wp.array(np.full(1024, -1, dtype=np.int32))
+    # The oracle is documented "cpu" (header): pin every wp allocation/launch to
+    # the cpu device. On hosts where wp.init() picks cuda:0, wp.array.numpy()
+    # returns a COPY (D2H), so the per-query `vals[:] = -1` reset through the
+    # numpy view silently no-ops and stale candidate sets leak across queries
+    # (observed on Linux/NVIDIA 2026-12-11: identical stale set {24,27,87,108}
+    # surfacing at aabb q=6 and ray q=0 -> false G3 failures; qd BVH itself was
+    # green against the numpy twins, G2 3/3).
+    wp_dev = "cpu"
+    wb = wp.Bvh(wp.array(lo_np, dtype=wp.vec3, device=wp_dev),
+                wp.array(up_np, dtype=wp.vec3, device=wp_dev))
+    buf = wp.array(np.full(1024, -1, dtype=np.int32), device=wp_dev)
     g3_ok = True
     detail = ""
     for q in range(NQ):
         wp.launch(wp_q_aabb, dim=1, inputs=[wb.id, wp.vec3(*qlo_np[q].tolist()),
-                                            wp.vec3(*qhi_np[q].tolist()), buf])
+                                            wp.vec3(*qhi_np[q].tolist()), buf],
+                  device=wp_dev)
         vals = buf.numpy()
         got = set(int(x) for x in vals[vals >= 0])
         vals[:] = -1
@@ -338,7 +348,8 @@ if HAS_WARP:
     g3r_ok = True
     for q in range(NQ):
         wp.launch(wp_q_ray, dim=1, inputs=[wb.id, wp.vec3(*st_np[q].tolist()),
-                                           wp.vec3(*dr_np[q].tolist()), float(md_np[q]), buf])
+                                           wp.vec3(*dr_np[q].tolist()), float(md_np[q]), buf],
+                  device=wp_dev)
         vals = buf.numpy()
         got = set(int(x) for x in vals[vals >= 0])
         vals[:] = -1

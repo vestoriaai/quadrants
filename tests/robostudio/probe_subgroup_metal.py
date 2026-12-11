@@ -31,6 +31,9 @@ Ledger: docs/robostudio_features.md "探针线 ②"。
 """
 import statistics
 import subprocess
+import shutil as _shutil
+
+ZSH = _shutil.which("zsh") or "/bin/sh"
 import sys
 import time
 from pathlib import Path
@@ -54,7 +57,7 @@ def gpu_idle_or_die():
     script = Path(__file__).resolve().parent / "_gpu_busy.sh"
     deadline = time.monotonic() + 300
     while True:
-        r = subprocess.run(["/bin/zsh", str(script)], capture_output=True, text=True)
+        r = subprocess.run([ZSH, str(script)], capture_output=True, text=True)
         if r.returncode == 0:
             return
         if time.monotonic() > deadline:

@@ -48,6 +48,9 @@ import argparse
 import os
 import statistics
 import subprocess
+import shutil as _shutil
+
+ZSH = _shutil.which("zsh") or "/bin/sh"
 import sys
 import time
 from pathlib import Path
@@ -87,7 +90,7 @@ def gpu_idle_or_die():
     thresh = max(2.0, ncpu / 2)
     deadline = time.monotonic() + 300
     while True:
-        r = subprocess.run(["/bin/zsh", str(script)], capture_output=True, text=True)
+        r = subprocess.run([ZSH, str(script)], capture_output=True, text=True)
         if r.returncode != 0:
             if time.monotonic() > deadline:
                 print("FATAL: GPU busy >5min -> timing meaningless, exit 2")

@@ -18,7 +18,9 @@ the ledger / human diffing. Real transfer-perf regressions are caught by the
 per-kernel A/B benches of the line that caused them (e.g. spirv-vectorize),
 not by this I/O gate.
 
-Verdict: prints "RESULT: PASS" and exits 0, or "RESULT: FAIL [...]" / exit 1.
+Usage: python gate_readback_r2r3.py [--arch metal|cpu]   (default metal;
+--arch cpu is the explicit local-host form for metal-less hosts - the verdict
+keys on the byte-correctness sweep, which is arch-independent).
 """
 import sys
 import time
@@ -27,7 +29,10 @@ import numpy as np
 
 import quadrants as qd
 
-qd.init(arch=qd.metal)
+ARCH = qd.metal
+if "--arch" in sys.argv:
+    ARCH = {"metal": qd.metal, "cpu": qd.cpu}[sys.argv[sys.argv.index("--arch") + 1]]
+qd.init(arch=ARCH)
 
 TO_64MB_MAX_MS = 7.0
 FROM_64MB_MAX_MS = 5.0

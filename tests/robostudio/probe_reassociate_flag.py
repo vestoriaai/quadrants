@@ -70,6 +70,9 @@ import hashlib
 import os
 import statistics
 import subprocess
+import shutil as _shutil
+
+ZSH = _shutil.which("zsh") or "/bin/sh"
 import sys
 import time
 
@@ -463,7 +466,7 @@ def gpu_idle_or_skip():
     script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_gpu_busy.sh")
     deadline = time.monotonic() + 300
     while True:
-        if subprocess.run(["/bin/zsh", str(script)], capture_output=True).returncode == 0:
+        if subprocess.run([ZSH, str(script)], capture_output=True).returncode == 0:
             return True
         if time.monotonic() > deadline:
             return False
