@@ -233,6 +233,7 @@ def kernel(
     block_dim: int | None = None,
     min_blocks: int | None = None,
     maxnreg: int | None = None,
+    fp_contract: bool | None = None,
 ) -> Callable[[Any], Any]: ...
 
 
@@ -253,6 +254,7 @@ def kernel(
     block_dim: int | None = None,
     min_blocks: int | None = None,
     maxnreg: int | None = None,
+    fp_contract: bool | None = None,
 ) -> Any: ...
 
 
@@ -268,6 +270,7 @@ def kernel(
     block_dim: int | None = None,
     min_blocks: int | None = None,
     maxnreg: int | None = None,
+    fp_contract: bool | None = None,
 ):
     """
     Marks a function as a Quadrants kernel.
@@ -321,6 +324,25 @@ def kernel(
         maxnreg: M120 per-kernel register cap (``.maxnreg`` / ``CU_JIT_MAX_REGISTERS``).
             ``None`` = uncapped (hardware/compiler default). **CUDA-only**:
             accepted and silently ignored on cpu/metal/amdgpu (§127 audit).
+        fp_contract: Per-kernel FP contraction override (CUDA PTX emission).
+            ``None`` = inherit the historical behavior: backend FMA fusion is
+            left to the NVPTX DAGCombiner, whose contraction choices are
+            *context-dependent* - the same arithmetic expression reads
+            differently (fma count/shape) depending on whether its operands
+            come from global loads or SharedArray loads, so a refactored
+            kernel (e.g. staging fusion) can drift 1-2 ulp against its
+            unfused twin even with verbatim-identical expressions.
+            ``False`` = compile this kernel with LLVM ``FPOpFusion::Strict``:
+            no backend mul+add contraction anywhere, the expression takes its
+            text-order two-rounding form deterministically regardless of the
+            read path. IR-level fast-math flags (reassoc/nsz/``__nv_fast_*``
+            intrinsic selection) are untouched and keep following
+            ``fast_math``. ``True`` = force fusion on (identical to the
+            default-under-fast-math behavior; explicit opt-in form).
+            **CUDA-only**: accepted and silently ignored on cpu/metal/amdgpu
+            (CPU contraction is env-gated via ``QD_CPU_FMA_CONTRACT``).
+            Compile-time static: both variants coexist in the compile caches
+            under distinct keys (module flag + PTX/offline cache keys).
 
     Example::
 
@@ -334,12 +356,14 @@ def kernel(
     """
 
     compile_options: dict | None = None
-    if fast_math is not None or block_dim is not None or min_blocks is not None or maxnreg is not None:
+    if (fast_math is not None or block_dim is not None or min_blocks is not None or maxnreg is not None
+            or fp_contract is not None):
         compile_options = {
             "fast_math": fast_math,
             "block_dim": block_dim,
             "min_blocks": min_blocks,
             "maxnreg": maxnreg,
+            "fp_contract": fp_contract,
         }
         if block_dim is not None and (block_dim <= 0 or block_dim % 32 != 0):
             raise QuadrantsSyntaxError(f"@qd.kernel block_dim={block_dim} must be a positive multiple of 32.")

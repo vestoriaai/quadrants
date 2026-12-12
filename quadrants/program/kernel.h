@@ -36,9 +36,23 @@ struct KernelCompileOptions {
   // Per-kernel register cap: nvvm.annotations "maxnreg" plus
   // CU_JIT_MAX_REGISTERS at module load (the module is already per-kernel).
   std::optional<int> maxnreg;
+  // ⑤ Per-kernel FP contraction override (CUDA backend, qdfp line). nullopt =
+  // inherit the historical behavior (Fast fusion under fast_math, which lets
+  // the NVPTX DAGCombiner contract mul+add into fma at its own discretion -
+  // the contraction form is then context-dependent: the same expression over
+  // global loads vs SharedArray loads fuses differently and drifts ulps,
+  // probe _probe/qdfp_contract_repro.py). false = FPOpFusion::Strict at PTX
+  // emission (no backend contraction; IR builder flags are untouched, so
+  // reassoc/nsz/intrinsic selection keep following fast_math) - the text-order
+  // two-rounding form, deterministic across read-path contexts. Carried on the
+  // module as the `qd.fp_contract` module flag and folded into the PTX cache
+  // key. CPU/metal/amdgpu: accepted and ignored (CPU contraction stays under
+  // the QD_CPU_FMA_CONTRACT env).
+  std::optional<bool> fp_contract;
 
   bool any_set() const {
-    return fast_math.has_value() || block_dim.has_value() || min_blocks.has_value() || maxnreg.has_value();
+    return fast_math.has_value() || block_dim.has_value() || min_blocks.has_value() || maxnreg.has_value() ||
+        fp_contract.has_value();
   }
 };
 

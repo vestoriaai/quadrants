@@ -4051,6 +4051,14 @@ LLVMCompiledTask TaskCodeGenLLVM::run_compilation() {
       module->addModuleFlag(llvm::Module::Override, "qd.fast_math",
                             *opts.fast_math ? 1 : 0);
     }
+    if (opts.fp_contract.has_value()) {
+      // qdfp: per-kernel FP contraction override, same module-flag channel as
+      // fast_math above. Consumed by JITSessionCUDA::compile_module_to_ptx
+      // (AllowFPOpFusion::Strict on false + PTX cache key). Only attached on
+      // override so default modules (and their cache keys) stay unchanged.
+      module->addModuleFlag(llvm::Module::Override, "qd.fp_contract",
+                            *opts.fp_contract ? 1 : 0);
+    }
     // CUDA specific metadata
     for (const auto &task : offloaded_tasks) {
       llvm::Function *func = module->getFunction(task.name);

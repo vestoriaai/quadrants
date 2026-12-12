@@ -793,6 +793,7 @@ class Kernel(FuncBase):
                             block_dim=self._qd_kernel_options.get("block_dim"),
                             min_blocks=self._qd_kernel_options.get("min_blocks"),
                             maxnreg=self._qd_kernel_options.get("maxnreg"),
+                            fp_contract=self._qd_kernel_options.get("fp_contract"),
                         )
                     self._struct_ndarray_launch_info_by_key[key] = kernel_ctx.current_pass.struct_ndarray_launch_info
                     # Both folds bring data_oriented member accesses into the kernel's used-flat-names set, which

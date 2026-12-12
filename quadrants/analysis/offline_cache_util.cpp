@@ -304,7 +304,13 @@ std::string get_hashed_offline_cache_key(const CompileConfig &config,
     opts_oss << "fast_math=" << (opts.fast_math.has_value() ? (*opts.fast_math ? "1" : "0") : "-") << ";";
     opts_oss << "block_dim=" << opts.block_dim.value_or(-1) << ";";
     opts_oss << "min_blocks=" << opts.min_blocks.value_or(-1) << ";";
-    opts_oss << "maxnreg=" << opts.maxnreg.value_or(-1);
+    opts_oss << "maxnreg=" << opts.maxnreg.value_or(-1) << ";";
+    // qdfp: per-kernel FP contraction override (CUDA FPOpFusion::Strict on
+    // false) - changes PTX without touching the pre-pipeline IR text, so it
+    // must split the cache key (A/B cross-contamination guard, same as
+    // fast_math above).
+    opts_oss << "fp_contract="
+             << (opts.fp_contract.has_value() ? (*opts.fp_contract ? "1" : "0") : "-");
     kernel_options_key = opts_oss.str();
   }
   picosha2::hash256_one_by_one hasher;

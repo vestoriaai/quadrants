@@ -813,14 +813,17 @@ void export_lang(nb::module_ &m) {
               std::optional<bool> fast_math,
               std::optional<int> block_dim,
               std::optional<int> min_blocks,
-              std::optional<int> maxnreg) {
+              std::optional<int> maxnreg,
+              std::optional<bool> fp_contract) {
              self->compile_options.fast_math = fast_math;
              self->compile_options.block_dim = block_dim;
              self->compile_options.min_blocks = min_blocks;
              self->compile_options.maxnreg = maxnreg;
+             self->compile_options.fp_contract = fp_contract;
            },
            nb::arg("fast_math") = nb::none(), nb::arg("block_dim") = nb::none(),
-           nb::arg("min_blocks") = nb::none(), nb::arg("maxnreg") = nb::none());
+           nb::arg("min_blocks") = nb::none(), nb::arg("maxnreg") = nb::none(),
+           nb::arg("fp_contract") = nb::none());
 
   nb::class_<LaunchContextBuilder>(m, "KernelLaunchContext")
       .def("copy", &LaunchContextBuilder::copy)

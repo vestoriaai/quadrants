@@ -255,7 +255,21 @@ std::string JITSessionCUDA::compile_module_to_ptx(std::unique_ptr<llvm::Module> 
           module->getModuleFlag("qd.fast_math"))) {
     fast_math_effective = fm_flag->getZExtValue() != 0;
   }
-  std::string ptx_cache_key = ptx_cache_->make_cache_key(llvm_ir_str, fast_math_effective);
+  // qdfp: per-kernel FP contraction override (`qd.kernel(fp_contract=...)`) -
+  // same module-flag channel as fast_math above. false = FPOpFusion::Strict
+  // at the TargetOptions below, i.e. the backend never contracts mul+add into
+  // fma regardless of fast_math (which keeps owning reassoc/nsz/intrinsic
+  // selection). nullopt keeps the historical behavior, and the value MUST
+  // participate in the PTX cache key (contraction changes PTX through
+  // TargetOptions without touching the pre-pipeline IR text - A/B cache
+  // cross-contamination guard, same reasoning as the fast_math flag).
+  std::optional<bool> fp_contract_override;
+  if (auto *fc_flag = llvm::mdconst::dyn_extract_or_null<llvm::ConstantInt>(
+          module->getModuleFlag("qd.fp_contract"))) {
+    fp_contract_override = fc_flag->getZExtValue() != 0;
+  }
+  std::string ptx_cache_key =
+      ptx_cache_->make_cache_key(llvm_ir_str, fast_math_effective, fp_contract_override);
   std::optional<std::string> maybe_ptx = ptx_cache_->load_ptx(ptx_cache_key);
   if (maybe_ptx.has_value()) {
     QD_TRACE("Loaded PTX from cache for module {}", module->getName().str());
@@ -276,7 +290,16 @@ std::string JITSessionCUDA::compile_module_to_ptx(std::unique_ptr<llvm::Module> 
   QD_ERROR_UNLESS(target, err_str);
 
   TargetOptions options;
-  if (fast_math_effective) {
+  if (fp_contract_override.has_value() && !*fp_contract_override) {
+    // qdfp: contraction OFF wins over fast_math's Fast fusion - the kernel is
+    // pinned to the text-order two-rounding form so its numerics no longer
+    // depend on the read-path context (global vs SharedArray staging).
+    options.AllowFPOpFusion = FPOpFusion::Strict;
+    options.NoInfsFPMath = fast_math_effective ? 1 : 0;
+    options.NoNaNsFPMath = fast_math_effective ? 1 : 0;
+    options.NoSignedZerosFPMath = fast_math_effective ? 1 : 0;
+    options.NoTrappingFPMath = fast_math_effective ? 1 : 0;
+  } else if (fast_math_effective) {
     options.AllowFPOpFusion = FPOpFusion::Fast;
     // UnsafeFPMath was removed in LLVM 22; set the individual flags it implied
     options.NoInfsFPMath = 1;
