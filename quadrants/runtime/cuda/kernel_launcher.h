@@ -78,7 +78,8 @@ class KernelLauncher : public LLVM::KernelLauncher {
   void launch_offloaded_tasks(LaunchContextBuilder &ctx,
                               JITModule *cuda_module,
                               const std::vector<OffloadedTask> &offloaded_tasks,
-                              void *device_context_ptr);
+                              void *device_context_ptr,
+                              void *host_ctx_override = nullptr);
   void launch_offloaded_tasks_with_do_while(LaunchContextBuilder &ctx,
                                             JITModule *cuda_module,
                                             const std::vector<OffloadedTask> &offloaded_tasks,

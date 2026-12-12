@@ -234,7 +234,8 @@ std::int64_t eval_range_bound_ops(const std::vector<RangeBoundOp> &ops, LaunchCo
 void KernelLauncher::launch_offloaded_tasks(LaunchContextBuilder &ctx,
                                             JITModule *cuda_module,
                                             const std::vector<OffloadedTask> &offloaded_tasks,
-                                            void *device_context_ptr) {
+                                            void *device_context_ptr,
+                                            void *host_ctx_override) {
   auto *executor = get_runtime_executor();
   // Two gates govern the per-launch adstack publish work, both opt-in by the kernel's IR shape. Forward-only kernels
   // skip both gates and pay zero adstack overhead; reverse-mode kernels without a captured `bound_expr` skip the
@@ -403,7 +404,9 @@ void KernelLauncher::launch_offloaded_tasks(LaunchContextBuilder &ctx,
       }
       QD_TRACE("Launching kernel {}<<<{}, {}>>>", task.name, effective_grid_dim, task.block_dim);
       cuda_module->launch(task.name, effective_grid_dim, task.block_dim, task.dynamic_shared_array_bytes,
-                          {&ctx.get_context()}, {});
+                          {host_ctx_override != nullptr ? host_ctx_override
+                                                        : static_cast<void *>(&ctx.get_context())},
+                          {});
       i++;
     } else {
       size_t group_start = i;
@@ -446,7 +449,9 @@ void KernelLauncher::launch_offloaded_tasks(LaunchContextBuilder &ctx,
           CUDAContext::get_instance().set_stream(stream_by_id[t.stream_parallel_group_id]);
           QD_TRACE("Launching kernel {}<<<{}, {}>>>", t.name, grid_dims[j - group_start], t.block_dim);
           cuda_module->launch(t.name, grid_dims[j - group_start], t.block_dim, t.dynamic_shared_array_bytes,
-                              {&ctx.get_context()}, {});
+                              {host_ctx_override != nullptr ? host_ctx_override
+                                                            : static_cast<void *>(&ctx.get_context())},
+                              {});
         }
 
         // Join: record an event on each pool stream and make the default stream wait, so subsequent serial work on
@@ -523,7 +528,15 @@ void KernelLauncher::launch_offloaded_tasks_with_do_while(LaunchContextBuilder &
 void KernelLauncher::launch_llvm_kernel(Handle handle, LaunchContextBuilder &ctx) {
   QD_ASSERT(handle.get_launch_id() < contexts_.size());
 
-  if (ctx.use_graph) {
+  // §165e: 捕获窗内禁用 graph 工厂快车道。graph=True kernel(qd.algorithms
+  // seg-sort 家族等)的 try_launch 会探测外部参数指针(graph_manager.cpp:190
+  // — host 指针探测失败路径经本窗 on_cuda_device 同步语义)+ 构建嵌套
+  // kernel-graph(捕获流激活时 cuGraph* 均非法), 任一路径都废弃外层整步
+  // 捕获窗(rod QD_STEP_GRAPH 整步会话静默失败实录)。捕获期回落普通发射
+  // 路径: graph=True 仅为发射优化, kernel 本体按普通 offloaded task 记入
+  // 外层图节点(等效捕获; graph=True 的 DSL do_while 在 sm86 本就走 host
+  // read_flag 回退, 窗内形态与普通 kernel 一致)。
+  if (ctx.use_graph && quadrants::lang::program_capture_depth() == 0) {
     auto &lctx = contexts_[handle.get_launch_id()];
     if (graph_manager_.try_launch(handle.get_launch_id(), ctx, lctx.jit_module, *lctx.parameters, lctx.offloaded_tasks,
                                   get_runtime_executor())) {
@@ -829,33 +842,51 @@ void KernelLauncher::launch_llvm_kernel(Handle handle, LaunchContextBuilder &ctx
   // (instantiate CUDA error 1, 实测)。字节不匹配的捕获发射改为: 同步 H2D
   // (非 async, 不进图; 构建期立即执行一次)+ shadow 刷新 + kernel 节点直读
   // scratch。同步上传即已执行(非延迟节点)→ shadow 刷新与 R-DEF-3 纪律一致。
-  if (ctx.arg_buffer_size > 0 && capture_guard && !capture_arg_fast &&
-      Program::step_while_body_capture()) {
-    // §92 R2-body 私有 arena 缓冲: SLOW 发射不共享 per-handle scratch(同 handle
-    // 多发射互踩 — shared-scratch freeze 在回放期被后续发射的冻结字节覆写),
-    // 也不入 memcpy 节点(条件体拒绝)。capture-arena 私有 device 缓冲(图生命
-    // 周期地址稳定) + freeze 流同步 H2D(构建期一次, 非节点), kernel 直读。
-    // 每 capture 世代一份; 回放读冻结字节。launcher_ctx 不写回(cold 语义保留)。
-    void *priv_dev = CUDADriver::get_instance().capture_arena_alloc(ctx.arg_buffer_size);
-    if (priv_dev == nullptr) {
+  bool r2_body_frozen = false;
+  char *r2_ctx_block = nullptr;
+  if (ctx.arg_buffer_size > 0 && capture_guard && Program::step_while_body_capture()) {
+    // §165e 条件体发射统一冻结(FAST/SLOW 一并): 为本发射分配 graph 生命周期
+    // pinned host 块 [RuntimeContext][arg bytes](256 对齐), 填充在下方链之后
+    // (arg bytes 需含 set_ndarray_ptrs 的最终 device 指针), kernel 发射参数
+    // 换成块地址(host_ctx_override)。
+    // 依据(§165e 实录链): kernelParams = {&builder.RuntimeContext} 经
+    // cuLaunchKernel 直接下发(cuda_context.cpp launch → arg_pointers.data()),
+    // kernel 在**执行期**解引用该地址;而 LaunchContextBuilder 的
+    // arg_buffer_/RuntimeContext 是 per-launch make_unique 堆分配
+    // (launch_context_builder.cpp:51), Python 侧 launch_kernel 返回后即析构
+    // — 回放期节点解引用的是已释放堆, 字节稳定性纯靠分配器不复用该块的
+    // 运气(humanoid 体全 FAST 未踩爆; rod 体 5 个 SLOW 发射(_mul_m/eff_mul_
+    // 家族, 字节≠shadow)在 solve2 建图回放即 CUDA_ERROR_ILLEGAL_ADDRESS,
+    // compute-sanitizer/gdb 实录)。
+    // 统一冻结后: 回放读捕获期字节快照 — ARG-STABILITY 契约(D6 sig 守卫
+    // 同源: 标量零动态 + ndarray 指针跨步稳定)下与 eager 逐位同; 同核
+    // multi-launch 不同参数各持私有块, 互不覆写。pinned host 内存内核可
+    // 直读(PAGEABLE_MEMORY_ACCESS=1 实测 attr100=0 走 fault-migrate 亦可),
+    // 无需任何 device 侧节点(条件体拒绝 H2D memcpy 节点, d53a7db 实录
+    // error 1)。a02d516 的 device arena 冻结 + ctx.arg_buffer swap 在此
+    // 发射形态对 kernel 不可见(param 是 host 结构体地址), 且 swap 使本
+    // 函数后续全部 host 侧读者(F4/普通 staging memcpy、F7
+    // eval_range_bound_ops)把 device 内存当 host 解引用 → rod SIGSEGV
+    // (gdb 两栈 kernel_launcher.cpp:907/:947, __len=120)。
+    // 块由 capture_register_private_pinned 挂 Program finalize 释放
+    // (与 CPU-10 补充 28 同管道)。
+    const std::size_t ctx_align = 256;
+    const std::size_t ctx_off =
+        (sizeof(RuntimeContext) + ctx_align - 1) / ctx_align * ctx_align;
+    r2_ctx_block = static_cast<char *>(
+        HostMemoryPool::get_instance().allocate(ctx_off + ctx.arg_buffer_size, ctx_align));
+    if (r2_ctx_block == nullptr) {
       Program::step_capture_poison(
-          fmt::format("while-body private arena short (need={})", ctx.arg_buffer_size));
+          fmt::format("while-body frozen ctx block short (need={}+{})",
+                      ctx_off, ctx.arg_buffer_size));
     } else {
-      void *freeze_stream = Program::freeze_upload_stream();
-      CUDADriver::get_instance().memcpy_host_to_device_async.call(priv_dev,
-                                                                  ctx.get_context().arg_buffer,
-                                                                  ctx.arg_buffer_size, freeze_stream);
-      CUDADriver::get_instance().stream_synchronize.call(freeze_stream);
-      // R-DEF-3 纪律: 私有缓冲不写共享 scratch → 不刷 shadow(shadow 恒跟踪
-      // 共享 scratch 内容; 每次 capture 对 SLOW 发射重新走私有路径, 回放读
-      // 本世代冻结字节)。
-      device_arg_buffer = static_cast<char *>(priv_dev);
-      host_arg_buffer_saved = ctx.get_context().arg_buffer;
-      ctx.get_context().arg_buffer = device_arg_buffer;
+      Program::capture_register_private_pinned(r2_ctx_block, ctx_off + ctx.arg_buffer_size);
+      r2_body_frozen = true;
     }
   }
   char *private_pinned = nullptr;
-  if (ctx.arg_buffer_size > 0 && capture_guard && capture_arg_fast && Program::capture_private_args()) {
+  if (!r2_body_frozen && ctx.arg_buffer_size > 0 && capture_guard && capture_arg_fast &&
+      Program::capture_private_args()) {
     if (std::getenv("QD_CAPTURE_BACKTRACE") != nullptr) {
       _capbr_dump("p28", offloaded_tasks.empty() ? "<none>" : offloaded_tasks[0].name.c_str(),
                   ctx.arg_buffer_size, launcher_ctx.arg_buffer_dev_ptr, ctx.get_context().arg_buffer);
@@ -876,7 +907,7 @@ void KernelLauncher::launch_llvm_kernel(Handle handle, LaunchContextBuilder &ctx
     device_arg_buffer = static_cast<char *>(launcher_ctx.arg_buffer_dev_ptr);
     host_arg_buffer_saved = ctx.get_context().arg_buffer;
     ctx.get_context().arg_buffer = device_arg_buffer;
-  } else if (ctx.arg_buffer_size > 0 && capture_guard && !capture_arg_fast) {
+  } else if (!r2_body_frozen && ctx.arg_buffer_size > 0 && capture_guard && !capture_arg_fast) {
     // F4 cold-slot fallback (see the 补27 comment above): service the launch
     // inside the window with a capture-arena device buffer (zero driver calls
     // in-window) + frozen pinned staging + captured H2D node. Deliberately no
@@ -911,7 +942,7 @@ void KernelLauncher::launch_llvm_kernel(Handle handle, LaunchContextBuilder &ctx
       host_arg_buffer_saved = ctx.get_context().arg_buffer;
       ctx.get_context().arg_buffer = device_arg_buffer;
     }
-  } else if (ctx.arg_buffer_size > 0 && capture_arg_fast) {
+  } else if (!r2_body_frozen && ctx.arg_buffer_size > 0 && capture_arg_fast) {
     if (std::getenv("QD_CAPTURE_BACKTRACE") != nullptr) {
       _capbr_dump("fast", offloaded_tasks.empty() ? "<none>" : offloaded_tasks[0].name.c_str(),
                   ctx.arg_buffer_size, launcher_ctx.arg_buffer_dev_ptr, ctx.get_context().arg_buffer);
@@ -919,7 +950,9 @@ void KernelLauncher::launch_llvm_kernel(Handle handle, LaunchContextBuilder &ctx
     device_arg_buffer = static_cast<char *>(launcher_ctx.arg_buffer_dev_ptr);
     host_arg_buffer_saved = ctx.get_context().arg_buffer;
     ctx.get_context().arg_buffer = device_arg_buffer;
-  } else if (ctx.arg_buffer_size > 0) {
+  } else if (!r2_body_frozen && ctx.arg_buffer_size > 0) {
+    // §165e: R2-body SLOW 接管时此臂同样跳过(arg_buffer 保持 host, 无需
+    // pinned staging/upload;捕获窗内其 H2D 亦为条件体拒绝形态)。
     if (pinned_enabled && (use_persistent_scratch || active_stream != nullptr)) {
       if (launcher_ctx.pinned_host_arg_cap < ctx.arg_buffer_size) {
         if (launcher_ctx.pinned_host_arg != nullptr) {
@@ -1020,13 +1053,28 @@ void KernelLauncher::launch_llvm_kernel(Handle handle, LaunchContextBuilder &ctx
   // Adstack-cache invalidation bump - see `bump_writes_for_kernel_llvm` in `program/adstack_size_expr_eval.{h,cpp}`.
   bump_writes_for_kernel_llvm(executor->get_program(), &ctx, offloaded_tasks);
 
+  // §165e 条件体冻结块填充: 此点 arg bytes 已含 set_ndarray_ptrs 写入的最终
+  // device 指针与 bump 后状态, 快照进块并把 kernel param 换成块地址。
+  void *r2_ctx_override = nullptr;
+  if (r2_body_frozen) {
+    const std::size_t ctx_align = 256;
+    const std::size_t ctx_off =
+        (sizeof(RuntimeContext) + ctx_align - 1) / ctx_align * ctx_align;
+    auto *rc = reinterpret_cast<RuntimeContext *>(r2_ctx_block);
+    *rc = ctx.get_context();
+    char *ab = r2_ctx_block + ctx_off;
+    std::memcpy(ab, ctx.get_context().arg_buffer, ctx.arg_buffer_size);
+    rc->arg_buffer = ab;
+    r2_ctx_override = rc;
+  }
+
   if (ctx.has_graph_do_while()) {
     for (const auto &level : ctx.graph_do_while_levels) {
       QD_ASSERT(level.flag_dev_ptr);
     }
     launch_offloaded_tasks_with_do_while(ctx, cuda_module, offloaded_tasks, device_context_ptr);
   } else {
-    launch_offloaded_tasks(ctx, cuda_module, offloaded_tasks, device_context_ptr);
+    launch_offloaded_tasks(ctx, cuda_module, offloaded_tasks, device_context_ptr, r2_ctx_override);
   }
   // Persistent scratch (default-stream path): no per-launch free for the per-handle `arg_buffer` / `runtime_context`
   // or the launcher-global `result_buffer`. All live until launcher destruction; the dtor handles the final

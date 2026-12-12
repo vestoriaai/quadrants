@@ -190,7 +190,7 @@ def _seg_scatter(keys_in: template(), keys_out: template(), values_in: template(
 
 
 def _emit_seg_pass(keys, tmp_keys, values, tmp_values, rank_a, rank_b, scratch, count, num_blocks,
-                   hist_base, hist_len, p, key_dtype, has_values, key_width, log256_max_n, sel):
+                   hist_base, hist_len, p, bit_start, key_dtype, has_values, key_width, log256_max_n, sel):
     """Emit one segmented digit pass at kernel-compile time (histogram -> scan -> scatter).
 
     ``p`` is a Python int; all ping-pong selections are made here in plain Python and the field
@@ -199,8 +199,16 @@ def _emit_seg_pass(keys, tmp_keys, values, tmp_values, rank_a, rank_b, scratch, 
     so its ping-pong parity stays coherent across the key and rank pass families. The histogram
     digit source follows ``sel`` (1 = key, 0 = rank); the histogram/scan region lives above the
     live rank at ``hist_base``.
+
+    §165d fix (2026-12-11): ``bit_start`` is now passed in explicitly. The rank passes previously
+    derived it as ``p * RADIX_BITS`` with the *global* pass index (``p = rank_pass +
+    num_key_passes``), i.e. ``bit_start >= num_key_passes * 8 = end_bit`` for the first rank pass
+    — the run-rank (a value ``< n``, living in the LOW bytes of its u32 slot) shifts right past
+    its 32-bit width, every digit extracts as 0, and the whole rank-pass family collapses to a
+    stable no-op. With ``num_key_passes > 0`` and ``num_segments > 1`` the result was the
+    *globally* key-sorted array instead of the per-segment sort (segments interleaved by key
+    order). Key passes are unaffected; single-segment inputs never see it (ranks are all 0).
     """
-    bit_start = p * RADIX_BITS
     src = keys if (p % 2 == 0) else tmp_keys
     dst = tmp_keys if (p % 2 == 0) else keys
     vsrc = values if (p % 2 == 0) else tmp_values
@@ -295,11 +303,16 @@ def sort_segmented(
         _seg_rank_fixup(scratch, tmp_seg, count)  # -> run-rank in scratch[0:count]
         for p in static(range(num_key_passes)):
             _emit_seg_pass(keys, tmp_keys, values, tmp_values, scratch, tmp_seg, scratch, count, num_blocks,
-                           hist_base, hist_len, p, key_dtype, has_values, key_width, log256_max_n, 1)
+                           hist_base, hist_len, p, p * RADIX_BITS, key_dtype, has_values, key_width,
+                           log256_max_n, 1)
+        # rank passes: ping-pong parity follows the GLOBAL pass index (p + num_key_passes) so the
+        # rank halves keep coherent across the two families, but the digit is taken from the
+        # rank's own LOW bytes — bit_start is rank-relative (p * RADIX_BITS), NOT the global one
+        # (§165d fix, see _emit_seg_pass docstring).
         for p in static(range(log256_max_n)):
             _emit_seg_pass(keys, tmp_keys, values, tmp_values, scratch, tmp_seg, scratch, count, num_blocks,
-                           hist_base, hist_len, p + num_key_passes, key_dtype, has_values, key_width,
-                           log256_max_n, 0)
+                           hist_base, hist_len, p + num_key_passes, p * RADIX_BITS, key_dtype,
+                           has_values, key_width, log256_max_n, 0)
         if static(needs_twiddle):
             if static(total_passes % 2 == 0):
                 _radix_twiddle(keys, count, key_dtype, key_width, False)

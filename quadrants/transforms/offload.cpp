@@ -159,6 +159,65 @@ struct OffloadedRanges {
   Map end_stmts;
 };
 
+// [guard-blockdim-nested §165d, 2026-12-11] The offloader promotes ONLY kernel-top-level
+// RangeForStmts into block-parallel offloaded tasks; everything else (a runtime `if`/`while`
+// at the kernel top level, and its whole subtree) is demoted into a 1x1 serial task. A
+// `qd.loop_config(block_dim=N)` range-for sitting under such runtime control flow therefore
+// loses its block-parallel semantics silently: the loop body runs inside a single-thread task
+// where `block.SharedArray` / `block.sync` / subgroup primitives are unimplementable, which on
+// CUDA produced wrong results (observed as corrupted radix-sort scatter destinations) and, when
+// the corrupted destination index went far enough out of bounds, CUDA_ERROR_ILLEGAL_ADDRESS.
+// This guard turns that silent miscompile into a loud, named compile error. `pushed` is the
+// statement being demoted: it is excluded from the scan so a *top-level* strictly-serialized
+// loop that happens to carry a block_dim keeps its existing (documented) serial behaviour.
+class DemotedBlockDimForFinder : public BasicStmtVisitor {
+ public:
+  using BasicStmtVisitor::visit;
+
+  explicit DemotedBlockDimForFinder(const Stmt *pushed) : pushed_(pushed) {
+    allow_undefined_visitor = true;
+    invoke_default_visitor = true;
+  }
+
+  void visit(RangeForStmt *for_stmt) override {
+    if (found_ == nullptr && (const Stmt *)for_stmt != pushed_ && !for_stmt->strictly_serialized &&
+        for_stmt->block_dim > 0) {
+      found_ = for_stmt;
+      return;
+    }
+    // Keep descending: a matching loop may sit arbitrarily deep (if-in-while, for-in-for...).
+    BasicStmtVisitor::visit(for_stmt);
+  }
+
+  RangeForStmt *result() const {
+    return found_;
+  }
+
+ private:
+  const Stmt *pushed_;
+  RangeForStmt *found_ = nullptr;
+};
+
+// NOTE: `irpass::analysis::gather_statements` cannot be used for this scan — its generic visitor
+// dispatch hands RangeForStmt (and every other container statement) to
+// `BasicStmtVisitor::visit(RangeForStmt)`, which descends into the body WITHOUT letting the
+// search predicate see the loop node itself, so loop nodes are invisible to it.
+static void error_on_demoted_block_dim_for(Stmt *pushed, const Kernel *kernel) {
+  DemotedBlockDimForFinder finder(pushed);
+  pushed->accept(&finder);
+  if (auto *rf = finder.result()) {
+    QD_ERROR(
+        "kernel `{}`: a qd.loop_config(block_dim={}) range-for ({}) is nested under runtime "
+        "control flow (if/while/for) instead of sitting at the kernel top level. Only "
+        "kernel-top-level range-fors become block-parallel offloaded tasks; this loop would be "
+        "silently demoted into a 1-thread serial task where block-tier semantics (SharedArray / "
+        "block.sync / subgroup primitives) are unimplementable - producing wrong results on GPU. "
+        "Hoist the loop to the kernel top level (e.g. pick the loop variant on the host side "
+        "instead of branching inside the kernel).",
+        kernel->name, rf->block_dim, rf->name());
+  }
+}
+
 // Break kernel into multiple parts and emit struct for listgens
 // For GPU backends this pass also determines the grid dim and block dims
 class Offloader {
@@ -330,6 +389,8 @@ class Offloader {
         offloaded->graph_do_while_level_id = st->graph_do_while_level_id;
         root_block->insert(std::move(offloaded));
       } else {
+        // [guard-blockdim-nested §165d] see error_on_demoted_block_dim_for above
+        error_on_demoted_block_dim_for(stmt.get(), kernel);
         push_serial_statement(std::move(stmt));
       }
     }
