@@ -1808,7 +1808,8 @@ void cpu_parallel_range_for(RuntimeContext *context,
                             range_for_xlogue prologue,
                             RangeForBodyFn *body,
                             range_for_xlogue epilogue,
-                            std::size_t tls_size) {
+                            std::size_t tls_size,
+                            int32 allow_inline_arg) {
   RangeTaskContext range_task_context;
   range_task_context.context = context;
   range_task_context.prologue = prologue;
@@ -1857,6 +1858,29 @@ void cpu_parallel_range_for(RuntimeContext *context,
   // matched that shape and silently ran EVERY CPU kernel on one thread
   // (humanoid x4096: 147ms serial vs 44ms pooled; ps: 100% single core).
   // The pool wake barrier (~13us) is amortized by the chunked bodies.
+  // Q1 (launch floor, 2026-12-13): the fallback returns, now SHAPE-AWARE. The
+  // per-worker rewrite hides the user iteration count behind a fixed
+  // [0, cpu_max_num_threads) outer range, which is why every range-based gate
+  // above mis-fired. Codegen now passes allow_inline=0 for rewritten tasks
+  // (their [begin, end) no longer describes the work) and 1 for tasks that
+  // kept their original bounds — i.e. the statically-small loops that
+  // make_cpu_per_worker_range_for now skips (same env knobs, default 650
+  // iterations). A legal pool schedule can always hand every task of a small
+  // launch to one worker, so running them sequentially on the submitting
+  // thread (thread_id=0, same self-contained task body) is an order-only
+  // difference; measured trivial-launch floor 22.8µs pooled vs 0.16µs inline
+  // at 32 threads. QD_AUTO_SERIAL=0 keeps the pool-everything behavior.
+  const int total_iters = (step == 1) ? (end - begin) : (begin - end);
+  const bool q1_allow_inline = allow_inline_arg != 0 && runtime->serial_range_threshold > 0 &&
+                               total_iters >= 0 && total_iters <= runtime->serial_range_threshold;
+  if (q1_allow_inline) {
+    for (int i = 0; i < ntasks; i++) {
+      cpu_parallel_range_for_task(&range_task_context, 0, i);
+      if (context->cpu_assert_failed)
+        break;
+    }
+    return;
+  }
   runtime->parallel_for(runtime->thread_pool, ntasks, num_threads,
                         &range_task_context, cpu_parallel_range_for_task);
 }

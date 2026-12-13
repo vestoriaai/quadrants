@@ -56,6 +56,13 @@ _C1_LANE_STORE_REF = os.environ.get("QD_C1_LANE_STORE_REF", "1") != "0"
 # (~650/cycle in the fused-AD cycle). Hoist to import time; set it before the
 # process starts (pytest -k with env prefix / shell export).
 _QD_LAUNCH_TRACE = os.environ.get("QD_LAUNCH_TRACE") == "1"
+# Q1 (launch floor, 2026-12-13): same import-time treatment as QD_LAUNCH_TRACE
+# above — these two were still read with one os.environ dict lookup EACH per
+# kernel call (cProfile: 2 getenv ≈ 0.05s per 20k trivial launches, the largest
+# hoistable slice of the launch_kernel body). Set them before the process
+# starts, same contract as QD_LAUNCH_TRACE.
+_QD_TRACE_GB = os.environ.get("QD_TRACE_GB") == "1"
+_QD_TRACE_GV = os.environ.get("QD_TRACE_GV") == "1"
 # (2026-12-03, 显式流 AD 正确性专项): PRE/POST 范数插桩泛化门(QD_LAUNCH_TRACE_GV_ALL=1)
 _GV_ALL = os.environ.get("QD_LAUNCH_TRACE_GV_ALL") == "1"
 _GV_IN = False
@@ -891,14 +898,14 @@ class Kernel(FuncBase):
         # QD_TRACE_GB=1 打发射序行(逐调用), QD_TRACE_GV=1 打全 ndarray 参数
         # PRE/POST 范数(数据面+grad 面反向逐核 checksum 用)。QD_LAUNCH_TRACE
         # 保留单一职责 = 导入期禁 C1 fast lane(捕获/trace 协议前置)。
-        if os.environ.get("QD_TRACE_GB") == "1":
+        if _QD_TRACE_GB:
             _adm = str(getattr(self, "autodiff_mode", ""))
             _nm = getattr(self.func, '__name__', '?')
             _gi = [(k, id(arg.grad) if getattr(arg, 'grad', None) is not None else None)
                    for k, arg in zip(range(len(args)), args)
                    if hasattr(arg, 'grad')]
             print(f"  [gb] {'REV' if 'REVERSE' in _adm else 'fwd'} {_nm}#{id(self) % 100000}: {_gi}", flush=True)
-        if os.environ.get("QD_TRACE_GV") == "1" and not _GV_IN:
+        if _QD_TRACE_GV and not _GV_IN:
             _GV_IN = True
             _adm = str(getattr(self, "autodiff_mode", ""))
             _nm = getattr(self.func, '__name__', '?')
@@ -1534,9 +1541,9 @@ class Kernel(FuncBase):
         compiled_kernel_data = self.compiled_kernel_data_by_key.get(key, None)
         # A86 追踪五十: launch 变体追踪(QD_LAUNCH_TRACE=1 时附加)。key 的
         # instance_id 段区分编译特征(needs_grad 等)——排查 REV kernel 命中
-        # grad-less 变体(伴随发射被裁)时用。
-        import os as _os
-        if _os.environ.get("QD_LAUNCH_TRACE") == "1" and 'REVERSE' in str(getattr(self, 'autodiff_mode', '')):
+        # grad-less 变体(伴随发射被裁)时用。Q1: 复用模块级 _QD_LAUNCH_TRACE
+        # 导入期常量(原逐发射 `import os` + os.environ 查表已上提)。
+        if _QD_LAUNCH_TRACE and 'REVERSE' in str(getattr(self, 'autodiff_mode', '')):
             _nm2 = getattr(getattr(self, 'func', None), '__name__', '?')
             print(f"  [key] {_nm2}#{id(self) % 100000} key={key}", flush=True)
         self.launch_observations.found_kernel_in_materialize_cache = compiled_kernel_data is not None

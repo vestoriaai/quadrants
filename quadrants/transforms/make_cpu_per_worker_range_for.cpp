@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include <functional>
 
 #include "quadrants/ir/ir.h"
@@ -11,6 +12,26 @@ namespace quadrants::lang {
 namespace {
 
 using TaskType = OffloadedStmt::TaskType;
+
+// Q1 (launch floor): mirrors the runtime-side inline threshold read in
+// `LLVMRuntime_initialize_thread_pool` (runtime.cpp). Statically-small range-fors
+// skip the per-worker rewrite below so their offloaded range keeps the user's
+// [begin, end); `cpu_parallel_range_for` can then run them inline on the
+// submitting thread instead of paying the pool wake-all barrier. A compile-time
+// threshold of 0 (QD_AUTO_SERIAL=0) restores the rewrite-everything behavior.
+// Only perf differs from the runtime knob's value; inline vs pool is
+// order-only, and the runtime gate re-checks its own threshold per launch.
+int64_t cpu_small_range_inline_threshold() {
+  int64_t threshold = 650;
+  if (const char *env = std::getenv("QD_AUTO_SERIAL")) {
+    if (std::strcmp(env, "0") == 0)
+      threshold = 0;
+  }
+  if (const char *env = std::getenv("QD_AUTO_SERIAL_THRESHOLD")) {
+    threshold = std::atoll(env);
+  }
+  return threshold;
+}
 
 /* This pass groups CPU loop iterations into blocks so the compiler can optimize each block as a serial loop. It creates
  * one block per configured worker. A parallel outer loop runs the blocks, and a serial inner loop executes the original
@@ -68,6 +89,19 @@ class MakeCPUMultithreadedRangeFor : public BasicStmtVisitor {
     // offloaded range to [0, cpu_max_num_threads) with block_dim=1 and nests the user loop as a
     // serial inner loop). codegen_cpu.cpp dispatches these tasks to `cpu_block_parallel_for`.
     if (offloaded->uses_block_tier_ops()) {
+      return;
+    }
+
+    // Q1 (launch floor): statically-small range-fors keep their original bounds.
+    // The rewrite exists to expose per-worker invariant hoisting + vectorizable
+    // inner chunks on large loops; for small totals it only converts the launch
+    // into a [0, cpu_max_num_threads) pool dispatch whose wake-all barrier
+    // (measured 22.6µs at 32 threads, 2026-12-13) dwarfs the loop body. With
+    // original bounds intact, `cpu_parallel_range_for` runs these inline on the
+    // submitting thread (runtime `serial_range_threshold`, same env knobs).
+    if (offloaded->const_begin && offloaded->const_end &&
+        (int64_t(offloaded->end_value) - int64_t(offloaded->begin_value)) <=
+            cpu_small_range_inline_threshold()) {
       return;
     }
 
