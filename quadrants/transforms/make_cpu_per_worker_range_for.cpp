@@ -105,6 +105,31 @@ class MakeCPUMultithreadedRangeFor : public BasicStmtVisitor {
       return;
     }
 
+    // F7 (cuda-bringup) demoted dynamic ends never occur on CPU (the
+    // demotion transform is cuda/vulkan/metal-gated), so a rewritten task's
+    // dynamic end always carries a valid end_offset global-tmp roundtrip.
+    // Guard anyway: for an end_stmt task the global tmp was never allocated,
+    // and both the rewritten body and the wave-2 runtime-side total recovery
+    // below would read garbage. Keeping this shape un-rewritten preserves
+    // today's behavior exactly.
+    if (offloaded->end_stmt != nullptr) {
+      return;
+    }
+
+    // Q1 wave-2 (cut 2, launch floor, 2026-12-14): stamp the rewrite marker
+    // and the PRE-rewrite bound kinds/values BEFORE clobbering them below.
+    // cpu_parallel_range_for uses them to recover the true user iteration
+    // count per launch: constant bounds are carried verbatim, dynamic bounds
+    // keep their begin_offset/end_offset global-tmp roundtrip, so small
+    // dynamic-bound kernels can take the submitting-thread inline fast path
+    // and large ones pool with a desired-thread count capped at the true
+    // nonempty-chunk count instead of always waking every seat.
+    offloaded->cpu_per_worker_rewritten = true;
+    offloaded->user_const_begin = offloaded->const_begin;
+    offloaded->user_const_end = offloaded->const_end;
+    offloaded->user_begin_value = offloaded->begin_value;
+    offloaded->user_end_value = offloaded->end_value;
+
     auto offloaded_body = std::make_unique<Block>();
     auto one = offloaded_body->insert(Stmt::make_typed<ConstStmt>(TypedConstant(PrimitiveType::i32, 1)));
     // The C++ comments below illustrate the generated code. Configuration values are embedded at compile time.

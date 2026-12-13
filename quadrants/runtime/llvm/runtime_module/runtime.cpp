@@ -1809,7 +1809,13 @@ void cpu_parallel_range_for(RuntimeContext *context,
                             RangeForBodyFn *body,
                             range_for_xlogue epilogue,
                             std::size_t tls_size,
-                            int32 allow_inline_arg) {
+                            int32 allow_inline_arg,
+                            int32 per_worker_rewritten,
+                            int32 user_begin_const,
+                            int32 user_end_const,
+                            int64 user_begin_src,
+                            int64 user_end_src,
+                            int32 min_block_dim) {
   RangeTaskContext range_task_context;
   range_task_context.context = context;
   range_task_context.prologue = prologue;
@@ -1861,7 +1867,7 @@ void cpu_parallel_range_for(RuntimeContext *context,
   // Q1 (launch floor, 2026-12-13): the fallback returns, now SHAPE-AWARE. The
   // per-worker rewrite hides the user iteration count behind a fixed
   // [0, cpu_max_num_threads) outer range, which is why every range-based gate
-  // above mis-fired. Codegen now passes allow_inline=0 for rewritten tasks
+  // above mis-fired. Codegen passes allow_inline=0 for rewritten tasks
   // (their [begin, end) no longer describes the work) and 1 for tasks that
   // kept their original bounds — i.e. the statically-small loops that
   // make_cpu_per_worker_range_for now skips (same env knobs, default 650
@@ -1871,8 +1877,46 @@ void cpu_parallel_range_for(RuntimeContext *context,
   // difference; measured trivial-launch floor 22.8µs pooled vs 0.16µs inline
   // at 32 threads. QD_AUTO_SERIAL=0 keeps the pool-everything behavior.
   const int total_iters = (step == 1) ? (end - begin) : (begin - end);
-  const bool q1_allow_inline = allow_inline_arg != 0 && runtime->serial_range_threshold > 0 &&
-                               total_iters >= 0 && total_iters <= runtime->serial_range_threshold;
+  bool q1_allow_inline = allow_inline_arg != 0 && runtime->serial_range_threshold > 0 &&
+                         total_iters >= 0 && total_iters <= runtime->serial_range_threshold;
+  // Q1 wave-2 (cut 2, 2026-12-14): dynamic-bound kernels used to always take
+  // the pool as [0, cpu_max_num_threads) rewritten tasks, paying the wake
+  // barrier (~20µs herd, rod w1 ~100+ launches/step ≈ ~2ms/step) even when
+  // the user range was a handful of iterations. The rewrite now stamps the
+  // pre-rewrite bound kinds/values on the offloaded task, so the true user
+  // total is recoverable HERE at dispatch time: constant bounds arrive
+  // verbatim, dynamic bounds live in the same global-tmp cells the rewritten
+  // body loads (host-readable on CPU arch; written by an earlier task of the
+  // same sequential launch). Two uses:
+  //  * inline gate: user total <= serial_range_threshold -> run the rewritten
+  //    [0, ntasks) chunks sequentially on the submitting thread (order-only
+  //    vs a single worker draining the task queue; chunk math in the body
+  //    self-limits nonempty chunks to ceil(total/min_block_dim)).
+  //  * pool cap: desired = min(num_threads, nonempty chunks) so the pool
+  //    wakes one slave per actual chunk instead of the full seat set.
+  int desired_num_threads = num_threads;
+  if (per_worker_rewritten) {
+    const int64_t user_begin =
+        user_begin_const ? user_begin_src : (int64_t)*(const int32_t *)(runtime->temporaries + user_begin_src);
+    const int64_t user_end =
+        user_end_const ? user_end_src : (int64_t)*(const int32_t *)(runtime->temporaries + user_end_src);
+    const int64_t user_total = (step == 1) ? (user_end - user_begin) : (user_begin - user_end);
+    if (runtime->serial_range_threshold > 0 && user_total >= 0 &&
+        user_total <= runtime->serial_range_threshold) {
+      q1_allow_inline = true;
+    }
+    if (user_total > 0 && min_block_dim > 0) {
+      // Mirror the body's chunk math (get_cpu_per_worker_block_start_index):
+      // block_size = max(ceil(total/num_blocks), min_block_dim), nonempty
+      // blocks = ceil(total/block_size). The cap only bounds concurrency
+      // (invited slaves drain the whole task queue either way), so a
+      // conservative estimate can never lose work.
+      const int64_t num_blocks = (user_total + num_threads - 1) / num_threads;
+      const int64_t block_size = std::max<int64_t>(num_blocks, min_block_dim);
+      const int64_t nonempty_blocks = (user_total + block_size - 1) / block_size;
+      desired_num_threads = (int)std::max<int64_t>(1, std::min<int64_t>(num_threads, nonempty_blocks));
+    }
+  }
   if (q1_allow_inline) {
     for (int i = 0; i < ntasks; i++) {
       cpu_parallel_range_for_task(&range_task_context, 0, i);
@@ -1881,7 +1925,7 @@ void cpu_parallel_range_for(RuntimeContext *context,
     }
     return;
   }
-  runtime->parallel_for(runtime->thread_pool, ntasks, num_threads,
+  runtime->parallel_for(runtime->thread_pool, ntasks, desired_num_threads,
                         &range_task_context, cpu_parallel_range_for_task);
 }
 
