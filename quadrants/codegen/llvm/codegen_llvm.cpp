@@ -3961,6 +3961,18 @@ void TaskCodeGenLLVM::initialize_context() {
     // family so the solver-line wins (JTDAJ −7.4%, TILE4 −8%) come without
     // the contact-semantics cost. Mirrors the A47 domain reasoning.
     if (arch_is_cpu(compile_config.arch)) {
+      // qdfp-cpu (Q8): per-kernel fp_contract override on CPU — the CPU parity
+      // of the 386347b CUDA channel. Explicit @qd.kernel(fp_contract=) wins
+      // over the QD_CPU_FMA_CONTRACT env default: false pins the strict
+      // text-order two-rounding form (no AllowContract on the builder), true
+      // forces contraction even in the collision-excluded family (explicit
+      // user intent). Unset keeps the §12.56 env-gated default untouched, so
+      // default-path codegen (and its cache keys) stay byte-identical.
+      if (kernel != nullptr && kernel->compile_options.fp_contract.has_value()) {
+        if (*kernel->compile_options.fp_contract) {
+          fast_flags.setAllowContract();
+        }
+      } else {
       // §12.56: default ON — min-of-6 interleaved A/B shows the ON side
       // consistently ahead at e2e min (−3.0%) with clear kernel-level wins
       // (JTDAJ −7.4%, tile_cholesky AXPY combo −7.2%) and the full battery
@@ -3978,6 +3990,7 @@ void TaskCodeGenLLVM::initialize_context() {
         }
         if (!collision_domain)
           fast_flags.setAllowContract();
+      }
       }
     }
     builder->setFastMathFlags(fast_flags);
