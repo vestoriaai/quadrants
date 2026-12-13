@@ -1396,6 +1396,21 @@ class OffloadedStmt : public Stmt {
   bool const_end{false};
   int32 begin_value{0};
   int32 end_value{0};
+  // Q1 wave-2 (cut 2, launch floor, 2026-12-14): stamped by
+  // make_cpu_per_worker_range_for when it rewrites a plain CPU range-for into
+  // the per-worker [0, cpu_max_num_threads) outer form. After the rewrite the
+  // offloaded [begin, end) no longer describes the user iteration count, so
+  // the runtime-side inline fast path cannot fire on the rewritten range
+  // alone (the CPU-2 regression). These fields preserve the PRE-rewrite bound
+  // kinds and constant values; dynamic bounds keep their begin_offset /
+  // end_offset global-tmp roundtrip (this pass never clobbers those
+  // offsets), letting codegen hand the runtime the true user iteration count
+  // for its inline/pool-cap decision.
+  bool cpu_per_worker_rewritten{false};
+  bool user_const_begin{false};
+  bool user_const_end{false};
+  int32 user_begin_value{0};
+  int32 user_end_value{0};
   int grid_dim{1};
   int block_dim{1};
   bool reversed{false};
@@ -1500,6 +1515,11 @@ class OffloadedStmt : public Stmt {
                      const_end,
                      begin_value,
                      end_value,
+                     cpu_per_worker_rewritten,
+                     user_const_begin,
+                     user_const_end,
+                     user_begin_value,
+                     user_end_value,
                      grid_dim,
                      block_dim,
                      reversed,

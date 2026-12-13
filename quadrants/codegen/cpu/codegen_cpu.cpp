@@ -70,16 +70,27 @@ class TaskCodeGenCPU : public TaskCodeGenLLVM {
     // (make_cpu_per_worker_range_for) reshapes plain range-fors into an outer
     // [0, cpu_max_num_threads) loop whose [begin, end) no longer describes the
     // user iteration count — inlining those would silently serialize every
-    // kernel (the CPU-2 regression). Detection mirrors the exact shape the
-    // rewrite produces; a user-written loop with coincidentally the same shape
-    // is merely pooled (fall-through = perf-only), never wrong.
-    const bool shape_is_per_worker_rewritten =
-        stmt->const_begin && stmt->begin_value == 0 && stmt->const_end &&
-        stmt->end_value == compile_config.cpu_max_num_threads && stmt->block_dim == 1;
+    // kernel (the CPU-2 regression).
+    // Q1 wave-2 (cut 2): the rewrite now stamps an authoritative
+    // `cpu_per_worker_rewritten` marker plus the pre-rewrite bound kinds and
+    // values, so the runtime can recover the true user iteration count for
+    // rewritten tasks too (constant bounds carried verbatim; dynamic bounds
+    // via the same global-tmp offsets the rewritten body loads). Dynamic
+    // small kernels then inline on the submitting thread and large ones pool
+    // with a desired-thread count capped at the true nonempty-chunk count.
+    const bool per_worker_rewritten = stmt->cpu_per_worker_rewritten;
     call("cpu_parallel_range_for", get_arg(0), tlctx->get_constant(stmt->num_cpu_threads), begin, end,
          tlctx->get_constant(step), tlctx->get_constant(stmt->block_dim), tls_prologue, body, epilogue,
          tlctx->get_constant(stmt->tls_size),
-         tlctx->get_constant(shape_is_per_worker_rewritten ? 0 : 1));
+         tlctx->get_constant(per_worker_rewritten ? 0 : 1),
+         tlctx->get_constant(per_worker_rewritten ? 1 : 0),
+         tlctx->get_constant(stmt->user_const_begin ? 1 : 0),
+         tlctx->get_constant(stmt->user_const_end ? 1 : 0),
+         tlctx->get_constant((int64)(stmt->user_const_begin ? (int64)stmt->user_begin_value
+                                                            : (int64)stmt->begin_offset)),
+         tlctx->get_constant((int64)(stmt->user_const_end ? (int64)stmt->user_end_value
+                                                          : (int64)stmt->end_offset)),
+         tlctx->get_constant(compile_config.cpu_per_worker_min_block_dim));
   }
 
   void create_offload_mesh_for(OffloadedStmt *stmt) override {

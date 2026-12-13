@@ -11,6 +11,7 @@
 #include <condition_variable>
 #include <functional>
 #include <thread>
+#include <vector>
 
 namespace quadrants {
 
@@ -20,7 +21,21 @@ using ParallelFor = void(int n, int num_threads, void *, TaskFn task_fn);
 class ThreadPool {
  public:
   std::vector<std::thread> threads;
-  std::condition_variable slave_cv;
+  // Q1 wave-2 (pool sync herd, 2026-12-14): one condition variable per slave
+  // seat plus a per-seat "blocked in wait" flag (guarded by |mutex|). The
+  // old single shared cv + notify_all() woke every slave on every job - for a
+  // single-task job with desired=32 the round trip measured 20.95us, almost
+  // all of it 31 useless wakeups that bounce the pool mutex and re-sleep.
+  // run() now wakes exactly the invited seats (thread_id < desired, itself
+  // capped at the task count) and only the ones actually blocked; slaves
+  // between jobs re-check the predicate under the mutex on cv entry, so a
+  // notify is only ever an optimization, never the delivery mechanism.
+  std::vector<std::condition_variable> slave_cvs;
+  std::vector<char> slave_waiting;
+  // Scratch for run()'s waiter snapshot before the post-unlock notify loop.
+  // Only run() touches it; the pool is synchronous (one master at a time), so
+  // reuse never races.
+  std::vector<int> notify_scratch_;
   std::condition_variable master_cv;
   std::mutex mutex;
   std::atomic<int> task_head;

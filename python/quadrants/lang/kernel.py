@@ -505,13 +505,19 @@ class Kernel(FuncBase):
         # in the parallel ``_c1_lane_refs`` dict (same keys, kept in lockstep)
         # so the entry tuple's historical 6-slot layout is unchanged for
         # downstream consumers that unpack it (mujoqo plan.py).
-        # QD_LAUNCH_FAST=1 enables. (2026-12-03, §76 追踪十四: 默认翻 OFF —
+        # QD_LAUNCH_FAST=1 enables. (2026-12-03, §76 追踪十四: 曾默认翻 OFF —
         # C1 stale-args 命中致 from_numpy H2D 写静默失效(12 行复现器, .so
         # 单变量 A/B 铁证: QD_LAUNCH_FAST=0 即恢复 1.0)。stale 机制 = 新 .so
-        # arg 语义 × C1 缓存宿主指针的交互; 修复前 opt-in。收益 §55.2 已判定
-        # 边缘化(eager ~3.8µs/op)。)
+        # arg 语义 × C1 缓存宿主指针的交互。
+        # 2026-12-14 Q1W2 重启用: ①§76 的设备写失效在当前 master 不再复现
+        # (CPU+CUDA id 复用/重填风暴复现器各 40 轮零失败, d0ce69e 实测);
+        # ②命中路径补同步弱引用存活校验(下方 __call__), 关闭"死对象条目在
+        # 回调落地前被 id 复用命中"的理论窗口 — 回调失效是异步兜底, ref()
+        # 查询是同步裁决; ③rod w1 A/B: lane ON 2427/2376 vs OFF 2417/2339
+        # steps/s — mujoqo plan.py 的 C2 快照车道在 C1 开启时自退(只读消费
+        # 方守卫), rod 实测不吃亏。QD_LAUNCH_FAST=0 仍可整体关闭。)
         self._c1_lane: dict | None = (
-            {} if os.environ.get("QD_LAUNCH_FAST", "0") != "0" else None
+            {} if os.environ.get("QD_LAUNCH_FAST", "1") != "0" else None
         )
         self._c1_lane_refs: dict | None = (
             {} if os.environ.get("QD_LAUNCH_FAST", "1") != "0" else None
@@ -537,10 +543,10 @@ class Kernel(FuncBase):
         # runtime memory (Bus error, A58 regression package). The slow path is
         # the semantic authority: drop the whole lane and let it repopulate.
         self._c1_lane = (
-            {} if os.environ.get("QD_LAUNCH_FAST", "0") != "0" else None
+            {} if os.environ.get("QD_LAUNCH_FAST", "1") != "0" else None
         )
         self._c1_lane_refs = (
-            {} if os.environ.get("QD_LAUNCH_FAST", "0") != "0" else None
+            {} if os.environ.get("QD_LAUNCH_FAST", "1") != "0" else None
         )
         self._c1_lane_grads = {}
         lcbc = getattr(self, "launch_context_buffer_cache", None)
@@ -1389,6 +1395,19 @@ class Kernel(FuncBase):
                 if entry_prog is not impl.get_runtime().prog:
                     self._c1_lane_pop_key(key_ids)
                     entry = None
+            if entry is not None and self._c1_lane_refs is not None:
+                # §76 stale-args 加固(Q1W2, 2026-12-14): 死回调驱逐是异步兜底
+                # (对象销毁→回调可能晚于新对象复用同一 id 落地), 同步 ref()
+                # 存活校验是裁决方: 任何键位 ndarray 已死 ⇒ 缓存 ctx 绑定的是
+                # 已释放缓冲, 立即弃条目走全路径。id 在存活对象间唯一, 故
+                # "全部 ref 存活" ⇔ "当前参数就是当初绑定的对象"。
+                refs_row = self._c1_lane_refs.get(key_ids)
+                if refs_row is not None:
+                    for _ref in refs_row:
+                        if _ref() is None:
+                            self._c1_lane_pop_key(key_ids)
+                            entry = None
+                            break
             # grad 新鲜度 = 全局代数比较(上方 entry[6] 检查, O(1)); 
             #Ndarray._set_grad 唯一 bump 点(场创建), 稳态周期零成本。
             if entry is not None:
