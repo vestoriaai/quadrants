@@ -339,8 +339,16 @@ def kernel(
             intrinsic selection) are untouched and keep following
             ``fast_math``. ``True`` = force fusion on (identical to the
             default-under-fast-math behavior; explicit opt-in form).
-            **CUDA-only**: accepted and silently ignored on cpu/metal/amdgpu
-            (CPU contraction is env-gated via ``QD_CPU_FMA_CONTRACT``).
+            CUDA: pins ``AllowFPOpFusion::Strict``/``Fast`` at PTX emission.
+            CPU (qdfp-cpu): ``False`` suppresses the builder AllowContract
+            flag (the ``QD_CPU_FMA_CONTRACT`` default-on) and pins
+            ``AllowFPOpFusion::Strict`` on the module-optimization
+            TargetMachine; ``True`` forces contraction regardless of the env.
+            Boundary: the CPU ISel TargetMachine is session-wide (one ORC JTMB
+            per process), so kernel-level strictness on CPU covers the IR
+            flags + module-optimization pipeline; process-wide strictness
+            (including ISel) is ``QD_CPU_FMA_CONTRACT=0``. metal/amdgpu:
+            accepted and silently ignored.
             Compile-time static: both variants coexist in the compile caches
             under distinct keys (module flag + PTX/offline cache keys).
 

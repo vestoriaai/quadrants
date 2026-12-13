@@ -46,8 +46,12 @@ struct KernelCompileOptions {
   // reassoc/nsz/intrinsic selection keep following fast_math) - the text-order
   // two-rounding form, deterministic across read-path contexts. Carried on the
   // module as the `qd.fp_contract` module flag and folded into the PTX cache
-  // key. CPU/metal/amdgpu: accepted and ignored (CPU contraction stays under
-  // the QD_CPU_FMA_CONTRACT env).
+  // key. CPU (qdfp-cpu, Q8): honored — false suppresses the builder
+  // AllowContract flag (QD_CPU_FMA_CONTRACT §12.54/§12.56 default ON) and pins
+  // AllowFPOpFusion::Strict at the CPU TargetMachine; true forces contraction
+  // regardless of the env. Explicit per-kernel override wins over the env;
+  // unset keeps default codegen byte-identical. metal/amdgpu: accepted and
+  // ignored.
   std::optional<bool> fp_contract;
 
   bool any_set() const {

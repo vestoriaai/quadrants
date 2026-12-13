@@ -342,6 +342,14 @@ void KernelCodeGenCPU::optimize_module(llvm::Module *module) {
     options.NoInfsFPMath = 0;
     options.NoNaNsFPMath = 0;
   }
+  // qdfp-cpu (Q8): per-kernel fp_contract=false pins backend fusion off for
+  // this kernel's module (AllowFPOpFusion::Strict), mirroring the 386347b CUDA
+  // PTX-emission semantics; belt-and-braces alongside the builder-level
+  // AllowContract suppression in TaskCodeGenLLVM::initialize_context. true /
+  // unset keep the config-derived setting above (default path untouched).
+  if (kernel != nullptr && kernel->compile_options.fp_contract.has_value() && !*kernel->compile_options.fp_contract) {
+    options.AllowFPOpFusion = llvm::FPOpFusion::Strict;
+  }
   options.NoZerosInBSS = false;
   options.GuaranteedTailCallOpt = false;
 

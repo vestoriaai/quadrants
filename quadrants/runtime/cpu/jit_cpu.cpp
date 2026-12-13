@@ -71,6 +71,21 @@ std::pair<JITTargetMachineBuilder, llvm::DataLayout> get_host_target_info() {
   if (!expected_jtmb)
     QD_ERROR("LLVM TargetMachineBuilder has failed.");
   auto jtmb = *expected_jtmb;
+  // qdfp-cpu (Q8): QD_CPU_FMA_CONTRACT=0 must reach the FINAL instruction
+  // selection, not just the IR builder flags. The session TargetMachine is
+  // process-wide (one ORC JTMB per JITSessionCPU), so this is the only knob
+  // that can suppress backend-level contraction (observed: with the flag off
+  // in the IR the x86 ISel still emitted vfmadd for an unflagged fmul+fadd —
+  // dump via print_kernel_asm). Strict here makes the env produce true
+  // end-to-end two-rounding CPU numerics (per-kernel fp_contract=false from
+  // kernel.h ⑤ cannot vary this session-wide TM; it pins the IR-level
+  // contract + optimize_module's TM, see codegen_cpu.cpp).
+  if (const char *fma_env = std::getenv("QD_CPU_FMA_CONTRACT");
+      fma_env != nullptr && fma_env[0] == '0') {
+    llvm::TargetOptions options = jtmb.getOptions();
+    options.AllowFPOpFusion = llvm::FPOpFusion::Strict;
+    jtmb.setOptions(options);
+  }
   auto expected_data_layout = jtmb.getDefaultDataLayoutForTarget();
   if (!expected_data_layout) {
     QD_ERROR("LLVM TargetMachineBuilder has failed when getting data layout.");
