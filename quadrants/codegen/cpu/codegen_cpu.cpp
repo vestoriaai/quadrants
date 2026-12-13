@@ -65,9 +65,21 @@ class TaskCodeGenCPU : public TaskCodeGenLLVM {
 
     auto [begin, end] = get_range_for_bounds(stmt);
 
+    // Q1 (launch floor): allow the runtime's small-range inline fast path only
+    // for tasks that kept their original user bounds. The per-worker rewrite
+    // (make_cpu_per_worker_range_for) reshapes plain range-fors into an outer
+    // [0, cpu_max_num_threads) loop whose [begin, end) no longer describes the
+    // user iteration count — inlining those would silently serialize every
+    // kernel (the CPU-2 regression). Detection mirrors the exact shape the
+    // rewrite produces; a user-written loop with coincidentally the same shape
+    // is merely pooled (fall-through = perf-only), never wrong.
+    const bool shape_is_per_worker_rewritten =
+        stmt->const_begin && stmt->begin_value == 0 && stmt->const_end &&
+        stmt->end_value == compile_config.cpu_max_num_threads && stmt->block_dim == 1;
     call("cpu_parallel_range_for", get_arg(0), tlctx->get_constant(stmt->num_cpu_threads), begin, end,
          tlctx->get_constant(step), tlctx->get_constant(stmt->block_dim), tls_prologue, body, epilogue,
-         tlctx->get_constant(stmt->tls_size));
+         tlctx->get_constant(stmt->tls_size),
+         tlctx->get_constant(shape_is_per_worker_rewritten ? 0 : 1));
   }
 
   void create_offload_mesh_for(OffloadedStmt *stmt) override {
