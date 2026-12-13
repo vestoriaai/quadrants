@@ -796,3 +796,38 @@ def test_offline_cache_key_distinguishes_graph_parallel_regions(curr_arch):
 
     qd.reset()
     assert added_files() == expected_num_cache_files(2)
+
+
+# §166b 回归 (qdcache 元数据 Version 自噬): Version 是 uint16[3], 本仓版本方案
+# QD_VERSION_MAJOR=49127359 > uint16 上限 — 写侧 data.version[i]=宏 隐式截断
+# (实际存 49127359 & 0xFFFF=40895), 读侧 load_metadata_with_checking 用 ver[i]
+# (uint16 整升为 int) != 宏整值 比较 → 恒 kVersionNotMatched. 后果链 (compile_eff
+# campaign run1/strace 实证): (a) 上一轮 dump 的 .qdc 在新 Program 永不命中 →
+# 每进程全量重编译 (robostudio K=12 管线冷启动 ~109s/进程); (b) exit 清理按
+# CleanOldVersion 把刚写盘的 qdb/.qdc 全删 (strace 同进程先写后删); (c) PtxCache
+# ctor 元数据恒空 → 盘上数千 .ptx 永不 serve, LLVM PTX emit 每进程重跑 ~18.5s.
+# 修复 (offline_cache.h 读侧截断对齐) 后: 重 init 后内核必须从盘上 .qdc 命中
+# (fe_ll_cache_observations.cache_hit — 新 Program 内存缓存为空, hit 只能源于盘层),
+# 编译产物与首轮同源 (同一 artifact), 文件数不增. 修复前本测试在 cache_hit 断言处
+# 失败 (每轮全量重编译).
+@pytest.mark.parametrize("curr_arch", supported_archs_offline_cache)
+def test_offline_cache_disk_hit_after_reinit(curr_arch):
+    test_utils.mkdir_p(tmp_offline_cache_file_path())
+    try:
+        qd.init(arch=curr_arch, enable_fallback=False, **current_thread_ext_options())
+        res1 = kernel0()
+        assert res1 == 1
+        # qd.init 重入 = reset + 重建 Program: reset 侧 dump 把 qdb+.qdc 落盘
+        qd.init(arch=curr_arch, enable_fallback=False, **current_thread_ext_options())
+        assert cache_files_cnt() == expected_num_cache_files(1)
+        res2 = kernel0()
+        assert res2 == 1
+        assert kernel0._primal.fe_ll_cache_observations.cache_hit, (
+            "offline cache should hit from disk after re-init "
+            "(pre-166b-fix: metadata Version uint16 truncation always mismatched "
+            "-> every re-init recompiles and the exit cleaner wipes fresh .qdc)"
+        )
+        assert cache_files_cnt() == expected_num_cache_files(1)
+    finally:
+        qd.reset()
+        shutil.rmtree(tmp_offline_cache_file_path())

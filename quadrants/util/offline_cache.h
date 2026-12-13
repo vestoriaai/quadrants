@@ -76,7 +76,19 @@ inline LoadMetadataError load_metadata_with_checking(MetadataType &result, const
   if (!read_from_binary(ver, bytes.data(), bytes.size(), false)) {
     return LoadMetadataError::kCorrupted;
   }
-  if (ver[0] != QD_VERSION_MAJOR || ver[1] != QD_VERSION_MINOR || ver[2] != QD_VERSION_PATCH) {
+  // qdcache 版本自噬修复 (§166b): Version 是 uint16[3], 本仓版本方案
+  // QD_VERSION_MAJOR=49127359 > uint16 上限 — 写侧 data.version[i]=宏 隐式截断
+  // (实际存 49127359 & 0xFFFF), 读侧 ver[i](uint16 整升) != 宏整值 恒成立 →
+  // load_metadata_with_checking 恒 kVersionNotMatched. 后果链 (run1 实测):
+  // (a) KernelCompilationManager 的 .qdc 盘层永不命中, 且每次 exit 的
+  //     clean_offline_cache 按 CleanOldVersion 把刚 dump 的 qdb/.qdc 全删
+  //     (strace 同进程先写后删实证) → 每进程全量重编译 (~90-109s 冷启动);
+  // (b) PtxCache ctor 元数据恒空 → 盘上数千 .ptx 永不 serve, LLVM PTX emit
+  //     每进程重跑 (~18.5s). 修复 = 读侧比较同样截断到 Version 元素宽度,
+  //     写读两侧对齐; 只修复编译产物的缓存获取路径, 编译语义零变化.
+  using VerElem = std::remove_all_extents_t<VerType>;
+  if (ver[0] != (VerElem)QD_VERSION_MAJOR || ver[1] != (VerElem)QD_VERSION_MINOR ||
+      ver[2] != (VerElem)QD_VERSION_PATCH) {
     QD_DEBUG("The offline cache metadata file {} is old (version={}.{}.{})", filepath, ver[0], ver[1], ver[2]);
     return LoadMetadataError::kVersionNotMatched;
   }
