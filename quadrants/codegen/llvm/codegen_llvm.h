@@ -175,26 +175,18 @@ class TaskCodeGenLLVM : public IRVisitor, public LLVMModuleBuilder {
 
   std::unordered_map<Function *, llvm::Function *> func_map;
 
-  // CPU-3 (mujoqo §12.2): per-arg-slot alias scopes, TWO per ndarray arg —
-  // {data, desc} — because the descriptor (base ptr + shape words in the args
-  // buffer) and the array payload are distinct allocations.  Cross-arg
-  // accesses are no-alias, and so is an arg's own desc↔data pair: LICM can
-  // then hoist the in-loop base/shape loads out of solver inner loops and the
-  // vectorizer may overlap J/h traffic (the AXPY chains were stuck in scalar
-  // code purely for want of this disjointness).  Same-slot data↔data keeps
-  // may-alias (in-place patterns stay sound).  Scopes are keyed per callable
-  // so a @qd.real_func callee's arg indices never borrow the caller's region
-  // identities.
-  // §161c: CUDA consumes the SAME machinery with the conservative subset —
-  // payload accesses declare no-alias against desc scopes only (structurally
-  // sound: the staged args buffer and ndarray payloads are distinct
-  // allocations, and no kernel writes the desc region), while desc loads get
-  // an alias.scope tag so the (payload store × desc reload) pairs resolve;
-  // payload↔payload stays may-alias, so in-place / aliased-array kernels are
-  // unaffected on CUDA.  CPU keeps the original full-set semantics.
+  // CPU-3 (mujoqo §12.2): per-arg-slot alias scopes (CPU only), TWO per
+  // ndarray arg — {data, desc} — because the descriptor (base ptr + shape
+  // words in the args buffer) and the array payload are distinct allocations.
+  // Cross-arg accesses are no-alias, and so is an arg's own desc↔data pair:
+  // LICM can then hoist the in-loop base/shape loads out of solver inner
+  // loops and the vectorizer may overlap J/h traffic (the AXPY chains were
+  // stuck in scalar code purely for want of this disjointness).  Same-slot
+  // data↔data keeps may-alias (in-place patterns stay sound).  Scopes are
+  // keyed per callable so a @qd.real_func callee's arg indices never borrow
+  // the caller's region identities.
   llvm::MDNode *args_alias_domain_ = nullptr;
   std::unordered_map<const Callable *, std::vector<llvm::MDNode *>> callable_arg_scopes_;
-  std::unordered_map<const Callable *, std::vector<llvm::MDNode *>> callable_desc_scopes_;
   std::map<std::pair<const Callable *, int>, std::pair<llvm::MDNode *, llvm::MDNode *>> arg_alias_scope_;
   std::unordered_map<llvm::Value *, std::pair<const Callable *, int>> arg_slot_of_base_;
 
@@ -234,12 +226,6 @@ class TaskCodeGenLLVM : public IRVisitor, public LLVMModuleBuilder {
 
   // CPU-3: attach !alias.scope/{own} + !noalias/{other scopes of callable}.
   void set_arg_alias_md(llvm::Instruction *acc, llvm::MDNode *own, const Callable *callable);
-
-  // §161c: CUDA-safe subset — attach !alias.scope/{own} +
-  // !noalias/{desc scopes of callable} (payload↔payload stays may-alias).
-  // is_desc_load: desc loads carry the alias.scope tag only.
-  void set_arg_alias_md_cuda(llvm::Instruction *acc, llvm::MDNode *own, const Callable *callable,
-                             bool is_desc_load);
 
   // CPU-3: walk ptr through GEPs/casts to a recorded arg base and scope-tag
   // the access; no-op when the access is not arg-backed.

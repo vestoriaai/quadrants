@@ -843,53 +843,10 @@ void KernelLauncher::launch_llvm_kernel(Handle handle, LaunchContextBuilder &ctx
   // (非 async, 不进图; 构建期立即执行一次)+ shadow 刷新 + kernel 节点直读
   // scratch。同步上传即已执行(非延迟节点)→ shadow 刷新与 R-DEF-3 纪律一致。
   bool r2_body_frozen = false;
-  bool r2_device_block = false;
   char *r2_ctx_block = nullptr;
-  char *r2_device_args = nullptr;
   if (ctx.arg_buffer_size > 0 && capture_guard && Program::step_while_body_capture()) {
-    // Q3 (feat/q3-portable-staging) 条件体冻结块可移植性泛化 — QD_CTX_STAGING:
-    // §165e 冻结块是 HostMemoryPool 分配(plain mmap 匿名页, 非 cuMemHostAlloc
-    // true-pinned), kernel 回放期直读该 host 地址的可行性 = 设备能否一致访问
-    // pageable host 内存(CU_DEVICE_ATTRIBUTE_PAGEABLE_MEMORY_ACCESS, attr88;
-    // HMM 直接走 host 页表, attr100=0 的机器经 legacy fault-migrate — 本机
-    // sm86/595.99.02 = attr88=1/attr100=0 生产实证可直读)。attr88=0 的机器
-    // (Turing 无 HMM / Windows / pre-535 Linux 驱动)kernel 直读 = 下一同步点
-    // CUDA_ERROR_ILLEGAL_ADDRESS — 换设备接入前的可移植性缺口。
-    //   auto   (默认): attr88 运行时探测(CUDAContext ctor 查询一次缓存 —
-    //          "首次捕获探测 + 缓存判定"; 破坏性试探核不可行: illegal-address
-    //          是 context 粒度 sticky 错误, 探测即污染上下文), attr88=0 ⇒
-    //          device 块路径 + 一次性 stderr 提示。
-    //   pinned 强制 host 块(§165e 现行路径, 本机默认行为逐字节不变)。
-    //   device 强制 capture-arena device 块(严格统一内存机器 / 排查用)。
-    static const int qd_ctx_staging_mode = [] {
-      const char *v = std::getenv("QD_CTX_STAGING");
-      if (v == nullptr || v[0] == '\0') {
-        return 0;  // auto
-      }
-      if (std::strcmp(v, "pinned") == 0) {
-        return 1;
-      }
-      if (std::strcmp(v, "device") == 0) {
-        return 2;
-      }
-      return 0;  // unknown value ⇒ auto
-    }();
-    if (qd_ctx_staging_mode == 2) {
-      r2_device_block = true;
-    } else if (qd_ctx_staging_mode == 1) {
-      r2_device_block = false;
-    } else {
-      r2_device_block = !CUDAContext::get_instance().supports_pageable_memory_access();
-      static std::atomic<bool> r2_auto_logged{false};
-      if (r2_device_block && !r2_auto_logged.exchange(true)) {
-        std::fprintf(stderr,
-                     "[qd-ctx-staging] PAGEABLE_MEMORY_ACCESS=0: conditional-body freeze "
-                     "stages frozen ctx blocks via capture-arena device buffers "
-                     "(QD_CTX_STAGING=auto; force with pinned/device)\n");
-      }
-    }
     // §165e 条件体发射统一冻结(FAST/SLOW 一并): 为本发射分配 graph 生命周期
-    // 块 [RuntimeContext][arg bytes](256 对齐), 填充在下方链之后
+    // pinned host 块 [RuntimeContext][arg bytes](256 对齐), 填充在下方链之后
     // (arg bytes 需含 set_ndarray_ptrs 的最终 device 指针), kernel 发射参数
     // 换成块地址(host_ctx_override)。
     // 依据(§165e 实录链): kernelParams = {&builder.RuntimeContext} 经
@@ -903,8 +860,8 @@ void KernelLauncher::launch_llvm_kernel(Handle handle, LaunchContextBuilder &ctx
     // compute-sanitizer/gdb 实录)。
     // 统一冻结后: 回放读捕获期字节快照 — ARG-STABILITY 契约(D6 sig 守卫
     // 同源: 标量零动态 + ndarray 指针跨步稳定)下与 eager 逐位同; 同核
-    // multi-launch 不同参数各持私有块, 互不覆写。host 块依赖 attr88=1 直读
-    // (PAGEABLE_MEMORY_ACCESS=1 实测 attr100=0 走 fault-migrate 亦可),
+    // multi-launch 不同参数各持私有块, 互不覆写。pinned host 内存内核可
+    // 直读(PAGEABLE_MEMORY_ACCESS=1 实测 attr100=0 走 fault-migrate 亦可),
     // 无需任何 device 侧节点(条件体拒绝 H2D memcpy 节点, d53a7db 实录
     // error 1)。a02d516 的 device arena 冻结 + ctx.arg_buffer swap 在此
     // 发射形态对 kernel 不可见(param 是 host 结构体地址), 且 swap 使本
@@ -916,51 +873,15 @@ void KernelLauncher::launch_llvm_kernel(Handle handle, LaunchContextBuilder &ctx
     const std::size_t ctx_align = 256;
     const std::size_t ctx_off =
         (sizeof(RuntimeContext) + ctx_align - 1) / ctx_align * ctx_align;
-    if (r2_device_block) {
-      // Q3 device 块路径(attr88=0 机器的默认)。关键 ABI 事实(gdb 实录,
-      // 2026-12-13): cuLaunchKernel 在**宿主侧**对 kernelParams[0] 指向的
-      // 参数字节做 memcpy(byval RuntimeContext 参数 = NVPTX param-space
-      // 整块拷贝) — kernelParams[0] 指向 device 内存 = 宿主读 device →
-      // SIGSEGV(首轮实现实录)。因此冻结 host 镜像必须保留为 param 锚点
-      // (驱动宿主侧读它, 与 pinned 路径同构); 泛化点只在 arg_buffer 字段:
-      // 重定向到 capture-arena device arg 字节(F4 同款形态: ctor 期预增长
-      // cuMemAlloc, 图外分配零图节点, 地址跨回放稳定, 生命周期 = 设备),
-      // 经**一次同步 H2D**(构建期立即执行, 不进图 — 条件体拒绝 H2D memcpy
-      // 节点 d53a7db 实录; RELAXED 窗内 legacy 流同步上传为 D6-R2 先例形态)
-      // 上传冻结字节。回放内核从 param-space(设备侧)读结构体 → arg_buffer
-      // (device) 读参数 — 零 host 解引用, attr88=0 机器可移植。
-      char *raw = static_cast<char *>(
-          CUDADriver::get_instance().capture_arena_alloc(ctx.arg_buffer_size + ctx_align));
-      if (raw == nullptr) {
-        Program::step_capture_poison(
-            fmt::format("while-body frozen DEVICE arg block short (arena need={})",
-                        ctx.arg_buffer_size));
-      } else {
-        uintptr_t base = reinterpret_cast<uintptr_t>(raw);
-        base = (base + ctx_align - 1) & ~static_cast<uintptr_t>(ctx_align - 1);
-        r2_device_args = reinterpret_cast<char *>(base);
-        r2_ctx_block = static_cast<char *>(
-            HostMemoryPool::get_instance().allocate(ctx_off + ctx.arg_buffer_size, ctx_align));
-        if (r2_ctx_block == nullptr) {
-          Program::step_capture_poison(
-              fmt::format("while-body frozen DEVICE ctx image short (need={}+{})",
-                          ctx_off, ctx.arg_buffer_size));
-        } else {
-          Program::capture_register_private_pinned(r2_ctx_block, ctx_off + ctx.arg_buffer_size);
-          r2_body_frozen = true;
-        }
-      }
+    r2_ctx_block = static_cast<char *>(
+        HostMemoryPool::get_instance().allocate(ctx_off + ctx.arg_buffer_size, ctx_align));
+    if (r2_ctx_block == nullptr) {
+      Program::step_capture_poison(
+          fmt::format("while-body frozen ctx block short (need={}+{})",
+                      ctx_off, ctx.arg_buffer_size));
     } else {
-      r2_ctx_block = static_cast<char *>(
-          HostMemoryPool::get_instance().allocate(ctx_off + ctx.arg_buffer_size, ctx_align));
-      if (r2_ctx_block == nullptr) {
-        Program::step_capture_poison(
-            fmt::format("while-body frozen ctx block short (need={}+{})",
-                        ctx_off, ctx.arg_buffer_size));
-      } else {
-        Program::capture_register_private_pinned(r2_ctx_block, ctx_off + ctx.arg_buffer_size);
-        r2_body_frozen = true;
-      }
+      Program::capture_register_private_pinned(r2_ctx_block, ctx_off + ctx.arg_buffer_size);
+      r2_body_frozen = true;
     }
   }
   char *private_pinned = nullptr;
@@ -1139,35 +1060,12 @@ void KernelLauncher::launch_llvm_kernel(Handle handle, LaunchContextBuilder &ctx
     const std::size_t ctx_align = 256;
     const std::size_t ctx_off =
         (sizeof(RuntimeContext) + ctx_align - 1) / ctx_align * ctx_align;
-    if (r2_device_block) {
-      // Q3 device 块: 冻结 host 镜像组装(param 锚点, 驱动宿主侧读)+
-      // arg_buffer 字段重定向 device arg 字节 + arg bytes 一次同步 H2D
-      // (构建期执行, 非图节点; 冻结后无任何写入者)。回放: 内核 param-space
-      // 结构体 → arg_buffer(device)→ device arg 字节 — 零 host 解引用。
-      auto *rc = reinterpret_cast<RuntimeContext *>(r2_ctx_block);
-      *rc = ctx.get_context();
-      char *ab = r2_ctx_block + ctx_off;
-      std::memcpy(ab, ctx.get_context().arg_buffer, ctx.arg_buffer_size);
-      rc->arg_buffer = r2_device_args;
-      CUDADriver::get_instance().memcpy_host_to_device(
-          r2_device_args, ab, ctx.arg_buffer_size);
-      r2_ctx_override = rc;
-    } else {
-      auto *rc = reinterpret_cast<RuntimeContext *>(r2_ctx_block);
-      *rc = ctx.get_context();
-      char *ab = r2_ctx_block + ctx_off;
-      std::memcpy(ab, ctx.get_context().arg_buffer, ctx.arg_buffer_size);
-      rc->arg_buffer = ab;
-      r2_ctx_override = rc;
-    }
-    if (r2_ctx_override != nullptr) {
-      static const int argstage_dbg2 = std::getenv("QD_ARGSTAGE_DEBUG") != nullptr ? 1 : 0;
-      if (argstage_dbg2 && !offloaded_tasks.empty()) {
-        std::fprintf(stderr, "[argstage] task=%s size=%zu r2-blk=%s\n",
-                     offloaded_tasks[0].name.c_str(), (std::size_t)ctx.arg_buffer_size,
-                     r2_device_block ? "device" : "host");
-      }
-    }
+    auto *rc = reinterpret_cast<RuntimeContext *>(r2_ctx_block);
+    *rc = ctx.get_context();
+    char *ab = r2_ctx_block + ctx_off;
+    std::memcpy(ab, ctx.get_context().arg_buffer, ctx.arg_buffer_size);
+    rc->arg_buffer = ab;
+    r2_ctx_override = rc;
   }
 
   if (ctx.has_graph_do_while()) {

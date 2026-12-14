@@ -489,12 +489,7 @@ TaskCodeGenLLVM::TaskCodeGenLLVM(int id,
   // get_arg_scope_pair as ArgLoadStmts are visited.  NB: `module` is already
   // moved out to the JIT by the time later visits run — always take the
   // context from tlctx, never from the module member.
-  // §161c: CUDA joins with the conservative subset (see header comment): the
-  // rows-family kernels reload base/shape words from the staged args buffer
-  // inside their per-row loops purely because the payload stores made every
-  // desc load unhoistable — the same structural disjointness the CPU path
-  // already exploits.
-  if (arch_is_cpu(compile_config.arch) || compile_config.arch == Arch::cuda) {
+  if (arch_is_cpu(compile_config.arch)) {
     llvm::MDBuilder mdb(*tlctx.get_this_thread_context());
     args_alias_domain_ = mdb.createAliasScopeDomain("qd_args_domain");
   }
@@ -1517,20 +1512,10 @@ void TaskCodeGenLLVM::visit(ArgLoadStmt *stmt) {
   // CPU-3: scope-tag the slot load itself (LICM can then hoist it out of
   // inner loops even when the loop stores to another arg array), and record
   // pointer bases so element accesses can find their slot's scope.
-  // §161c: CUDA joins with the conservative subset — desc loads get an
-  // alias.scope tag only (the payload side carries the noalias half).
-  const bool arg_alias_cpu = arch_is_cpu(compile_config.arch);
-  const bool arg_alias_cuda =
-      !arg_alias_cpu && compile_config.arch == Arch::cuda &&
-      dynamic_cast<const Function *>(current_callable) == nullptr;
-  if (arg_alias_cpu || arg_alias_cuda) {
+  if (arch_is_cpu(compile_config.arch)) {
     const int idx = stmt->arg_id[0];
     if (auto *li = llvm::dyn_cast<llvm::LoadInst>(val)) {
-      if (arg_alias_cpu)
-        set_arg_alias_md(li, get_arg_scope_pair(current_callable, idx).second, current_callable);
-      else
-        set_arg_alias_md_cuda(li, get_arg_scope_pair(current_callable, idx).second,
-                              current_callable, /*is_desc_load=*/true);
+      set_arg_alias_md(li, get_arg_scope_pair(current_callable, idx).second, current_callable);
       if (li->getType()->isPointerTy())
         arg_slot_of_base_[li] = {current_callable, idx};
     }
@@ -2256,19 +2241,12 @@ void TaskCodeGenLLVM::visit(ExternalPtrStmt *stmt) {
   int slot = -1;
   if (auto *al = stmt->base_ptr->cast<ArgLoadStmt>(); al != nullptr && !al->arg_id.empty())
     slot = al->arg_id[0];
-  const bool ep_arg_alias_cpu = arch_is_cpu(compile_config.arch);
-  const bool ep_arg_alias_cuda =
-      !ep_arg_alias_cpu && compile_config.arch == Arch::cuda &&
-      dynamic_cast<const Function *>(current_callable) == nullptr;
-  if ((ep_arg_alias_cpu || ep_arg_alias_cuda) && slot >= 0) {
-    if (auto *bl = llvm::dyn_cast<llvm::LoadInst>(ptr_val)) {
-      if (ep_arg_alias_cpu)
+  if (arch_is_cpu(compile_config.arch)) {
+    if (slot >= 0)
+      if (auto *bl = llvm::dyn_cast<llvm::LoadInst>(ptr_val)) {
         set_arg_alias_md(bl, get_arg_scope_pair(current_callable, slot).second, current_callable);
-      else
-        set_arg_alias_md_cuda(bl, get_arg_scope_pair(current_callable, slot).second,
-                              current_callable, /*is_desc_load=*/true);
-      arg_slot_of_base_[bl] = {current_callable, slot};
-    }
+        arg_slot_of_base_[bl] = {current_callable, slot};
+      }
   }
   ptr_val = maybe_tag_amdgpu_global_ptr(ptr_val);
   unsigned ptr_val_as = ptr_val->getType()->getPointerAddressSpace();
@@ -2301,14 +2279,10 @@ void TaskCodeGenLLVM::visit(ExternalPtrStmt *stmt) {
     raw_arg = builder->CreateLoad(tlctx->get_data_type(PrimitiveType::i32), raw_arg);
     // CPU-3: these shape loads are emitted inline (one set per element
     // access!) — scope-tag them (descriptor region) so LICM hoists them out
-    // of loops that store to this arg's array.  §161c: CUDA subset joins.
+    // of loops that store to this arg's array.
     if (arch_is_cpu(compile_config.arch))
       if (auto *sl = llvm::dyn_cast<llvm::LoadInst>(raw_arg))
         set_arg_alias_md(sl, get_arg_scope_pair(current_callable, slot).second, current_callable);
-    if (ep_arg_alias_cuda && slot >= 0)
-      if (auto *sl = llvm::dyn_cast<llvm::LoadInst>(raw_arg))
-        set_arg_alias_md_cuda(sl, get_arg_scope_pair(current_callable, slot).second,
-                              current_callable, /*is_desc_load=*/true);
     sizes[i] = raw_arg;
   }
 
@@ -2374,16 +2348,10 @@ void TaskCodeGenLLVM::visit(ExternalTensorShapeAlongAxisStmt *stmt) {
   auto *val = get_struct_arg(extended_arg_id, /*create_load=*/true);
   // CPU-3: shape words live in the descriptor region — scope-tag them so
   // LICM can hoist them out of loops whose bodies store to this arg's array.
-  // §161c: CUDA subset joins.
   if (arch_is_cpu(compile_config.arch))
     if (auto *li = llvm::dyn_cast<llvm::LoadInst>(val))
       set_arg_alias_md(li, get_arg_scope_pair(current_callable, stmt->arg_id[0]).second,
                        current_callable);
-  if (compile_config.arch == Arch::cuda &&
-      dynamic_cast<const Function *>(current_callable) == nullptr)
-    if (auto *li = llvm::dyn_cast<llvm::LoadInst>(val))
-      set_arg_alias_md_cuda(li, get_arg_scope_pair(current_callable, stmt->arg_id[0]).second,
-                            current_callable, /*is_desc_load=*/true);
   llvm_val[stmt] = val;
 }
 
@@ -2394,19 +2362,10 @@ void TaskCodeGenLLVM::visit(ExternalTensorBasePtrStmt *stmt) {
   auto *val = get_struct_arg(arg_id, /*create_load=*/true);
   // CPU-3: ndarray base pointers come through HERE (not ArgLoadStmt, whose
   // loads are the scalar slots) — scope-tag the base load and record it so
-  // element accesses can find their slot's scope.  §161c: CUDA subset joins.
-  const bool etb_arg_alias_cpu = arch_is_cpu(compile_config.arch);
-  const bool etb_arg_alias_cuda =
-      !etb_arg_alias_cpu && compile_config.arch == Arch::cuda &&
-      dynamic_cast<const Function *>(current_callable) == nullptr;
-  if (etb_arg_alias_cpu || etb_arg_alias_cuda) {
+  // element accesses can find their slot's scope.
+  if (arch_is_cpu(compile_config.arch)) {
     if (auto *li = llvm::dyn_cast<llvm::LoadInst>(val)) {
-      if (etb_arg_alias_cpu)
-        set_arg_alias_md(li, get_arg_scope_pair(current_callable, stmt->arg_id[0]).second,
-                         current_callable);
-      else
-        set_arg_alias_md_cuda(li, get_arg_scope_pair(current_callable, stmt->arg_id[0]).second,
-                              current_callable, /*is_desc_load=*/true);
+      set_arg_alias_md(li, get_arg_scope_pair(current_callable, stmt->arg_id[0]).second, current_callable);
       arg_slot_of_base_[li] = {current_callable, stmt->arg_id[0]};
     }
   }
@@ -4368,7 +4327,6 @@ TaskCodeGenLLVM::get_arg_scope_pair(const Callable *callable, int idx) {
   auto res = arg_alias_scope_.emplace(key, std::make_pair(data, desc));
   callable_arg_scopes_[callable].push_back(data);
   callable_arg_scopes_[callable].push_back(desc);
-  callable_desc_scopes_[callable].push_back(desc);
   return res.first->second;
 }
 void TaskCodeGenLLVM::set_arg_alias_md(llvm::Instruction *acc, llvm::MDNode *own,
@@ -4382,41 +4340,15 @@ void TaskCodeGenLLVM::set_arg_alias_md(llvm::Instruction *acc, llvm::MDNode *own
   acc->setMetadata(llvm::LLVMContext::MD_noalias, llvm::MDNode::get(acc->getContext(), others));
 }
 
-void TaskCodeGenLLVM::set_arg_alias_md_cuda(llvm::Instruction *acc, llvm::MDNode *own,
-                                            const Callable *callable, bool is_desc_load) {
-  // §161c CUDA-safe subset of set_arg_alias_md.  Desc loads carry only an
-  // alias.scope tag; payload accesses declare no-alias against every desc
-  // scope of the callable (desc region = staged args buffer, structurally
-  // distinct from ndarray payloads and never written by the kernel), so LICM
-  // / GVN can hoist the in-loop desc reloads.  Payload↔payload stays
-  // may-alias, so in-place / aliased-array patterns stay sound on CUDA.
-  acc->setMetadata(llvm::LLVMContext::MD_alias_scope,
-                   llvm::MDNode::get(acc->getContext(), {own}));
-  if (is_desc_load)
-    return;
-  auto &descs = callable_desc_scopes_[callable];
-  if (descs.empty())
-    return;
-  llvm::SmallVector<llvm::Metadata *, 8> desc_md(descs.begin(), descs.end());
-  acc->setMetadata(llvm::LLVMContext::MD_noalias,
-                   llvm::MDNode::get(acc->getContext(), desc_md));
-}
-
 void TaskCodeGenLLVM::attach_arg_alias_metadata(llvm::Instruction *acc, llvm::Value *ptr) {
-  const bool is_cpu = arch_is_cpu(compile_config.arch);
-  if (!is_cpu && compile_config.arch != Arch::cuda)
+  if (!arch_is_cpu(compile_config.arch))
     return;
   llvm::Value *v = ptr->stripPointerCasts();
   while (auto *gep = llvm::dyn_cast<llvm::GetElementPtrInst>(v))
     v = gep->getPointerOperand()->stripPointerCasts();
-  if (auto it = arg_slot_of_base_.find(v); it != arg_slot_of_base_.end()) {
-    auto *callable = it->second.first;
-    auto *own = get_arg_scope_pair(callable, it->second.second).first;
-    if (is_cpu)
-      set_arg_alias_md(acc, own, callable);
-    else
-      set_arg_alias_md_cuda(acc, own, callable, /*is_desc_load=*/false);
-  }
+  if (auto it = arg_slot_of_base_.find(v); it != arg_slot_of_base_.end())
+    set_arg_alias_md(acc, get_arg_scope_pair(it->second.first, it->second.second).first,
+                     it->second.first);
 }
 
 void TaskCodeGenLLVM::set_args_ptr(Callable *callable, llvm::Value *context, llvm::Value *ptr) {
