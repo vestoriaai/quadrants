@@ -14,6 +14,8 @@
 #include "quadrants/program/program.h"
 #if QD_WITH_CUDA
 #include "quadrants/rhi/cuda/cuda_device.h"
+#include "quadrants/rhi/cuda/cuda_context.h"
+#include "quadrants/rhi/cuda/cuda_driver.h"
 #endif  // QD_WITH_CUDA
 #if QD_WITH_AMDGPU
 #include "quadrants/rhi/amdgpu/amdgpu_device.h"
@@ -406,6 +408,57 @@ nb::capsule field_to_dlpack(Program *program, SNode *snode, int element_ndim, in
     }
   };
   return nb::steal<nb::capsule>(PyCapsule_New(mt, "dltensor", +capsule_deleter));
+}
+
+// T3-P8(2026-12-23): 见 dlpack_funcs.h 注记。物理连续 buffer 直拷, 引擎当前流
+// (capture 窗内 = 捕获流 → 图 memcpy 节点)。
+void ndarray_memcpy_d2d(Program *program, Ndarray *dst, Ndarray *src) {
+  if (dst == nullptr || src == nullptr) {
+    throw std::runtime_error("ndarray_memcpy_d2d: null ndarray");
+  }
+  const std::size_t bytes = dst->get_nelement() * dst->get_element_size();
+  if (src->get_nelement() * src->get_element_size() != bytes) {
+    throw std::runtime_error("ndarray_memcpy_d2d: size mismatch");
+  }
+  if (bytes == 0) {
+    return;
+  }
+  // T3-P8: layout/dtype 守卫 — memcpy = 线性字节映像, 只在两侧布局/元素类型
+  // 完全一致时与逐元素拷贝等价(同 layout 的置换双侧抵消; 异 layout 时字节
+  // 映像不同, 必须走 kernel 逐元素)。孪生创建不带源 layout → 该守卫常态触发
+  // 于 Vector/Matrix 族, 由 python 侧逐对降级消化。
+  if (dst->layout != src->layout) {
+    throw std::runtime_error("ndarray_memcpy_d2d: layout mismatch");
+  }
+  if (dst->get_element_data_type() != src->get_element_data_type()) {
+    throw std::runtime_error("ndarray_memcpy_d2d: dtype mismatch");
+  }
+  const Arch arch = program->compile_config().arch;
+  DeviceAllocation da_d = dst->get_device_allocation();
+  DeviceAllocation da_s = src->get_device_allocation();
+  void *pd = nullptr;
+  void *ps = nullptr;
+  std::tie(pd, std::ignore) = get_raw_ptr(arch, program, da_d);
+  std::tie(ps, std::ignore) = get_raw_ptr(arch, program, da_s);
+  if (pd == nullptr || ps == nullptr) {
+    throw std::runtime_error("ndarray_memcpy_d2d: raw ptr unavailable");
+  }
+#if QD_WITH_CUDA
+  if (arch_is_cuda(arch)) {
+    // T3-P8 流纪律(R1 修正, 2026-12-24): 与 kernel 发射完全同解析 —
+    // resolve_context_stream(窗内=捕获流→图 memcpy 节点, 窗外=program 当前流),
+    // 即 kernel_launcher.cpp 主发射路径同款。绝对不可用 legacy nullptr:
+    // 引擎全部流按 CU_STREAM_NON_BLOCKING 创建(cuda_context.h:194 /
+    // program_stream.cpp), legacy 流对 NON_BLOCKING 流零同步语义,
+    // memcpy 与在飞 kernel 竞态 → 确定性位级红(scalar-only 判别同红,
+    // 伪装成"kernel 发射语义论")。cuMemcpyDtoD 同步档只建立 host 同步、
+    // 不建立对该流的序, 故"同步判别红=竞态死"的判卷逻辑不成立(已翻案)。
+    CUDADriver::get_instance().memcpy_device_to_device_async(
+        pd, ps, bytes, CUDAContext::get_instance().get_stream());
+    return;
+  }
+#endif
+  throw std::runtime_error("ndarray_memcpy_d2d: unsupported arch");
 }
 
 nb::capsule ndarray_to_dlpack(Program *program,

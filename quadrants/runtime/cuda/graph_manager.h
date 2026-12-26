@@ -68,6 +68,10 @@ struct CachedGraph {
   // CUgraphExec handle (typed as void* since driver API is loaded dynamically).
   // This is the instantiated, launchable form of the captured CUDA graph.
   void *graph_exec{nullptr};
+  // M197 T3(rev-graph capture, 2026-12-23): 源 CUgraph 保留(不再 instantiate
+  // 后即毁) — 捕获窗内的 launch 需以 cuGraphAddChildGraphNode 嵌入当前捕获图
+  // (API 收源图而非 exec), 源图内容由节点克隆(inc.h 注记), 生命周期 = 缓存条目。
+  void *source_graph{nullptr};
   char *persistent_device_arg_buffer{nullptr};
   char *persistent_device_result_buffer{nullptr};
   RuntimeContext persistent_ctx{};
@@ -159,10 +163,15 @@ class GraphManager {
     return num_checkpoints_on_last_call_;
   }
   // cp_id of the checkpoint that fired its `yield_on` flag on the most recent successful graph launch, or `-1` if no
-  // checkpoint yielded. Read back from the device's `yield_signal` scalar at the end of `launch_cached_graph` (a host
-  // sync precedes the copy so the value is valid). Returns `-1` when the most recent launch wasn't a graph launch or
-  // the kernel had no `yield_on` checkpoints.
+  // checkpoint yielded. M197 T3(2026-12-23): LAZY readback — launch_cached_graph no longer syncs/copies per launch
+  // (the per-launch stream_synchronize serialized the fwd graph-launch burst, ~1.4ms/launch at nw=4096 with the
+  // device idling between steps); the sync + DtoH happen here on the first consumer read, with on_last_call semantics
+  // preserved (an intervening launch overwrites the pending flag and the signal buffer exactly as the eager readback
+  // did). Returns `-1` when the most recent launch wasn't a graph launch or the kernel had no `yield_on` checkpoints.
   int last_yield_cp_id_on_last_call() const {
+    if (pending_yield_readback_) {
+      consume_pending_yield_readback();
+    }
     return last_yield_cp_id_on_last_call_;
   }
   // Load the first bundled fatbin whose SASS matches the running GPU. The generated `*_fatbin.h` tables ship one fatbin
@@ -175,6 +184,8 @@ class GraphManager {
 
  private:
   bool launch_cached_graph(CachedGraph &cached, LaunchContextBuilder &ctx, bool use_graph_do_while);
+  // M197 T3: lazy yield-signal readback (sync + DtoH) for the most recent graph launch; defined in graph_manager.cpp.
+  void consume_pending_yield_readback() const;
   void resolve_ctx_ndarray_ptrs(LaunchContextBuilder &ctx,
                                 const std::vector<std::pair<int, Callable::Parameter>> &parameters,
                                 LlvmRuntimeExecutor *executor);
@@ -248,8 +259,12 @@ class GraphManager {
   std::size_t num_checkpoints_on_last_call_{0};
   // -1 means "no checkpoint yielded on the most recent graph launch" (or the most recent call didn't take the graph
   // path). Slice 1d uses this for test-side introspection; slice 2 will route it through `GraphStatus` on the Python
-  // API.
-  int last_yield_cp_id_on_last_call_{-1};
+  // API. M197 T3: the device readback is LAZY — `pending_yield_readback_` marks a launch whose yield signal hasn't
+  // been read yet; the getter performs the sync + DtoH on first access (mutable members keep the API const).
+  mutable int last_yield_cp_id_on_last_call_{-1};
+  mutable bool pending_yield_readback_{false};
+  mutable void *last_yield_signal_dev_ptr_{nullptr};
+  mutable void *last_yield_readback_stream_{nullptr};
   std::size_t total_builds_{0};
 
   // JIT-compiled condition kernel for graph_do_while conditional nodes

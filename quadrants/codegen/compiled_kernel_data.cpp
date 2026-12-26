@@ -104,7 +104,7 @@ CompiledKernelData::Err CompiledKernelData::load(std::istream &is) {
     if (err = translate_err(file.load(is)); err != Err::kNoError) {
       return err;
     }
-    return load_impl(file);
+    return load_impl(file, /*with_module=*/true);
   } catch (std::bad_alloc &) {
     return Err::kOutOfMemory;
   }
@@ -124,7 +124,7 @@ CompiledKernelData::Err CompiledKernelData::dump(std::ostream &os) const {
 }
 
 // static functions
-std::unique_ptr<CompiledKernelData> CompiledKernelData::load(std::istream &is, Err *p_err) {
+std::unique_ptr<CompiledKernelData> CompiledKernelData::load(std::istream &is, Err *p_err, bool with_module) {
   Err err = Err::kNoError;
   CompiledKernelDataFile file;
   std::unique_ptr<CompiledKernelData> result{nullptr};
@@ -135,7 +135,7 @@ std::unique_ptr<CompiledKernelData> CompiledKernelData::load(std::istream &is, E
     }
     if (err == Err::kNoError) {
       QD_ASSERT(result);
-      err = result->load_impl(file);
+      err = result->load_impl(file, with_module);
     }
     if (err != Err::kNoError) {
       result = nullptr;

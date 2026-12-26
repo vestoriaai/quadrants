@@ -513,6 +513,7 @@ void export_lang(nb::module_ &m) {
       .def("get_snode_root", &Program::get_snode_root, nb::rv_policy::reference)
       .def("load_fast_cache", &Program::load_fast_cache, nb::rv_policy::reference)
       .def("dump_cache_data_to_disk", &Program::dump_cache_data_to_disk)
+      .def("run_need_finalizing", &Program::run_need_finalizing)
       .def(
           "create_kernel",
           [](Program *program, const std::function<void(Kernel *)> &body, const std::string &name,
@@ -583,6 +584,10 @@ void export_lang(nb::module_ &m) {
       .def("launch_kernel", &Program::launch_kernel)
       .def("capture_begin", static_cast<void (Program::*)()>(&Program::capture_begin))
       .def("capture_begin", static_cast<void (Program::*)(uint64)>(&Program::capture_begin), nb::arg("stream_handle"))
+      .def("capture_poisoned", [](Program &) { return Program::capture_poisoned(); })
+      .def("instantiate_graph_external", [](Program &, uintptr_t graph, unsigned long long flags) -> uintptr_t {
+        return reinterpret_cast<uintptr_t>(Program::instantiate_graph_external(reinterpret_cast<void *>(graph), flags));
+      }, nb::arg("graph"), nb::arg("flags") = 0)
       .def("set_default_cuda_stream", [](Program *p, uint64 h) { p->set_default_cuda_stream(h); })
       .def("reset_current_cuda_stream", [](Program *p) { p->reset_current_cuda_stream(); })
       .def("capture_active", &Program::capture_active)
@@ -594,6 +599,11 @@ void export_lang(nb::module_ &m) {
              return reinterpret_cast<uint64>(
                  quadrants::lang::CUDAContext::get_instance().get_stream());
            })
+      // T3-P8(2026-12-23): ndarray 物理连续 memcpy D2D — 引擎当前流
+      // (capture 窗内 = 捕获流 → 图 memcpy 节点), dlpack 同款 raw-ptr 解析。
+      .def("memcpy_ndarray_d2d", [](Program *p, Ndarray *dst, Ndarray *src) {
+        quadrants::lang::ndarray_memcpy_d2d(p, dst, src);
+      }, nb::arg("dst"), nb::arg("src"))
       .def("capture_end", &Program::capture_end)
       // CPU-10 补充 27: whole-step graph capture (segment capture + replay).
       // step_capture_begin/end bracket a recorded launch segment; end
@@ -632,6 +642,29 @@ void export_lang(nb::module_ &m) {
            },
            nb::arg("cond_array_dev"), nb::arg("max_iterations"))
       .def("step_while_capture_end", &Program::step_while_capture_end)
+      // feat/capture-if (wp.capture_if aligned): device conditional-branch
+      // node inside an active step_capture window. insert pauses the host
+      // capture and returns (ok, body_true, body_false) body-graph handles
+      // (0 = branch absent; -1 + poisoned window on failure). The python
+      // layer captures each branch (body_capture_begin / callable /
+      // body_capture_end) then resumes with capture_if_resume — see
+      // python/quadrants/lang/capture_if.py and
+      // docs/capture_if_development_spec.md.
+      .def("capture_if_insert",
+           [](Program *self, intptr_t cond_array_dev, bool has_true, bool has_false) {
+             int64 body_true = -1;
+             int64 body_false = -1;
+             const bool ok = self->capture_if_insert(cond_array_dev, has_true, has_false, &body_true,
+                                                     &body_false);
+             return std::make_tuple(ok, body_true, body_false);
+           },
+           nb::arg("cond_array_dev"), nb::arg("has_true"), nb::arg("has_false"))
+      .def("capture_if_body_capture_begin", &Program::capture_if_body_capture_begin,
+           nb::arg("body_graph"))
+      .def("capture_if_body_capture_end", &Program::capture_if_body_capture_end,
+           nb::arg("body_graph"))
+      .def("capture_if_resume", &Program::capture_if_resume)
+      .def("capture_if_kernels_loaded", &Program::capture_if_kernels_loaded)
       .def("step_graph_is_while", &Program::step_graph_is_while, nb::arg("handle"))
       .def("step_graph_while_dbg_read", &Program::step_graph_while_dbg_read, nb::arg("handle"))
       .def(
@@ -1254,6 +1287,17 @@ void export_lang(nb::module_ &m) {
       return CUDAContext::get_instance().get_clock_rate_khz();
 #else
       QD_NOT_IMPLEMENTED
+#endif
+    } else if (key == "supports_step_capture") {
+      // §173 真值单源: step-capture 机制编译存在性 — 与 Program::step_capture_begin
+      // 的 C++ 判定同谓词(QD_WITH_CUDA)。python capability 表消费此键, 消灭
+      // python 硬表 True 与 C++ 判定的双份漂移(ledger :6121 立项)。arch 判别
+      // 留在 capabilities_for_arch 的引擎唯一分发点; 未来 amdgpu HIP 捕获落地
+      // 时此处扩展为编译真值联合, python 侧自动跟随。
+#if defined(QD_WITH_CUDA)
+      return 1;
+#else
+      return 0;
 #endif
     } else {
       QD_ERROR("Key {} not supported in query_int64", key);

@@ -2,6 +2,7 @@
 
 #include <iostream>
 #include <cstdio>
+#include <cstdlib>
 #include <utility>
 #include "program.h"
 
@@ -453,6 +454,10 @@ void Program::dump_cache_data_to_disk() {
   program_impl_->dump_cache_data_to_disk();
 }
 
+void Program::run_need_finalizing() {
+  program_impl_->run_need_finalizing();
+}
+
 // CPU-10 补充 28: graph-lifetime private pinned stagings (frozen arg bytes
 // re-read by the replayed memcpy nodes). Declared before first use (finalize).
 namespace {
@@ -694,6 +699,12 @@ void Program::step_capture_poison(const std::string &reason) {
   }
 }
 
+bool Program::capture_poisoned() {
+  return g_step_capture_poisoned.load(std::memory_order_relaxed);
+}
+
+
+
 namespace {
 // cuStreamBeginCaptureToGraph 的 CUgraphEdgeData(CUDA 13 头布局: 3 x u8 + 5
 // 保留字节)。零初始化 = CU_GRAPH_DEPENDENCY_TYPE_DEFAULT = 两节点标准全
@@ -714,6 +725,9 @@ bool Program::step_capture_begin() {
   }
   // 新窗口不含 nested WHILE(除非本窗口内再次走 step_while_nested_end)
   step_while_nested_captured_ = false;
+  // feat/capture-if: 新窗口无悬挂的 IF 分支账目(防御: 前一窗口异常退出遗留)
+  capture_if_pending_ = {};
+  step_capture_resume_seed_ = nullptr;
   if (program_capture_depth() > 0) {
     step_capture_poison("nested step_capture_begin");
     return false;
@@ -749,6 +763,50 @@ bool Program::step_capture_begin() {
 #endif
 }
 
+// M194 (2026-12-22): unified instantiate front-end. QD_GRAPH_INSTANTIATE_FLAGS
+// (integer/hex) switches every graph instantiate to cuGraphInstantiateWithParams
+// — escape hatch for the driver-595 capture-window instantiate segfault
+// (M194 pair-hunt: overflow-rev + camlight kern-rev in one graph segfaults the
+// default cuGraphInstantiate walk on 595.99.02; CUDA 13 flags: 2 = UPLOAD,
+// 4 = DEVICE_LAUNCH — either dodges the default-path walk). The upload stream
+// is the CURRENT context stream so the materialization is stream-ordered
+// against the first graph launch (no sync escape). Unset keeps the classic
+// 5-arg form bit-for-bit.
+struct GraphInstantiateParams {
+  unsigned long long flags;
+  void *upload_stream;
+  void *err_node_out;
+  int result_out;
+};
+
+static uint32_t graph_instantiate_any(void **exec, void *graph) {
+  static const unsigned long long flags = [] {
+    const char *v = std::getenv("QD_GRAPH_INSTANTIATE_FLAGS");
+    if (v == nullptr || v[0] == '\0') {
+      return 0ULL;
+    }
+    return strtoull(v, nullptr, 0);
+  }();
+  auto &driver = CUDADriver::get_instance();
+  if (flags != 0) {
+    GraphInstantiateParams params{};
+    params.flags = flags;
+    params.upload_stream = CUDAContext::get_instance().get_stream();
+    return driver.graph_instantiate_with_params.call(exec, graph, &params);
+  }
+  return driver.graph_instantiate.call(exec, graph, nullptr, nullptr, 0);
+}
+
+void *Program::instantiate_graph_external(void *graph, unsigned long long flags) {
+  CUDAContext::get_instance().make_current();
+  // 旗标经 graph_instantiate_any 的一次性静态读, 无法按调用传 — 环境变量
+  // 在进程首次实例化前设置即可(与 fwd 图同旋钮同值)。
+  (void)flags;
+  void *exec = nullptr;
+  graph_instantiate_any(&exec, graph);
+  return exec;
+}
+
 int64 Program::step_capture_end() {
 #ifdef QD_WITH_CUDA
   QD_ASSERT(step_capture_stream_ != nullptr);
@@ -756,6 +814,16 @@ int64 Program::step_capture_end() {
   // §102 层1: nested-while(整步单图)窗口由本调用关闭 → 物化后引擎侧发射一次
   // 完成该步(消费后即复位; 任何失败路径同样不保留, 避免污染后续普通窗口)。
   const bool whole_window = std::exchange(step_while_nested_captured_, false);
+  // feat/capture-if: insert 后未 resume = 调用方违约(体捕获缺失) — 不物化。
+  // WHILE 体会话期不析构主图(= WHILE 体图, 归 while 分支/abort 回链)。
+  if (capture_if_pending_.active) {
+    step_capture_poison("step_capture_end: capture_if pending (resume skipped)");
+    if (!step_while_pending_.active && capture_if_pending_.main_graph != nullptr) {
+      CUDADriver::get_instance().graph_destroy(capture_if_pending_.main_graph);
+    }
+    capture_if_pending_ = {};
+  }
+  step_capture_resume_seed_ = nullptr;
   void *graph = nullptr;
   auto err = CUDADriver::get_instance().stream_end_capture.call(step_capture_stream_, &graph);
   // Restore stream state before any failure return: the post-window eager
@@ -773,10 +841,22 @@ int64 Program::step_capture_end() {
     return -1;
   }
   void *exec = nullptr;
-  CUDADriver::get_instance().graph_instantiate(&exec, graph, nullptr, nullptr, 0);
+  graph_instantiate_any(&exec, graph);
   CUDADriver::get_instance().graph_destroy(graph);
   if (exec == nullptr) {
     return -1;
+  }
+  // T3-P4(2026-12-23): 捕获实例化的 exec 在本机驱动(r580+3090)未经物化 =
+  // 执行期逐节点 host 处理(8 张 fwd 图 ≈ 8.3ms/cycle 藏进读回 sync; traced
+  // 下 CUPTI 强制提前处理而观测迁移 — 守恒式假象)。cuGraphUpload = 官方
+  // 预上传原语, 触发设备派发路径(mode-5 clone+SetParams 触碰同效实证:
+  // rev exec launch+sync 11.1ms 单执行, 发射 0.01ms)。失败 = 现状回退。
+  {
+    auto up = CUDADriver::get_instance().graph_upload.call(exec, CUDAContext::get_instance().get_stream());
+    if (up != 0) {
+      QD_WARN("cuGraphUpload failed: {} (回退执行期处理)",
+              CUDADriver::get_instance().graph_upload.get_error_message(up));
+    }
   }
   step_graph_execs_.push_back(exec);
   step_graph_defs_.push_back(nullptr);
@@ -799,6 +879,15 @@ int64 Program::step_capture_end_retained() {
   CUDAContext::get_instance().make_current();
   // retained 关闭路径不属于 nested-whole 流程; 清除防跨窗口误发射
   step_while_nested_captured_ = false;
+  // feat/capture-if: insert 后未 resume = 调用方违约 — 不物化(同 step_capture_end)
+  if (capture_if_pending_.active) {
+    step_capture_poison("step_capture_end_retained: capture_if pending (resume skipped)");
+    if (!step_while_pending_.active && capture_if_pending_.main_graph != nullptr) {
+      CUDADriver::get_instance().graph_destroy(capture_if_pending_.main_graph);
+    }
+    capture_if_pending_ = {};
+  }
+  step_capture_resume_seed_ = nullptr;
   void *graph = nullptr;
   auto err = CUDADriver::get_instance().stream_end_capture.call(step_capture_stream_, &graph);
   // Restore stream state before any failure return: the post-window eager
@@ -816,7 +905,7 @@ int64 Program::step_capture_end_retained() {
     return -1;
   }
   void *exec = nullptr;
-  CUDADriver::get_instance().graph_instantiate(&exec, graph, nullptr, nullptr, 0);
+  graph_instantiate_any(&exec, graph);
   if (exec == nullptr) {
     CUDADriver::get_instance().graph_destroy(graph);
     return -1;
@@ -836,6 +925,31 @@ void Program::step_capture_abort() {
 #ifdef QD_WITH_CUDA
   // 窗口作废: 若曾计划 nested-whole 自动发射, 一并取消(调用方全步 eager 重跑)
   step_while_nested_captured_ = false;
+  // feat/capture-if: 独立窗会话(insert 未嵌在 WHILE 体内)的暂停态主图(物化
+  // 未执行)须显式析构 — abort 的通用 EndCapture 只覆盖"打开的捕获"(体捕期
+  // 返回体图并 discard, 暂停期失败=null), 主图两种情形下都不在其手。体图为
+  // 主图条件节点子体, 随主图回收。WHILE 体会话期(pending.main_graph = WHILE
+  // 体图)不析构 — 图链归下方 step_while 分支回收, 只清账目。
+  if (capture_if_pending_.active && !step_while_pending_.active) {
+    if (program_capture_depth() > 0 && step_capture_stream_ != nullptr) {
+      void *discard = nullptr;
+      CUDAContext::get_instance().make_current();
+      if (CUDADriver::get_instance().stream_end_capture.call(step_capture_stream_, &discard) ==
+              CUDA_SUCCESS &&
+          discard != nullptr) {
+        CUDADriver::get_instance().graph_destroy(discard);
+      }
+    }
+    if (capture_if_pending_.main_graph != nullptr) {
+      CUDAContext::get_instance().make_current();
+      CUDADriver::get_instance().graph_destroy(capture_if_pending_.main_graph);
+    }
+    capture_if_pending_ = {};
+  }
+  if (capture_if_pending_.active) {
+    capture_if_pending_ = {};
+  }
+  step_capture_resume_seed_ = nullptr;
   if (step_while_pending_.active) {
     // D6-R2: 异常路径(except → abort)丢弃 body 捕获 + 暂停中的 G_main, 释放
     // R2 资源; 其后通用 abort 逻辑关闭窗口簿记。
@@ -1176,7 +1290,7 @@ int64 Program::step_while_capture_end() {
     return static_cast<int64>(-1);
   }
   void *exec = nullptr;
-  uint32_t inst_err = driver.graph_instantiate.call(&exec, p.main_graph, nullptr, nullptr, 0);
+  uint32_t inst_err = graph_instantiate_any(&exec, p.main_graph);
   if (inst_err != CUDA_SUCCESS || exec == nullptr) {
     QD_WARN("step_while_capture_end: instantiate failed (CUDA error {})", inst_err);
     release();
@@ -1394,6 +1508,9 @@ bool Program::step_while_nested_begin() {
                                          step_while_nested_.iters_dev,
                                          step_while_nested_.dbg_dev,
                                          n_cond};
+  // 恢复种子账目: 体捕期若无 capture_if, nested_end 恒以 WHILE 节点为种子;
+  // capture_if_insert 会升级它(见 capture_if_development_spec.md §4.1)。
+  step_capture_resume_seed_ = n_cond;
   QD_TRACE("step_while_nested_begin: WHILE node embedded (body capture active)");
   return true;
 #else
@@ -1455,8 +1572,12 @@ void Program::step_while_nested_end() {
   // (cuStreamBeginCaptureToGraph 的 dependencies 只描述捕获期首个节点的上游;
   // 不传 = post 段成为无上游 root, 回放期与整个 solver 环并发 — §102 层2
   // 结构性竞态)。零初始化 edge data = 标准全序列化 + 内存可见性。
+  // feat/capture-if: 种子经 step_capture_resume_seed_ 账目 — capture_if 嵌在
+  // WHILE 体内时种子升级为其最后一个 IF 节点(传递性支配 body 前沿), 无
+  // capture_if 时恒 = cond_node(nested_begin 成功路径置位)。
   GraphEdgeData resume_edge{};  // zero = CU_GRAPH_DEPENDENCY_TYPE_DEFAULT, full serialization
-  const void *resume_deps[1] = {step_while_pending_.cond_node};
+  const void *resume_deps[1] = {step_capture_resume_seed_ != nullptr ? step_capture_resume_seed_
+                                                                     : step_while_pending_.cond_node};
   if (driver.stream_begin_capture_to_graph.call(step_capture_stream_, step_while_pending_.main_graph,
                                                 resume_deps, &resume_edge, 1,
                                                 CU_STREAM_CAPTURE_MODE_RELAXED) != CUDA_SUCCESS) {
@@ -1477,6 +1598,295 @@ void Program::step_while_nested_end() {
   step_while_pending_ = {};
   step_while_nested_ = StepWhileNested{};
   QD_TRACE("step_while_nested_end: body complete, whole-step capture resumed (dep=WHILE node seeded)");
+#endif
+}
+
+// ---------------------------------------------------------------------------
+// feat/capture-if: wp.capture_if 对齐物 — 活动捕获窗内的 device 条件分支节点
+// (docs/capture_if_development_spec.md)。与 step_while_nested 同一条条件节点
+// 管线(同 fatbin 模块/type-13 节点), 差异 = condType=IF + 无循环簿记 scratch。
+// 失败纪律: poison 窗(捕获 ops 从未执行 — exactly-once), 调用方整段 eager
+// 重跑; 前置违例(非 cuda/无窗/参数坏)不 poison 外层窗(house 纪律)。
+// ---------------------------------------------------------------------------
+
+bool Program::capture_if_kernels_loaded() {
+#ifdef QD_WITH_CUDA
+  if (compile_config_.arch != Arch::cuda) {
+    return false;
+  }
+  ensure_step_while_kernels_loaded();
+  return capture_if_set_func_ != nullptr && capture_if_set_neg_func_ != nullptr &&
+         capture_if_set_two_func_ != nullptr;
+#else
+  return false;
+#endif
+}
+
+bool Program::capture_if_insert(intptr_t cond_array_dev, bool has_true, bool has_false,
+                                int64 *body_true_out, int64 *body_false_out) {
+#ifdef QD_WITH_CUDA
+  if (body_true_out != nullptr) {
+    *body_true_out = -1;
+  }
+  if (body_false_out != nullptr) {
+    *body_false_out = -1;
+  }
+  // 前置守卫: 违例 = 响亮拒绝且不 poison 外层窗(调用方保持保守态)。
+  if (compile_config_.arch != Arch::cuda) {
+    QD_WARN("capture_if_insert: non-cuda arch");
+    return false;
+  }
+  if (program_capture_depth() == 0 || step_capture_stream_ == nullptr) {
+    QD_WARN("capture_if_insert: no active step_capture window");
+    return false;
+  }
+  if (capture_poisoned()) {
+    return false;
+  }
+  if (capture_if_pending_.active) {
+    // 上一次 insert 未 resume: 捕获账目已不一致(主图暂停中又来一次)。
+    step_capture_poison("capture_if_insert: previous insert not resumed");
+    return false;
+  }
+  void *cond_dev = reinterpret_cast<void *>(cond_array_dev);
+  if (cond_dev == nullptr || (!has_true && !has_false)) {
+    QD_WARN("capture_if_insert: bad args (cond={} has_true={} has_false={})", cond_dev != nullptr,
+            has_true, has_false);
+    return false;
+  }
+  if (!capture_if_kernels_loaded()) {
+    QD_WARN("capture_if_insert: IF set kernels unavailable (fatbin load failed; "
+            "conditional-node path unavailable on this device)");
+    return false;
+  }
+  CUDAContext::get_instance().make_current();
+  auto &driver = CUDADriver::get_instance();
+  constexpr uint32_t CU_STREAM_CAPTURE_MODE_RELAXED = 2;
+  // 失败收尾: poison + warn + false。暂停前失败 = 捕获仍开, 调用方 abort 的
+  // 通用 EndCapture 会 discard 图; 暂停后失败 = capture_if_pending_.active
+  // (下方 EndCapture 成功即置位), abort 显式析构物化主图 — pending 在任何
+  // 失败路径都保持, 由 abort 统一清盘(捕获 ops 从未执行 — exactly-once)。
+  auto fail_insert = [&](const char *why) {
+    step_capture_poison(why);
+    QD_WARN("capture_if_insert: {}", why);
+    return false;
+  };
+
+  // GetCaptureInfo → 宿主图 + 当前前沿
+  uint32_t cap_status = 0;
+  unsigned long long cap_id = 0;
+  void *g_main = nullptr;
+  void **deps = nullptr;
+  std::size_t ndeps = 0;
+  if (driver.stream_get_capture_info_v2.call(step_capture_stream_, &cap_status, &cap_id, &g_main,
+                                             &deps, &ndeps) != CUDA_SUCCESS ||
+      g_main == nullptr) {
+    return fail_insert("GetCaptureInfo failed (no graph)");
+  }
+  // 句柄: default=0 + 无 flag — IF 无循环重入, set kernel 恒为条件节点上游
+  // 依赖, 句柄值每次发射必被刷新(warp 对齐: 默认 Create 形态)。
+  void *cu_ctx = CUDAContext::get_instance().get_context();
+  unsigned long long handle_true = 0;
+  unsigned long long handle_false = 0;
+  if (has_true && (driver.graph_conditional_handle_create.call(&handle_true, g_main, cu_ctx,
+                                                               /*defaultLaunchValue=*/0,
+                                                               /*flags=*/0) != CUDA_SUCCESS ||
+                   handle_true == 0)) {
+    return fail_insert("conditional handle create failed (true)");
+  }
+  if (has_false && (driver.graph_conditional_handle_create.call(&handle_false, g_main, cu_ctx,
+                                                                /*defaultLaunchValue=*/0,
+                                                                /*flags=*/0) != CUDA_SUCCESS ||
+                    handle_false == 0)) {
+    return fail_insert("conditional handle create failed (false)");
+  }
+  // set kernel(捕获, dep=当前前沿 — 同流顺序天然依赖): 读条件数组[0],
+  // 写句柄值(单线程发射 — cudaGraphSetConditional 并发 UB 约束)。
+  void *handle_true_arg = &handle_true;
+  void *handle_false_arg = &handle_false;
+  void *cond_arg = &cond_dev;
+  if (has_true && has_false) {
+    void *set_args[3] = {handle_true_arg, handle_false_arg, cond_arg};
+    if (driver.launch_kernel.call(capture_if_set_two_func_, 1, 1, 1, 1, 1, 1, 0, step_capture_stream_,
+                                  set_args, nullptr) != CUDA_SUCCESS) {
+      return fail_insert("set_two kernel capture failed");
+    }
+  } else if (has_true) {
+    void *set_args[2] = {handle_true_arg, cond_arg};
+    if (driver.launch_kernel.call(capture_if_set_func_, 1, 1, 1, 1, 1, 1, 0, step_capture_stream_,
+                                  set_args, nullptr) != CUDA_SUCCESS) {
+      return fail_insert("set kernel capture failed");
+    }
+  } else {
+    void *set_args[2] = {handle_false_arg, cond_arg};
+    if (driver.launch_kernel.call(capture_if_set_neg_func_, 1, 1, 1, 1, 1, 1, 0,
+                                  step_capture_stream_, set_args, nullptr) != CUDA_SUCCESS) {
+      return fail_insert("set_neg kernel capture failed");
+    }
+  }
+  // GetCaptureInfo → 前沿2 = [set kernel]
+  deps = nullptr;
+  ndeps = 0;
+  if (driver.stream_get_capture_info_v2.call(step_capture_stream_, &cap_status, &cap_id, &g_main,
+                                             &deps, &ndeps) != CUDA_SUCCESS ||
+      deps == nullptr || ndeps == 0) {
+    return fail_insert("GetCaptureInfo(2) failed");
+  }
+  // EndCapture 暂停(g_main = 前序 + set kernel; 捕获账目 = launcher 深度不变)。
+  // 此后 g_main 物化且无流属主 — 立即挂入 pending, 后续任何失败路径都由
+  // 调用方 abort 析构它(abort 见 step_capture_abort 的 capture_if 块)。
+  void *ended = nullptr;
+  if (driver.stream_end_capture.call(step_capture_stream_, &ended) != CUDA_SUCCESS ||
+      ended != g_main) {
+    return fail_insert("pause EndCapture mismatch");
+  }
+  if (g_step_capture_poisoned.load(std::memory_order_relaxed)) {
+    capture_if_pending_ = CaptureIfPending{true, g_main, nullptr};
+    return fail_insert("poisoned during capture_if insert");
+  }
+  // IF 条件节点(单体; 双分支两节点 — false 节点依 true 节点, CUDA 12.8/12.9
+  // 多体 reparent bug 回避形态, 同 warp)。体图 = g_main 条件节点子体,
+  // 析构 g_main 一并回收。
+  auto add_if_node = [&](unsigned long long handle, void **upstream, std::size_t n_upstream,
+                         void **node_out) -> void * {
+    quadrants::lang::cuda::GraphNodeParams params{};
+    params.type = 13;  // CU_GRAPH_NODE_TYPE_CONDITIONAL
+    params.handle = handle;
+    params.condType = 0;  // CU_GRAPH_COND_TYPE_IF
+    params.size = 1;
+    params.phGraph_out = nullptr;  // driver 回填体图数组指针
+    params.ctx = cu_ctx;
+    void *node = nullptr;
+    if (driver.graph_add_node.call(&node, g_main, upstream, n_upstream, &params) != CUDA_SUCCESS ||
+        node == nullptr) {
+      return nullptr;
+    }
+    void **body_graphs = (void **)params.phGraph_out;
+    if (body_graphs == nullptr || body_graphs[0] == nullptr) {
+      return nullptr;
+    }
+    *node_out = node;
+    return body_graphs[0];
+  };
+  void *node_true = nullptr;
+  void *node_false = nullptr;
+  void *body_true = nullptr;
+  void *body_false = nullptr;
+  if (has_true) {
+    body_true = add_if_node(handle_true, deps, ndeps, &node_true);
+    if (body_true == nullptr) {
+      return fail_insert("IF(true) node add failed");
+    }
+  }
+  if (has_false) {
+    void **upstream = has_true ? &node_true : deps;
+    std::size_t n_upstream = has_true ? 1 : ndeps;
+    body_false = add_if_node(handle_false, upstream, n_upstream, &node_false);
+    if (body_false == nullptr) {
+      return fail_insert("IF(false) node add failed");
+    }
+  }
+  capture_if_pending_ =
+      CaptureIfPending{true, g_main, has_false ? node_false : node_true};
+  // 恢复种子账目: 若本 insert 发生在 WHILE 体内, nested_end 的恢复种子升级
+  // 为本节点(传递性支配 body 前沿 — 否则 post 段与 IF 分支结构性并发)。
+  step_capture_resume_seed_ = capture_if_pending_.seed_node;
+  if (body_true_out != nullptr) {
+    *body_true_out = has_true ? static_cast<int64>(reinterpret_cast<intptr_t>(body_true)) : 0;
+  }
+  if (body_false_out != nullptr) {
+    *body_false_out = has_false ? static_cast<int64>(reinterpret_cast<intptr_t>(body_false)) : 0;
+  }
+  QD_TRACE("capture_if_insert: IF nodes embedded (main paused, branches pending)");
+  return true;
+#else
+  return false;
+#endif
+}
+
+bool Program::capture_if_body_capture_begin(int64 body_graph) {
+#ifdef QD_WITH_CUDA
+  if (!capture_if_pending_.active || body_graph <= 0) {
+    QD_WARN("capture_if_body_capture_begin: no pending insert or bad body handle");
+    return false;
+  }
+  CUDAContext::get_instance().make_current();
+  auto &driver = CUDADriver::get_instance();
+  constexpr uint32_t CU_STREAM_CAPTURE_MODE_RELAXED = 2;
+  void *body = reinterpret_cast<void *>(static_cast<intptr_t>(body_graph));
+  if (driver.stream_begin_capture_to_graph.call(step_capture_stream_, body, nullptr, nullptr, 0,
+                                                CU_STREAM_CAPTURE_MODE_RELAXED) != CUDA_SUCCESS) {
+    // pending 保持: abort 依据它析构物化主图(体图为主图条件节点子体)。
+    step_capture_poison("capture_if_body_capture_begin: BeginCaptureToGraph(body) failed");
+    QD_WARN("capture_if_body_capture_begin: BeginCaptureToGraph(body) failed");
+    return false;
+  }
+  return true;
+#else
+  return false;
+#endif
+}
+
+bool Program::capture_if_body_capture_end(int64 body_graph) {
+#ifdef QD_WITH_CUDA
+  if (!capture_if_pending_.active || body_graph <= 0) {
+    QD_WARN("capture_if_body_capture_end: no pending insert or bad body handle");
+    return false;
+  }
+  CUDAContext::get_instance().make_current();
+  auto &driver = CUDADriver::get_instance();
+  void *body = reinterpret_cast<void *>(static_cast<intptr_t>(body_graph));
+  void *ended = nullptr;
+  uint32_t end_err = driver.stream_end_capture.call(step_capture_stream_, &ended);
+  if (end_err != CUDA_SUCCESS || ended == nullptr || ended != body) {
+    step_capture_poison("capture_if_body_capture_end: EndCapture mismatch");
+    QD_WARN("capture_if_body_capture_end: EndCapture mismatch (err {})", end_err);
+    return false;
+  }
+  if (g_step_capture_poisoned.load(std::memory_order_relaxed)) {
+    QD_WARN("capture_if_body_capture_end: poisoned window");
+    return false;
+  }
+  // 体图非空判定(warp check_conditional_body 对齐): 空体 = 调用方分支没发射
+  // 任何 kernel — 回放期该分支是 no-op, 与调用方语义不符, 响亮拒绝。
+  std::size_t n_nodes = 0;
+  if (driver.graph_get_nodes.call(body, nullptr, &n_nodes) != CUDA_SUCCESS || n_nodes == 0) {
+    step_capture_poison("capture_if_body_capture_end: empty conditional body");
+    QD_WARN("capture_if_body_capture_end: empty conditional body ({} nodes)", n_nodes);
+    return false;
+  }
+  return true;
+#else
+  return false;
+#endif
+}
+
+bool Program::capture_if_resume() {
+#ifdef QD_WITH_CUDA
+  if (!capture_if_pending_.active) {
+    QD_WARN("capture_if_resume: no pending insert");
+    return false;
+  }
+  CUDAContext::get_instance().make_current();
+  auto &driver = CUDADriver::get_instance();
+  constexpr uint32_t CU_STREAM_CAPTURE_MODE_RELAXED = 2;
+  // 恢复宿主捕获: post ops 依赖种子 = 最后加入的 IF 节点(传递性支配暂停前
+  // 全部前沿)。零初始化 edge data = 标准全序列化(nested_end 同款)。
+  GraphEdgeData resume_edge{};
+  const void *resume_deps[1] = {capture_if_pending_.seed_node};
+  if (driver.stream_begin_capture_to_graph.call(step_capture_stream_, capture_if_pending_.main_graph,
+                                                resume_deps, &resume_edge, 1,
+                                                CU_STREAM_CAPTURE_MODE_RELAXED) != CUDA_SUCCESS) {
+    // pending 保持: abort 依据它析构物化主图。
+    step_capture_poison("capture_if_resume: BeginCaptureToGraph(main) failed");
+    QD_WARN("capture_if_resume: BeginCaptureToGraph(main) failed");
+    return false;
+  }
+  capture_if_pending_ = {};
+  QD_TRACE("capture_if_resume: host capture resumed (dep=last IF node seeded)");
+  return true;
+#else
+  return false;
 #endif
 }
 
@@ -1515,6 +1925,11 @@ void Program::ensure_step_while_kernels_loaded() {
   driver.module_get_function.call(&step_while_reset_func_, step_while_module_, "_qd_step_while_reset");
   driver.module_get_function.call(&step_while_cond_init_func_, step_while_module_, "_qd_step_while_cond_init");
   driver.module_get_function.call(&step_while_cond_tail_func_, step_while_module_, "_qd_step_while_cond_tail");
+  // feat/capture-if: IF 分支 set kernels(同模块; 缺失 = 旧 fatbin 表 → IF 路径
+  // 不可用, insert 响亮拒绝, WHILE 路径不受影响)。
+  driver.module_get_function.call(&capture_if_set_func_, step_while_module_, "_qd_capture_if_set");
+  driver.module_get_function.call(&capture_if_set_neg_func_, step_while_module_, "_qd_capture_if_set_neg");
+  driver.module_get_function.call(&capture_if_set_two_func_, step_while_module_, "_qd_capture_if_set_two");
   QD_TRACE("Loaded step-while condition kernels from pre-built fatbin");
 #endif
 }
@@ -1740,7 +2155,7 @@ int64 Program::step_graph_wrap_while(int64 iter_handle, void *cond_array_dev, in
   }
 
   void *exec = nullptr;
-  uint32_t inst_err = driver.graph_instantiate.call(&exec, wrapper_graph, nullptr, nullptr, 0);
+  uint32_t inst_err = graph_instantiate_any(&exec, wrapper_graph);
   if (inst_err != CUDA_SUCCESS || exec == nullptr) {
     driver.graph_destroy.call(wrapper_graph);
     driver.mem_free.call(iters_dev);

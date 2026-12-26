@@ -21,6 +21,7 @@
 
 #include "quadrants/platform/cuda/detect_cuda.h"
 #include "quadrants/rhi/cuda/cuda_context.h"
+#include "quadrants/rhi/common/host_memory_pool.h"
 #include "quadrants/rhi/cuda/cuda_driver.h"
 
 #include "quadrants/platform/amdgpu/detect_amdgpu.h"
@@ -321,12 +322,36 @@ void LlvmRuntimeExecutor::dispatch_max_reducers_impl(const void *launch_cache_ke
   // unconditionally; keeping it non-null here removes a per-task null check.
   auto empty_results = std::make_shared<const MaxReducerResultMap>();
   current_max_reducer_results_ = empty_results;
+  // M197 T3(capture-mode, 2026-12-23, QUADRANTS_ADSTACK_CAPTURE_CACHE=1):
+  // 捕获窗内本函数的慢路径会做同步 DtoH(legacy 流 op, copy_d2h)与惰性
+  // 模块装载 — 均为 stream-capture 非法操作(首轮 rev-graph 探针实录
+  // CUDA_ERROR_ILLEGAL_ADDRESS)。捕获分支: 有历史 launch-cache 条目 →
+  // 无视 gen 直接采用(确定性负载下 max-reducer 值逐 cycle 恒, 位级由
+  // 三尺寸门链保证); 无条目 → 毒化捕获窗(rev-graph 通道回退 eager 重跑,
+  // 梯度照常产出), 本 launch 交空结果(窗内发射不执行, 安全)。
+  Program *prog = (program_impl_ != nullptr) ? program_impl_->program : nullptr;
+  AdStackCache *cache = (prog != nullptr) ? &prog->adstack_cache() : nullptr;
+  // §173 所有权归还: 默认 ON(无条目 → step_capture_poison 安全回落既有);
+  // =0 显式退出。原默认 OFF 由 mujoco_qd setdefault 手钉, 归位。
+  static const bool capture_cache_enabled = [] {
+    const char *env = std::getenv("QUADRANTS_ADSTACK_CAPTURE_CACHE");
+    return env == nullptr || env[0] != '0';
+  }();
+  if (capture_cache_enabled && cache != nullptr && launch_cache_key != nullptr &&
+      quadrants::lang::program_capture_depth() > 0) {
+    std::shared_ptr<const MaxReducerResultMap> forced;
+    if (cache->try_max_reducer_launch_cache_forced(launch_cache_key, forced)) {
+      current_max_reducer_results_ = std::move(forced);
+      return;
+    }
+    quadrants::lang::Program::step_capture_poison(
+        "max-reducer slow path inside capture window (no launch-cache entry)");
+    current_max_reducer_results_ = empty_results;
+    return;
+  }
   if (ctx == nullptr || ctx->args_type == nullptr) {
     return;
   }
-
-  Program *prog = (program_impl_ != nullptr) ? program_impl_->program : nullptr;
-  AdStackCache *cache = (prog != nullptr) ? &prog->adstack_cache() : nullptr;
 
   // Per-launch fast-path: when the kernel handle's recorded dependency snapshot still matches live state, the
   // dispatched results are unchanged and we can skip the per-spec cache walk + result-map rebuild entirely. See
@@ -768,6 +793,55 @@ void LlvmRuntimeExecutor::publish_adstack_lazy_claim_buffers(std::size_t num_tas
   // own claims) and write UINT32_MAX into the capacity slots so the codegen-emitted bounds clamp is inert unless a
   // later reducer dispatch overrides slots with tighter counts. Memset rather than per-slot store: the host pays one
   // O(num_tasks) buffer fill per kernel-launch, regardless of arch.
+  //
+  // [M190] QD_ADSTACK_ASYNC_RESET (default 0 = sync 现状): the two reset H2Ds
+  // were synchronous legacy-stream memcpys from pageable heap vectors -- each
+  // call drained the ENTIRE default-stream backlog. nsys M190 @4096x8: ~56 sync
+  // rounds/cycle == the +11ms/cycle reverse host serialization (the reverse
+  // replay runs right after the whole-step forward graphs; every reset paid the
+  // fwd-graph drain). The reset contents are launch-invariant constants, so
+  // stage them in pinned host buffers (grown with the claim arrays) and issue
+  // stream-ordered ASYNC copies on the CURRENT stream: the kernel reads the
+  // same zeros / UINT32_MAX (same-stream ordering == the sync variant's
+  // semantics, bit-exact) with zero host blocking. The pool-backed stages are
+  // refreshed only on grow; the constant payload never changes.
+  static const bool async_reset_enabled = [] {
+    const char *v = std::getenv("QD_ADSTACK_ASYNC_RESET");
+    return v != nullptr && std::string(v) != "0";
+  }();
+  if (async_reset_enabled && config_.arch == Arch::cuda) {
+#if defined(QD_WITH_CUDA)
+    if (lazy_claim_zero_cap_ < num_tasks) {
+      if (lazy_claim_zero_pinned_ != nullptr) {
+        HostMemoryPool::get_instance().release(lazy_claim_zero_cap_, lazy_claim_zero_pinned_);
+      }
+      const std::size_t new_cap = std::max<std::size_t>(num_tasks, 2 * lazy_claim_zero_cap_);
+      lazy_claim_zero_pinned_ = HostMemoryPool::get_instance().allocate(new_cap * sizeof(uint32_t), /*alignment=*/64);
+      QD_ASSERT(lazy_claim_zero_pinned_ != nullptr);
+      std::memset(lazy_claim_zero_pinned_, 0, new_cap * sizeof(uint32_t));
+      lazy_claim_zero_cap_ = new_cap;
+    }
+    if (lazy_claim_umax_cap_ < num_tasks) {
+      if (lazy_claim_umax_pinned_ != nullptr) {
+        HostMemoryPool::get_instance().release(lazy_claim_umax_cap_, lazy_claim_umax_pinned_);
+      }
+      const std::size_t new_cap = std::max<std::size_t>(num_tasks, 2 * lazy_claim_umax_cap_);
+      lazy_claim_umax_pinned_ = HostMemoryPool::get_instance().allocate(new_cap * sizeof(uint32_t), /*alignment=*/64);
+      QD_ASSERT(lazy_claim_umax_pinned_ != nullptr);
+      std::memset(lazy_claim_umax_pinned_, 0xFF, new_cap * sizeof(uint32_t));
+      lazy_claim_umax_cap_ = new_cap;
+    }
+    CUDAContext::get_instance().make_current();
+    void *cur_stream = CUDAContext::get_instance().get_stream();
+    CUDADriver::get_instance().memcpy_host_to_device_async(row_counters_dev_ptr, lazy_claim_zero_pinned_,
+                                                           num_tasks * sizeof(uint32_t), cur_stream);
+    CUDADriver::get_instance().memcpy_host_to_device_async(bound_capacities_dev_ptr, lazy_claim_umax_pinned_,
+                                                           num_tasks * sizeof(uint32_t), cur_stream);
+    return;
+#else
+    QD_NOT_IMPLEMENTED;
+#endif
+  }
   std::vector<uint32_t> zero_buf(num_tasks, 0u);
   std::vector<uint32_t> uint_max_buf(num_tasks, std::numeric_limits<uint32_t>::max());
   copy_h2d(row_counters_dev_ptr, zero_buf.data(), num_tasks * sizeof(uint32_t));

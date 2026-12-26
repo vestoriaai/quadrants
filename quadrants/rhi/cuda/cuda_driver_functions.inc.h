@@ -27,6 +27,8 @@ PER_CUDA_FUNCTION(memcpy_host_to_device, cuMemcpyHtoD_v2, void *, void *, std::s
 PER_CUDA_FUNCTION(memcpy_device_to_host, cuMemcpyDtoH_v2, void *, void *, std::size_t);
 PER_CUDA_FUNCTION(memcpy_device_to_device, cuMemcpyDtoD_v2, void *, void *, std::size_t);
 PER_CUDA_FUNCTION(memcpy_host_to_device_async, cuMemcpyHtoDAsync_v2, void *, void *, std::size_t, void *);
+PER_CUDA_FUNCTION(memcpy_device_to_device_async, cuMemcpyDtoDAsync_v2, void *, void *, std::size_t, void *);
+PER_CUDA_FUNCTION(graph_upload, cuGraphUpload, void *, void *);
 PER_CUDA_FUNCTION(memcpy_device_to_host_async, cuMemcpyDtoHAsync_v2, void *, void *, std::size_t, void *);
 PER_CUDA_FUNCTION(malloc, cuMemAlloc_v2, void **, std::size_t);
 PER_CUDA_FUNCTION(malloc_async_impl, cuMemAllocAsync, void **, std::size_t, void *);
@@ -90,10 +92,20 @@ PER_CUDA_FUNCTION(graph_add_node, cuGraphAddNode, void **, void *, const void *,
 // the source cuGraph may be destroyed right after this call succeeds.
 PER_CUDA_FUNCTION(graph_add_child_node, cuGraphAddChildGraphNode, void **, void *, const void *, std::size_t, void *);
 PER_CUDA_FUNCTION(graph_instantiate, cuGraphInstantiate, void **, void *, void *, char *, std::size_t);
+// M194: params-form instantiate (CUDA 13 ABI: cuGraphInstantiateWithParams is
+// the only flags-carrying entry point; the exported cuGraphInstantiateWithFlags
+// symbol keeps the legacy 5-arg signature, so a flags value must go through the
+// CUDA_GRAPH_INSTANTIATE_PARAMS struct). QD_GRAPH_INSTANTIATE_FLAGS selects
+// flags; the upload stream is the current context stream so the materialization
+// is stream-ordered against the very first graph launch.
+PER_CUDA_FUNCTION(graph_instantiate_with_params, cuGraphInstantiateWithParams, void **, void *, void *);
 PER_CUDA_FUNCTION(graph_launch, cuGraphLaunch, void *, void *);
 PER_CUDA_FUNCTION(graph_destroy, cuGraphDestroy, void *);
 PER_CUDA_FUNCTION(graph_exec_destroy, cuGraphExecDestroy, void *);
 PER_CUDA_FUNCTION(graph_conditional_handle_create, cuGraphConditionalHandleCreate, void *, void *, void *, uint32, uint32);
+// feat/capture-if: body-graph node count (empty-body rejection, warp
+// check_conditional_body analog).
+PER_CUDA_FUNCTION(graph_get_nodes, cuGraphGetNodes, void *, void **, std::size_t *);
 // Whole-step graph capture (cuda bring-up CPU-10 补充 27): stream capture is
 // how a recorded multi-kernel segment materializes into one cudaGraph that a
 // single cuGraphLaunch replays. mode: 0=Global 1=ThreadLocal 2=Relaxed.
@@ -104,6 +116,9 @@ PER_CUDA_FUNCTION(stream_end_capture, cuStreamEndCapture, void *, void **);
 // real nodes -- no child-graph indirection.
 PER_CUDA_FUNCTION(stream_get_capture_info_v2, cuStreamGetCaptureInfo_v2, void *, uint32 *, unsigned long long *, void **, void ***, std::size_t *);
 PER_CUDA_FUNCTION(stream_begin_capture_to_graph, cuStreamBeginCaptureToGraph, void *, void *, const void **, const void *, std::size_t, uint32);
+// M197 T3(rev-graph capture): child-graph-node 嵌入后更新捕获前沿 — 窗内后续
+// 流序 op 保持对被嵌入子图节点的依赖序(否则排序断裂)。flags: 0=ADD。
+PER_CUDA_FUNCTION(stream_update_capture_dependencies, cuStreamUpdateCaptureDependencies, void *, void **, std::size_t, unsigned long long);
 
 // JIT linker (for loading condition kernel with cudadevrt)
 PER_CUDA_FUNCTION(link_create, cuLinkCreate_v2, uint32, void *, void *, void **);

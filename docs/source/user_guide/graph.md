@@ -180,6 +180,90 @@ Therefore on unsupported platforms, you might consider creating a second impleme
 - fixed number of loop iterations, so no dependency on gpu data for kernel launch; combined perhaps with:
 - make each kernel 'short-circuit', exit quickly, if the task has already been completed; to avoid running the GPU more than necessary
 
+## `qd.capture_if` — device-side branching for capture windows *(experimental)*
+
+> **Experimental.** `qd.capture_if` is gated behind the `QD_CAPTURE_IF` environment
+> variable (default off) and may change in the near future.
+
+`qd.capture_if(condition, on_true=None, on_false=None)` brackets a launch
+segment inside a CUDA graph capture window with a **device conditional branch
+node**: at replay time the branch is picked from the value of
+`condition[0]` on the device, with zero host involvement. This is the
+whole-step-capture counterpart of `qd.graph.do_while` (which provides
+device-side *iteration*): use `qd.capture_if` when the recorded segment
+contains a conditional one-shot step (e.g. "run the sensor update only for
+active worlds", "apply damping only to sleeping bodies") that must not
+require a host readback inside the graph.
+
+- `condition` must be an int32 ndarray; the branch is selected by its
+  **first element** (`!= 0` -> `on_true`). Aggregating many per-world flags
+  into that scalar is the caller's job (e.g. a reduction kernel writing a
+  "any world active" flag before the capture window is replayed).
+- `on_true` / `on_false` are Python callables whose kernel launches are
+  captured into the corresponding branch body. Passing neither is a no-op.
+  Passing only one branch skips the other.
+- The condition array's device pointer is fixed at capture time (like the
+  `qd.graph.do_while` counter): updating the array *contents* between
+  replays changes which branch runs; binding a different array does not.
+
+```python
+import quadrants as qd
+
+prog = qd.lang.impl.get_runtime().prog
+
+cond = qd.ndarray(qd.i32, shape=(1,))
+out = qd.ndarray(qd.f32, shape=(N,))
+
+def apply_damping():
+    damping_update(out)
+
+def apply_sleep_guard():
+    sleep_guard(out)
+
+prog.step_capture_begin()
+fwd_euler(out)          # captured pre-op
+qd.capture_if(cond, on_true=apply_damping, on_false=apply_sleep_guard)
+post_process(out)       # captured post-op
+handle = prog.step_capture_end()
+
+cond.from_numpy(np.array([1], dtype=np.int32))
+prog.step_graph_launch(handle)   # replay runs apply_damping on-device
+cond.from_numpy(np.array([0], dtype=np.int32))
+prog.step_graph_launch(handle)   # same graph, replay runs apply_sleep_guard
+```
+
+Modes and failure behavior:
+
+- **Outside a capture window** (and on non-CUDA backends), `qd.capture_if`
+  runs in *eager form*: the first element is read back to the host
+  (synchronizing), and the chosen branch executes directly. This matches
+  the upstream eager behavior — the "zero host sync" property belongs to
+  the captured/replay form only.
+- **Inside a capture window with `QD_CAPTURE_IF` unset (default)**, the
+  call raises `RuntimeError` without touching the window: neither the
+  capture-illegal host readback nor a silent both-branches execution is
+  acceptable, so callers must gate their call sites on the knob and keep
+  their existing conservative path while the feature is off.
+- **Inside a capture window with `QD_CAPTURE_IF=1`**, the conditional node
+  is inserted into the window's graph. Any failure (unsupported device,
+  empty branch body, driver rejection) poisons the capture window —
+  captured ops never execute, so abort the window
+  (`prog.step_capture_abort()`) and rerun the segment eagerly for
+  exactly-once semantics.
+
+Restrictions:
+- Branches are callables only (pre-captured graphs as branches are not
+  supported yet).
+- Kernel launches inside a branch body follow the same warmup/argument
+  contract as any other captured launch (warm the kernels with the exact
+  argument arrays before opening the capture window).
+- Deterministic kernels are not supported inside conditional body graphs
+  (same caveat as `qd.graph.do_while` bodies; see the CUDA conditional
+  nodes documentation).
+- Requires a conditional-node-capable driver (CUDA 12.4+) and the bundled
+  conditional control-kernel fatbin (see
+  [building the conditional fatbin](building_cudagraph_conditional_fatbin.md)).
+
 ## Checkpoints with `qd.checkpoint` *(experimental)*
 
 > **Experimental.** `qd.checkpoint`, `qd.GraphStatus`, and `kernel.resume(from_checkpoint=...)` are experimental APIs, and may change in the near future, or be removed, or replaced.

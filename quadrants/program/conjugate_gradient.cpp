@@ -1,4 +1,7 @@
 #include "conjugate_gradient.h"
+#if defined(QD_WITH_CUDA)
+#include "quadrants/rhi/cuda/cuda_context.h"
+#endif
 
 namespace quadrants::lang {
 void CUCG::init_solver() {
@@ -23,6 +26,12 @@ void CUCG::solve(Program *prog, const Ndarray &x, const Ndarray &b) {
   size_t db = prog->get_ndarray_data_ptr_as_int(&b);
   int m = A.num_rows();
 
+  // §173 流纪律(4cb7100 同族根修): cublas handle 缺省骑 legacy 默认流, 对引擎
+  // NON_BLOCKING 会话流零序 — muscle 套件 epoch 抽签(§163 D' 签名)根候选。
+  // 每次 solve 入口显式绑定解析流(窗内=捕获流, 窗外=program 当前流, 与 kernel
+  // 发射完全同解析), 全部 cublas 算子与下述 D2D 同流有序。
+  void *resolved_stream = CUDAContext::get_instance().get_stream();
+  CUBLASDriver::get_instance().cubSetStream(handle_, resolved_stream);
   float *d_Ax = nullptr;
   float *d_r = nullptr;
   float *d_p = nullptr;
@@ -30,8 +39,8 @@ void CUCG::solve(Program *prog, const Ndarray &x, const Ndarray &b) {
   CUDADriver::get_instance().malloc((void **)&d_r, sizeof(float) * m);
   CUDADriver::get_instance().malloc((void **)&d_p, sizeof(float) * m);
 
-  // r = b
-  CUDADriver::get_instance().memcpy_device_to_device((void *)d_r, (void *)db, sizeof(float) * m);
+  // r = b (§173: async 解析流 — cuMemcpyDtoD_v2 同步档骑 legacy 流, 零序)
+  CUDADriver::get_instance().memcpy_device_to_device_async((void *)d_r, (void *)db, sizeof(float) * m, resolved_stream);
 
   // Ax = A @ x
   A.spmv(dX, size_t(d_Ax));
@@ -54,8 +63,8 @@ void CUCG::solve(Program *prog, const Ndarray &x, const Ndarray &b) {
       CUBLASDriver::get_instance().cubSscal(handle_, m, &beta, d_p, 1);
       CUBLASDriver::get_instance().cubSaxpy(handle_, m, &alpha, d_r, 1, d_p, 1);
     } else {
-      // p = r
-      CUDADriver::get_instance().memcpy_device_to_device((void *)d_p, (void *)d_r, sizeof(float) * m);
+      // p = r (§173: async 解析流, 同上)
+      CUDADriver::get_instance().memcpy_device_to_device_async((void *)d_p, (void *)d_r, sizeof(float) * m, resolved_stream);
     }
 
     // Ap = A @ p

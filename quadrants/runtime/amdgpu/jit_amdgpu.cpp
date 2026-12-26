@@ -19,7 +19,8 @@ namespace {
 constexpr const char *kAmdgpuFeatures = "+wavefrontsize64,-wavefrontsize32";
 }  // namespace
 
-JITModule *JITSessionAMDGPU::add_module(std::unique_ptr<llvm::Module> M, int max_reg, bool cache) {
+JITModule *JITSessionAMDGPU::add_module(std::unique_ptr<llvm::Module> M, int max_reg, bool cache,
+                                        const std::string & /*kernel_key*/) {
   if (!cache || !config_.offline_cache || config_.print_kernel_llvm_ir || config_.print_kernel_llvm_ir_optimized ||
       config_.print_kernel_amdgcn || get_environ_config("QD_DUMP_IR") != 0) {
     QD_TRACE("AMDGPU runtime HSACO cache bypass");

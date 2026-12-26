@@ -28,6 +28,11 @@ std::unique_ptr<lang::CompiledKernelData> CompiledKernelData::clone() const {
 CompiledKernelData::Err CompiledKernelData::check() const {
   const auto &compiled_data = data_.compiled_data;
   const auto &tasks = compiled_data.tasks;
+  if (compiled_data.module == nullptr) {
+    // W43B P0-1b: metadata-only artifact — module checks deferred to the
+    // direct-cubin registration path.
+    return Err::kNoError;
+  }
   if (llvm::verifyModule(*compiled_data.module, &llvm::errs())) {
     return Err::kCompiledKernelDataBroken;
   }
@@ -48,7 +53,7 @@ std::string CompiledKernelData::debug_dump_to_string() const {
   return oss.str();
 }
 
-CompiledKernelData::Err CompiledKernelData::load_impl(const CompiledKernelDataFile &file) {
+CompiledKernelData::Err CompiledKernelData::load_impl(const CompiledKernelDataFile &file, bool with_module) {
   arch_ = file.arch();
   if (!arch_uses_llvm(arch_)) {
     return Err::kArchNotMatched;
@@ -57,6 +62,13 @@ CompiledKernelData::Err CompiledKernelData::load_impl(const CompiledKernelDataFi
     liong::json::deserialize(liong::json::parse(file.metadata()), data_, true);
   } catch (const liong::json::JsonException &) {
     return Err::kParseMetadataFailed;
+  }
+  if (!with_module) {
+    // W43B P0-1b: metadata-only load for the direct-cubin registration path —
+    // tasks/args/kernel_key come from the metadata JSON, the LLVM module is
+    // never materialized.
+    data_.compiled_data.module = nullptr;
+    return Err::kNoError;
   }
   llvm::SMDiagnostic err;
   auto ret = llvm::parseAssemblyString(file.src_code(), err, llvm_ctx_);

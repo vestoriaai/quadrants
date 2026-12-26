@@ -474,8 +474,20 @@ std::size_t LlvmRuntimeExecutor::publish_adstack_metadata(const AdStackSizingInf
     bool llvm_metadata_cache_hit = false;
     if (prog != nullptr) {
       AdStackCache::LlvmPerTaskAdStackCacheEntry entry;
-      if (prog->adstack_cache().try_llvm_per_task_ad_stack_cache_hit(static_cast<const void *>(&ad_stack), ctx,
-                                                                     entry)) {
+      bool metahit = prog->adstack_cache().try_llvm_per_task_ad_stack_cache_hit(static_cast<const void *>(&ad_stack),
+                                                                               ctx, entry);
+      // M197 T3(rev-graph capture, 2026-12-23): 捕获窗内强制命中 — rev 链每
+      // 发射都写 ndarray(数据代数必漂), 普通 gen 检查恒 miss → sizer 发射 +
+      // 同步 DtoH(4-8KB offsets/max_sizes 行) 烘成 pageable-DtoH 图节点 →
+      // cuGraphLaunch 逐节点 ratchet(实测 launch 12.5ms ≈ 全图执行时长)。
+      // 捕获期改走 forced 检查(指针恒等保留, gen 检查免除 — 稳态尺寸与
+      // warm 周期逐位同, calls_sig 会话守卫兜变更), 与 max-reducer
+      // capture-cache 同纪律。
+      if (!metahit && program_capture_depth() > 0) {
+        metahit = prog->adstack_cache().try_llvm_per_task_ad_stack_cache_forced(static_cast<const void *>(&ad_stack),
+                                                                               ctx, entry);
+      }
+      if (metahit) {
         QD_ASSERT(entry.offsets.size() == n_stacks && entry.max_sizes.size() == n_stacks);
         // Publish the cached payload through the pinned-host async pipeline shared with the host-eval
         // branch above: one pinned-scratch pack + five `memcpy_host_to_device_async` issued on the same

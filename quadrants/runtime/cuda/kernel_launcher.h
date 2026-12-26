@@ -48,6 +48,22 @@ class KernelLauncher : public LLVM::KernelLauncher {
     char *arg_shadow{nullptr};
     std::size_t arg_shadow_cap{0};
     bool arg_shadow_valid{false};
+    // [M190] replay-channel arg-skip qualification: the (single) prebound ctx
+    // object this handle's device scratch + shadow are valid for. Eager launches
+    // use per-call ctx builders, so the eager path never matches (and never
+    // steals) the slot; a byte mismatch at the shadow falls through to the full
+    // path and re-qualifies. QD_LAUNCH_REPLAY_ARGFAST=0 reverts.
+    void *argfast_ctx{nullptr};
+    bool argfast_ok{false};
+    // [M192] rotating pinned transfer staging (QD_LAUNCHER_PINNED_XFER): the
+    // external-array transfer path issues H2DAsync straight from PAGEABLE host
+    // buffers -- on the legacy stream that serializes the whole queue (M190a
+    // nsys: ext_arr staging drains ~6ms/cycle). Four rotating pinned slots per
+    // handle widen the overwrite-before-complete margin; grow to max transfer
+    // size on demand. QD_LAUNCHER_PINNED_XFER=0 (default) reverts.
+    void *xfer_pin[4]{nullptr, nullptr, nullptr, nullptr};
+    std::size_t xfer_pin_cap{0};
+    int xfer_pin_idx{0};
   };
 
  public:

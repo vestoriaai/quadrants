@@ -5,9 +5,15 @@
 
 #include <climits>
 #include <cstdint>
+#include <cstdio>
 #include <vector>
 
 namespace quadrants::lang {
+// M197 T3: 捕获状态查询(定义于 program.cpp; 本 TU 未含 program.h, 局部声明
+// 同 metadata_publish.cpp 先例)。
+bool program_capture_depth();
+void *program_capture_stream();
+
 namespace cuda {
 
 CachedGraph::CachedGraph(std::size_t arg_buf_size,
@@ -70,6 +76,9 @@ CachedGraph::CachedGraph(std::size_t arg_buf_size,
 CachedGraph::~CachedGraph() {
   if (graph_exec) {
     CUDADriver::get_instance().graph_exec_destroy(graph_exec);
+  }
+  if (source_graph) {
+    CUDADriver::get_instance().graph_destroy(source_graph);
   }
   if (persistent_device_arg_buffer) {
     CUDADriver::get_instance().mem_free(persistent_device_arg_buffer);
@@ -244,7 +253,21 @@ void GraphManager::ensure_condition_kernel_loaded() {
     return;
 
   int cc = CUDAContext::get_instance().get_compute_capability();
-  if (cc < 90) {
+  // M197 十二轮(QD_GDW_NATIVE_COND=1 opt-in): 本机实证(CUDA 12.8+ 条件节点
+  // 全架构放宽; fwd D6 whole-form 于 SM8.6 + CUDA 13.2 生产投产业已直建
+  // conditional handle/节点 — program.cpp:1079, 无 SM 门) — cc<90 不再必然
+  // 回退 host do-while(每迭代 read_flag = async DtoH + 全排空, 4096×8 实测
+  // ~44µs/次 ≈ 0.35-0.7ms/cycle)。fatbin 现含 sm_80 SASS(本轮重生成, 见
+  // scripts/_fatbin_common.py opt-in)。默认行为不变; env 开启后 cc<90 亦尝试
+  // 加载, load 失败仍回退 host。
+  // §173 所有权归还: 生产姿态引擎侧默认 ON(load 失败仍回退 host do-while,
+  // 安全回落既有); =0 显式退出。原默认 OFF 由 mujoco_qd setdefault 手钉 —
+  // 消费者越权指派, 归位(裸装即生产形态)。
+  static const bool allow_pre_hopper_cond = [] {
+    const char *v = std::getenv("QD_GDW_NATIVE_COND");
+    return v == nullptr || v[0] != '0';
+  }();
+  if (cc < 90 && !allow_pre_hopper_cond) {
     QD_INFO(
         "CUDA graph conditional nodes require SM 9.0+, but this device is "
         "SM {}. Falling back to host-side do-while loop, which is slower.",
@@ -631,24 +654,88 @@ bool GraphManager::launch_cached_graph(CachedGraph &cached, LaunchContextBuilder
     CUDADriver::get_instance().memcpy_host_to_device_async(
         cached.persistent_device_arg_buffer, ctx.get_context().arg_buffer, cached.arg_buffer_size, stream);
   }
+  // M197 T3(rev-graph capture, 2026-12-23): 捕获窗内 cuGraphLaunch 非法
+  // (CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED=900, 实测)且使窗失效 → 后续发射
+  // 全部逃逸(首轮 rev-graph 探针实录: 图仅 17 kernel + 异步 ILLEGAL_ADDRESS)。
+  // 捕获分支: GetCaptureInfo(前沿) → 源图 child node(克隆内容, 依赖=前沿) →
+  // StreamUpdateCaptureDependencies(ADD) 更新前沿 → 窗内后续 op 保持对本图
+  // 依赖序。前置 H2DAsync 发布(计数槽/arg buffer)是流序 op, 自动排在前 ✓。
+  // yield 读回(同步 DtoH)窗内跳过(introspection 专用, 语义无涉)。
+  if (program_capture_depth() > 0) {
+    void *cap_stream = program_capture_stream();
+    uint32_t cap_status = 0;
+    unsigned long long cap_id = 0;
+    void *g_main = nullptr;
+    void **deps = nullptr;
+    std::size_t ndeps = 0;
+    auto cap_err = CUDADriver::get_instance().stream_get_capture_info_v2.call(
+        cap_stream, &cap_status, &cap_id, &g_main, &deps, &ndeps);
+    if (cap_err == 0 && g_main != nullptr && cached.source_graph != nullptr) {
+      void *child = nullptr;
+      auto add_err = CUDADriver::get_instance().graph_add_child_node.call(
+          &child, g_main, deps, ndeps, cached.source_graph);
+      if (add_err == 0 && child != nullptr) {
+        CUDADriver::get_instance().stream_update_capture_dependencies.call(
+            cap_stream, &child, 1, 0 /* CU_STREAM_UPDATE_CAPTURE_DEPENDENCIES_ADD */);
+      } else {
+        std::fprintf(stderr,
+                     "[t3-cond] graph_add_child_node err=%d child=%p (graph=%s "
+                     "nodes=%llu) — 发射被吞(既不执行也不入图!)\n",
+                     (int)add_err, child,
+                     cached.source_graph ? "ok" : "null",
+                     (unsigned long long)cached.num_nodes);
+      }
+    } else {
+      std::fprintf(stderr,
+                   "[t3-cond] capture-embed skip: cap_err=%d g_main=%p "
+                   "source_graph=%p status=%u — 发射被吞(既不执行也不入图!)\n",
+                   (int)cap_err, g_main,
+                   cached.source_graph ? "ok" : "null", cap_status);
+    }
+    used_on_last_call_ = true;
+    num_nodes_on_last_call_ = cached.num_nodes;
+    num_checkpoints_on_last_call_ = cached.num_checkpoints;
+    return true;
+  }
+
   CUDADriver::get_instance().graph_launch(cached.graph_exec, stream);
 
-  // Capture the post-launch yield_signal so introspection (and slice 2's GraphStatus) can see which cp_id yielded. The
-  // sync is heavy-handed but matches the rest of the launch path, which has been sync-by-default since
-  // `qd.kernel(graph=True)` shipped; slice 2 will move it onto the launch stream once `GraphStatus` requires async
-  // semantics.
+  // M197 T3(fwd 相位解堵, 2026-12-23): per-launch yield 内省读回是
+  // stream_synchronize + 同步 DtoH — 实测把 fwd 8 连发 launch 串行化成
+  // ~1.4ms/launch(nsys: 每步图 launch 后跟 4KB Unified DtoH + ~1.1ms 设备
+  // 空转 gap; 两臂既有成本, 25.02ms 基线内含)。现改惰性: launch 只标记
+  // pending, 真正的消费方(last_yield_cp_id_on_last_call getter — 仅显式
+  // yield_on= 核的 GraphStatus API; mujoco_qd 全域零用户)读时补做 sync+拷贝。
+  // 语义保持 on_last_call(中途再 launch 会覆盖 pending 与信号缓冲, 与旧行为
+  // 同值序); 计时面 launch 变纯异步。
   last_yield_cp_id_on_last_call_ = -1;
+  pending_yield_readback_ = false;
   if (cached.yield_signal_dev_ptr) {
-    CUDADriver::get_instance().stream_synchronize(stream);
-    int32_t signal = -1;
-    CUDADriver::get_instance().memcpy_device_to_host(&signal, cached.yield_signal_dev_ptr, sizeof(int32_t));
-    last_yield_cp_id_on_last_call_ = signal;
+    pending_yield_readback_ = true;
+    last_yield_signal_dev_ptr_ = cached.yield_signal_dev_ptr;
+    last_yield_readback_stream_ = stream;
+    used_on_last_call_ = true;
+    num_nodes_on_last_call_ = cached.num_nodes;
+    num_checkpoints_on_last_call_ = cached.num_checkpoints;
+    return true;
   }
 
   used_on_last_call_ = true;
   num_nodes_on_last_call_ = cached.num_nodes;
   num_checkpoints_on_last_call_ = cached.num_checkpoints;
   return true;
+}
+
+// M197 T3(2026-12-23): lazy yield-signal readback — see the getter comment in graph_manager.h. The sync + DtoH moved
+// out of launch_cached_graph (which serialized the fwd graph-launch burst) to the first consumer access.
+void GraphManager::consume_pending_yield_readback() const {
+  pending_yield_readback_ = false;
+  if (last_yield_signal_dev_ptr_ != nullptr) {
+    CUDADriver::get_instance().stream_synchronize(last_yield_readback_stream_);
+    int32_t signal = -1;
+    CUDADriver::get_instance().memcpy_device_to_host(&signal, last_yield_signal_dev_ptr_, sizeof(int32_t));
+    last_yield_cp_id_on_last_call_ = signal;
+  }
 }
 
 bool GraphManager::try_launch(int launch_id,
@@ -785,7 +872,8 @@ bool GraphManager::try_launch(int launch_id,
   // --- Instantiate ---
   CUDADriver::get_instance().graph_instantiate(&cached.graph_exec, graph, nullptr, nullptr, 0);
 
-  CUDADriver::get_instance().graph_destroy(graph);
+  // M197 T3: 源图保留(捕获窗内 launch 以 child graph node 嵌入用; 析构释放)。
+  cached.source_graph = graph;
 
   cached.num_nodes = total_nodes;
 

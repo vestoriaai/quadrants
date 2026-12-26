@@ -87,7 +87,75 @@ def build_wheel(python: Command) -> None:
         # ships under (manylinux / macOS).
         python("-m", "wheel", "tags", "--platform-tag", plat, "--remove", wheels[0])
 
+    wheels = glob.glob("dist/quadrants-*.whl")
+    if wheels:
+        _inject_wheel_provenance(wheels[0])
+
     _write_build_stamp(stamp)
+
+
+def _inject_wheel_provenance(wheel_path: str) -> None:
+    """W43B P0-wheel provenance (480 向前重认证前置件): write
+    ``<dist-info>/provenance.json`` into the built wheel — source commit, host,
+    toolchain identity, cmake flags, the native module's sha256 and the build
+    time. Read back at runtime via ``quadrants.provenance()`` so any installed
+    binary can self-attest which recipe produced it (dev79-recipe incident:
+    identical source, different recipe, different numerics — provenance closes
+    that blind spot)."""
+    import datetime
+    import hashlib
+    import json
+    import zipfile
+
+    def _git(*args: str) -> str:
+        out = subprocess.run(["git", *args], capture_output=True, text=True)
+        return out.stdout.strip()
+
+    # Locate the native module inside the wheel (largest .so/.pyd under
+    # quadrants/_lib/) and hash it from the archive.
+    so_name = None
+    so_best = -1
+    with zipfile.ZipFile(wheel_path) as zf:
+        for info in zf.infolist():
+            n = info.filename
+            if n.startswith("quadrants/_lib/") and (n.endswith(".so") or n.endswith(".pyd")):
+                if info.file_size > so_best:
+                    so_best = info.file_size
+                    so_name = n
+        provenance = {
+            "schema": "quadrants-provenance/1",
+            "source_commit": _git("rev-parse", "HEAD"),
+            "source_describe": _git("describe", "--always", "--tags"),
+            "source_dirty": bool(_git("status", "--porcelain")),
+            "host": platform.node(),
+            "platform": platform.platform(),
+            "cmake_args": os.environ.get("CMAKE_ARGS", ""),
+            "llvm_dir": os.environ.get("LLVM_DIR", ""),
+            "python": sys.version.split()[0],
+            "built_at": datetime.datetime.now().astimezone().isoformat(),
+            "native_module": so_name,
+            "native_module_sha256": None,
+        }
+        if so_name is not None:
+            provenance["native_module_sha256"] = hashlib.sha256(zf.read(so_name)).hexdigest()
+
+    provenance_path = None
+    with zipfile.ZipFile(wheel_path) as zf:
+        for n in zf.namelist():
+            if n.endswith(".dist-info/METADATA"):
+                provenance_path = n[: -len("METADATA")] + "provenance.json"
+                break
+    assert provenance_path is not None, f"no dist-info in {wheel_path}"
+
+    tmp = wheel_path + ".prov.tmp"
+    with zipfile.ZipFile(wheel_path) as zin, zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as zout:
+        for info in zin.infolist():
+            zout.writestr(info, zin.read(info.filename))
+        zout.writestr(provenance_path, json.dumps(provenance, indent=2, sort_keys=True))
+    os.replace(tmp, wheel_path)
+    print(f"[qd_build] provenance injected: {provenance_path} "
+          f"(commit {provenance['source_commit'][:12]}, "
+          f"so sha256 {(provenance['native_module_sha256'] or 'n/a')[:16]})")
 
 
 def setup_basic_build_env():

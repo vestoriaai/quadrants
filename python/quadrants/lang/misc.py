@@ -578,6 +578,24 @@ def init(
 
         _kernel_coverage.ensure_field_allocated()
 
+    # M197 第三轮(rev 尾方差根因): python GC 调优 — 启动集冻结 + gen0 阈值推迟。
+    # 稳态重放负载(反向分发层 ~4 万 getattr + ~2 万 list.append/cycle 的 python
+    # 分配)下, gen2 全堆扫描单次 ~36ms(4096-world 用例实测)直接体现为周期尾
+    # 离群(+9ms); freeze 把启动集移出扫描面, 阈值推迟 gen0 频率。纯 host 运行
+    # 时调优: 不触设备语义、不改编译/缓存键。§173 所有权归还: 默认 ON(=0 退
+    # 出) — 原默认 OFF 由 mujoco_qd setdefault 手钉, 归位(裸装即生产形态)。
+    # §173 判例: GC_TUNE(冻结 gc)× A84 池禁用(fresh 风暴)组合 = 大量流序
+    # 分配不回收 → cuMemFreeAsync CUDA_ERROR_ILLEGAL_ADDRESS 崩(batched
+    # nw16 实录; 池开命中复用下内存稳定, GC_TUNE=1 安全 — Y3 判例)。
+    # 池禁用已随 owner 化正确重做(fd85 基座分桶 FIFO + owner_id 单调)撤回,
+    # 默认按所有权契约保持 ON。QD_GC_TUNE=0 显式退出。
+    if os.environ.get("QD_GC_TUNE", "1") != "0":
+        import gc as _gc
+
+        _gc.collect()
+        _gc.freeze()
+        _gc.set_threshold(50000, 50, 50)
+
     return None
 
 

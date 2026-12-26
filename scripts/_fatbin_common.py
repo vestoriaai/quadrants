@@ -60,6 +60,11 @@ def _parse_version(version: str) -> tuple[int, ...]:
 def _parse_spec(spec: str) -> tuple[str, str, tuple[int, ...]]:
     """Split a toolkit spec like '==12.8' or '>=13.0' into (operator, version_str, version_tuple)."""
     op, version = spec[:2], spec[2:]
+    # M197 十二轮(本机 rig opt-in): QUADRANTS_FATBIN_ALLOW_NEWEST_TOOLKIT=1 时
+    # "==X.Y" 放宽为 ">=X.Y" — 本机只有 CUDA 13.2(r580 驱动), 无法装 12.8;
+    # 产物 driver floor 升至 r580, 仅限本 campaign 内部构建(分发构建保持 ==)。
+    if op == "==" and __import__("os").environ.get("QUADRANTS_FATBIN_ALLOW_NEWEST_TOOLKIT", "0") == "1":
+        op = ">="
     if op not in ("==", ">=") or not version:
         raise ValueError(f"invalid toolkit spec {spec!r}; expected '==X.Y' or '>=X.Y'")
     return op, version, _parse_version(version)
@@ -140,12 +145,21 @@ def _resolve_group_toolkit(spec: str, available: dict[str, str]) -> tuple[str, s
     A newer major is therefore treated as "not found" (raising MissingToolkitError) rather than silently used.
     """
     op, version, version_tuple = _parse_spec(spec)
+    # M197 十二轮 opt-in 续: 允许跨 major 兜底(仅 QUADRANTS_FATBIN_ALLOW_NEWEST_TOOLKIT=1;
+    # 本机唯一 toolkit 13.2, sm_80/90/100/120 用 13.2 构建 → driver floor r580,
+    # 本 campaign 内部 rig 可接受; 无 env 时保持原语义)。
+    _allow_newest = __import__("os").environ.get("QUADRANTS_FATBIN_ALLOW_NEWEST_TOOLKIT", "0") == "1"
     if op == "==":
         path = available.get(version)
-        return (path, version) if path else None
+        if path:
+            return (path, version)
+        if _allow_newest:
+            op, version_tuple = ">=", version_tuple
     major = version_tuple[0]
     satisfying = sorted(
-        (r for r in available if _parse_version(r) >= version_tuple and _parse_version(r)[0] == major),
+        (r for r in available if _parse_version(r) >= version_tuple
+         and (_parse_version(r)[0] == major
+              or (_allow_newest and __import__("os").environ.get("QUADRANTS_FATBIN_ALLOW_NEWEST_TOOLKIT", "0") == "1"))),
         key=_parse_version,
     )
     return (available[satisfying[0]], satisfying[0]) if satisfying else None

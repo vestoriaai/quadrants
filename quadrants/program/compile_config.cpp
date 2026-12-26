@@ -1,6 +1,7 @@
 #include "compile_config.h"
 
 #include <thread>
+#include <cstdlib>
 #include "quadrants/common/logging.h"
 #include "quadrants/rhi/arch.h"
 #include "quadrants/util/offline_cache.h"
@@ -23,6 +24,19 @@ CompileConfig::CompileConfig() {
   cfg_optimization = true;
   cfg_auto_skip_threshold = 50000;
   advanced_optimization_auto_skip_threshold = 150000;
+  // W43B P1-1: env knob for the advanced-optimization (simplify/CSE/
+  // extract_constant fixpoint) auto-skip threshold. DEFAULT UNCHANGED (150000)
+  // — the knob exists so the cold-compile vs steady-state perf trade can be
+  // measured without a rebuild; any default flip is a user-visible decision
+  // pending the A/B data. The threshold participates in the offline-cache key
+  // (offline_cache_util.cpp), so different knob values never cross-contaminate
+  // cached artifacts.
+  if (const char *v = std::getenv("QD_ADV_OPT_AUTO_SKIP_THRESHOLD")) {
+    const long n = std::atol(v);
+    if (n >= 0) {
+      advanced_optimization_auto_skip_threshold = (std::size_t)n;
+    }
+  }
   check_out_of_bound = false;
   serial_schedule = false;
   move_loop_invariant_outside_if = false;

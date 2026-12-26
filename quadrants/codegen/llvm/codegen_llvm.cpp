@@ -4368,6 +4368,10 @@ LLVMCompiledTask LLVMCompiledTask::clone() const {
 }
 
 LLVMCompiledKernel LLVMCompiledKernel::clone() const {
+  if (module == nullptr) {
+    // W43B P0-1b: metadata-only artifact carries no module.
+    return {tasks, nullptr};
+  }
   return {tasks, llvm::CloneModule(*module)};
 }
 

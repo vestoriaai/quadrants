@@ -268,6 +268,20 @@ bool AdStackCache::try_max_reducer_launch_cache_hit(
   return true;
 }
 
+bool AdStackCache::try_max_reducer_launch_cache_forced(
+    const void *launch_cache_key,
+    std::shared_ptr<const std::unordered_map<uint64_t, int64_t>> &out_result) {
+  if (launch_cache_key == nullptr) {
+    return false;
+  }
+  auto it = max_reducer_launch_cache_.find(launch_cache_key);
+  if (it == max_reducer_launch_cache_.end()) {
+    return false;
+  }
+  out_result = it->second.result;
+  return true;
+}
+
 void AdStackCache::record_max_reducer_launch_cache(const void *launch_cache_key,
                                                    const std::vector<const AdStackSizingInfo *> &ad_stacks,
                                                    std::shared_ptr<const std::unordered_map<uint64_t, int64_t>> result,
@@ -421,6 +435,35 @@ void AdStackCache::record_llvm_per_task_ad_stack(const void *attribs_key,
       LlvmPerTaskAdStackCacheEntry{std::move(offsets), std::move(max_sizes),  stride_combined,    stride_float,
                                    stride_int,         std::move(snode_gens), std::move(arg_gens)};
   any_recordings_ = true;
+}
+
+bool AdStackCache::try_llvm_per_task_ad_stack_cache_forced(const void *attribs_key,
+                                                           LaunchContextBuilder *ctx,
+                                                           LlvmPerTaskAdStackCacheEntry &out) {
+  auto it = llvm_per_task_ad_stack_cache_.find(attribs_key);
+  if (it == llvm_per_task_ad_stack_cache_.end()) {
+    return false;
+  }
+  const auto &entry = it->second;
+  // Pointer identity ONLY (no generation checks — see the header comment;
+  // the rev walk mutates ndarrays every launch so data gens always drift).
+  for (const auto &arg_tuple : entry.arg_gens) {
+    int arg_id = std::get<0>(arg_tuple);
+    void *recorded_devalloc = std::get<1>(arg_tuple);
+    void *current_devalloc = nullptr;
+    if (ctx != nullptr) {
+      ArgArrayPtrKey key{arg_id, TypeFactory::DATA_PTR_POS_IN_NDARRAY};
+      auto ap_it = ctx->array_ptrs.find(key);
+      if (ap_it != ctx->array_ptrs.end()) {
+        current_devalloc = ap_it->second;
+      }
+    }
+    if (current_devalloc != recorded_devalloc) {
+      return false;
+    }
+  }
+  out = entry;
+  return true;
 }
 
 bool AdStackCache::try_llvm_per_task_ad_stack_cache_hit(const void *attribs_key,

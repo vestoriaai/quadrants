@@ -3,6 +3,7 @@
 
 #include <unordered_map>
 #include <mutex>
+#include <cstdio>
 
 #include "quadrants/system/threading.h"
 #include "quadrants/rhi/cuda/cuda_driver.h"
@@ -184,6 +185,16 @@ void CUDAContext::launch(void *func,
 
   if (grid_dim > 0) {
     std::lock_guard<std::mutex> _(lock_);
+    // M197 T3(rev-graph capture 对账 trace, 2026-12-23): QD_T3_LAUNCH_TRACE=1
+    // 时窗内逐发射打印 stream_ vs 捕获流(stream_ 漂移 = 逃逸捕获窗, RELAXED
+    // 模式下立即执行不入图 — 17/72 对账的判别探针)。
+    if (program_capture_depth() > 0 && std::getenv("QD_T3_LAUNCH_TRACE") != nullptr) {
+      void *used = get_stream();
+      std::fprintf(stderr, "[t3-launch] k=%.*s used=%p stream_=%p cap=%p %s\n",
+                   (int)task_name.size(), task_name.data(), used, (void *)stream_,
+                   program_capture_stream(),
+                   used == program_capture_stream() ? "captured" : "ESCAPE");
+    }
     if (dynamic_shared_mem_bytes > 0) {
       if (dynamic_shared_mem_bytes > max_shared_memory_bytes_) {
         QD_ERROR(
@@ -193,8 +204,14 @@ void CUDAContext::launch(void *func,
       }
       driver_.kernel_set_attribute(func, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, dynamic_shared_mem_bytes);
     }
-    driver_.launch_kernel(func, grid_dim, 1, 1, block_dim, 1, 1, dynamic_shared_mem_bytes, stream_, arg_pointers.data(),
-                          nullptr);
+    // M197 T3(rev-graph capture 根修, 2026-12-23): R-DEF-4 get_stream() 单点
+    // 覆写漏掉了本发射点 — 裸 stream_ 在窗内若已被置回 legacy(会话流迁移后
+    // 任一 reset/回退路径), RELAXED 窗内发射全部逃逸(立即执行不入图; 实录
+    // 64×1 rev 链 50/72 逃逸 + 参数 HtoD 已入图不执行 → 逃逸核读未上传参数
+    // → 异步 ILLEGAL_ADDRESS, module_load_data_ex 表面化)。改走 get_stream():
+    // 窗内=捕获流, 窗外=恒等(resolve_context_stream), 逐位现状保证。
+    driver_.launch_kernel(func, grid_dim, 1, 1, block_dim, 1, 1, dynamic_shared_mem_bytes, get_stream(),
+                          arg_pointers.data(), nullptr);
   }
   if (profiler_)
     profiler_->stop(task_handle);

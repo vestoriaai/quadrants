@@ -2,6 +2,7 @@
 
 from quadrants.lang import device, impl, simt  # noqa: F401
 from quadrants.lang._fast_caching.function_hasher import pure  # noqa: F401
+from quadrants.lang.capture_if import *  # noqa: F401,F403 (feat/capture-if: qd.capture_if)
 from quadrants.lang._ndarray import *
 from quadrants.lang._ndrange import ndrange  # noqa: F401
 from quadrants.lang.buffer_view import *

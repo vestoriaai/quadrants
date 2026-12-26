@@ -126,6 +126,16 @@ class AdStackCache {
   bool try_llvm_per_task_ad_stack_cache_hit(const void *attribs_key,
                                             LaunchContextBuilder *ctx,
                                             LlvmPerTaskAdStackCacheEntry &out);
+  // M197 T3(rev-graph capture, 2026-12-23): capture-window forced hit — same
+  // lookup as try_llvm_per_task_ad_stack_cache_hit but WITHOUT the snode /
+  // ndarray data-generation checks (the rev walk mutates ndarrays every
+  // launch, so the data gens always drift; steady-state sizes are identical
+  // per calls_sig-guarded session). Pointer identity is still verified (the
+  // devalloc must match — the keep-pinning discipline guarantees it). Same
+  // discipline as try_max_reducer_launch_cache_forced (§T3 capture-cache).
+  bool try_llvm_per_task_ad_stack_cache_forced(const void *attribs_key,
+                                               LaunchContextBuilder *ctx,
+                                               LlvmPerTaskAdStackCacheEntry &out);
   void record_llvm_per_task_ad_stack(const void *attribs_key,
                                      std::vector<uint64_t> offsets,
                                      std::vector<uint64_t> max_sizes,
@@ -202,6 +212,13 @@ class AdStackCache {
   bool try_max_reducer_launch_cache_hit(const void *launch_cache_key,
                                         LaunchContextBuilder *ctx,
                                         std::shared_ptr<const std::unordered_map<uint64_t, int64_t>> &out_result);
+  // M197 T3(capture-mode, 2026-12-23): 无视 gen/依赖快照的直接命中 — 捕获窗内
+  // max-reducer 慢路径的同步 DtoH 非法(legacy 流 op), 确定性负载下历史结果
+  // 值恒(位级由三尺寸门链保证)。仅 QUADRANTS_ADSTACK_CAPTURE_CACHE=1 时被
+  // dispatch 捕获分支调用; 无条目返回 false(调用方毒化窗回退 eager)。
+  bool try_max_reducer_launch_cache_forced(
+      const void *launch_cache_key,
+      std::shared_ptr<const std::unordered_map<uint64_t, int64_t>> &out_result);
   // Aggregate every spec's observation deps (resolved via `lookup_max_reducer_reads`) into a deduplicated snapshot and
   // store `result` under `launch_cache_key`. Called at the end of every successful run of
   // `dispatch_max_reducers_for_tasks` (both full-cache-hit and any-cache-miss paths) so the next launch's

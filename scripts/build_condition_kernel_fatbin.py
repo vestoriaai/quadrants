@@ -25,7 +25,8 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 SRC = REPO_ROOT / "quadrants" / "runtime" / "cuda" / "graph_do_while_cond.cu"
 OUT_HEADER = REPO_ROOT / "quadrants" / "runtime" / "cuda" / "graph_do_while_cond_fatbin.h"
 
-SM_VERSIONS = [90, 100, 110, 120]
+# M197 十二轮: +80(RTX 3090 sm_86) — rev 侧 do-while 原生条件图
+SM_VERSIONS = [80, 90, 100, 110, 120]
 
 
 def main() -> None:

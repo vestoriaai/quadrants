@@ -1,10 +1,16 @@
 #include <chrono>
 #include <random>
+#include <fstream>
+#include <atomic>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <glob.h>
 
 #include "quadrants/runtime/cuda/jit_cuda.h"
 #include "quadrants/runtime/llvm/llvm_context.h"
 #include "quadrants/codegen/ir_dump.h"
 #include "quadrants/util/environ_config.h"
+#include "quadrants/util/io.h"
 #include "llvm/IR/LegacyPassManager.h"
 #include "llvm/Transforms/Scalar/LoopStrengthReduce.h"
 #include "llvm/Transforms/Scalar/EarlyCSE.h"
@@ -81,12 +87,17 @@ JITSessionCUDA::JITSessionCUDA(QuadrantsLLVMContext *tlctx,
   ptx_cache_config.offline_cache_path = config.offline_cache_file_path;
   int compute_capability = CUDAContext::get_instance().get_compute_capability();
   ptx_cache_ = std::make_unique<PtxCache>(ptx_cache_config, config, compute_capability);
+  // W43B P0-1: sibling directory of the ptx cache, keyed by the same PTX hash
+  // (plus the register-cap axis, see load_or_build_cubin).
+  cubin_cache_dir_ = join_path(config.offline_cache_file_path,
+                               fmt::format("cubin_cache_sm_{}", compute_capability));
 
   finalizer_ = std::make_unique<Finalizer>(ptx_cache_.get());
   program_impl_->register_needs_finalizing(finalizer_.get());
 }
 
-JITModule *JITSessionCUDA::add_module(std::unique_ptr<llvm::Module> M, int max_reg, bool /*cache*/) {
+JITModule *JITSessionCUDA::add_module(std::unique_ptr<llvm::Module> M, int max_reg, bool /*cache*/,
+                                      const std::string &kernel_key) {
   // Read through get_environ_config, as codegen_llvm.cpp does for QD_DUMP_IR and QD_LOAD_IR, so that a value of 0
   // turns the variable off here too rather than only its absence.
   const bool dump_ir = get_environ_config(DUMP_IR_ENV.data()) != 0;
@@ -112,7 +123,8 @@ JITModule *JITSessionCUDA::add_module(std::unique_ptr<llvm::Module> M, int max_r
     }
   }
 
-  auto ptx = compile_module_to_ptx(M);
+  std::string ptx_cache_key;  // W43B P0-1: filled by compile_module_to_ptx
+  auto ptx = compile_module_to_ptx(M, &ptx_cache_key);
   if (this->config_.print_kernel_asm) {
     static FileSequenceWriter writer("quadrants_kernel_nvptx_{:04d}.ptx", "module NVPTX");
     writer.write(ptx);
@@ -158,12 +170,6 @@ JITModule *JITSessionCUDA::add_module(std::unique_ptr<llvm::Module> M, int max_r
   QD_TRACE("Loading module...");
   [[maybe_unused]] auto _ = CUDAContext::get_instance().get_lock_guard();
 
-  constexpr int max_num_options = 8;
-  int num_options = 0;
-  uint32 options[max_num_options];
-  void *option_values[max_num_options];
-
-  // Insert options
   if (max_reg == 0) {
     // perf/chol-regcap (2026-12-02): 80-register cap for Cholesky SIMD kernels.
     // nvcc native A/B showed 0.0635 -> 0.0580 ms (RTX 3090, 4096x27x27), but the
@@ -179,19 +185,67 @@ JITModule *JITSessionCUDA::add_module(std::unique_ptr<llvm::Module> M, int max_r
       max_reg = chol_max_reg;
     }
   }
-  if (max_reg != 0) {
-    options[num_options] = CU_JIT_MAX_REGISTERS;
-    // Driver contract (cuda.h CU_JIT_MAX_REGISTERS "Option type: unsigned int",
-    // consumed via cuModuleLoadDataEx): optionValues entries are POINTERS to the
-    // values (upstream Taichi semantics). A previous round passed the value as
-    // the pointer, which the driver silently ignored — keep &max_reg.
-    option_values[num_options] = &max_reg;
-    num_options++;
+
+  // W43B P0-1 (cubin fast path): bypass the in-driver JIT (ptxas inside
+  // cuModuleLoadDataEx) by loading a cached precompiled cubin. Engaged only
+  // when offline_cache is on (disk-backed caches exist), QD_CUBIN_CACHE != 0
+  // (default on), and either a cached cubin exists or a usable ptxas was
+  // found. ANY failure falls through to the legacy PTX load below, so a
+  // machine without the toolchain runs byte-for-byte the old path. Note the
+  // register-cap axis (max_reg) participates in the cubin cache key, matching
+  // the CU_JIT_MAX_REGISTERS semantics of the driver-JIT path.
+  bool cubin_loaded = false;
+  if (this->config_.offline_cache && get_environ_config("QD_CUBIN_CACHE", 1) != 0) {
+    std::string cubin = load_or_build_cubin(ptx_cache_key, ptx, max_reg);
+    if (!cubin.empty()) {
+      CUDADriver::get_instance().module_load_data_ex(&cuda_module, cubin.c_str(), 0, nullptr, nullptr);
+      cubin_loaded = true;
+      // P0-1b: alias the cubin under the ARTIFACT's offline-cache key so the
+      // next process can register straight from key -> cubin (no LLVM).
+      if (!kernel_key.empty() && !cubin_file_exists(cubin_path_for_kernel(config_.offline_cache_file_path,
+                                                                          CUDAContext::get_instance().get_compute_capability(),
+                                                                          kernel_key))) {
+        const std::string alias = cubin_path_for_kernel(config_.offline_cache_file_path,
+                                                        CUDAContext::get_instance().get_compute_capability(),
+                                                        kernel_key);
+        quadrants::create_directories(cubin_cache_dir_);
+        std::ofstream ofs(alias, std::ios::out | std::ios::binary | std::ios::trunc);
+        if (ofs.is_open()) {
+          ofs.write(cubin.data(), (std::streamsize)cubin.size());
+        }
+      }
+      QD_TRACE("Loaded cached cubin for {} ({}B)", ptx_cache_key, cubin.size());
+    }
   }
 
-  QD_ASSERT(num_options <= max_num_options);
+  // P0-1b: direct-cubin registration — a metadata-only artifact (no LLVM
+  // module) MUST come with its transient cubin (staged by the manager).
+  if (!cubin_loaded && M == nullptr) {
+    QD_ERROR("add_module: metadata-only artifact without cubin (kernel_key={})", kernel_key);
+    return nullptr;
+  }
 
-  CUDADriver::get_instance().module_load_data_ex(&cuda_module, ptx.c_str(), num_options, options, option_values);
+  if (!cubin_loaded) {
+    constexpr int max_num_options = 8;
+    int num_options = 0;
+    uint32 options[max_num_options];
+    void *option_values[max_num_options];
+
+    // Insert options
+    if (max_reg != 0) {
+      options[num_options] = CU_JIT_MAX_REGISTERS;
+      // Driver contract (cuda.h CU_JIT_MAX_REGISTERS "Option type: unsigned int",
+      // consumed via cuModuleLoadDataEx): optionValues entries are POINTERS to the
+      // values (upstream Taichi semantics). A previous round passed the value as
+      // the pointer, which the driver silently ignored — keep &max_reg.
+      option_values[num_options] = &max_reg;
+      num_options++;
+    }
+
+    QD_ASSERT(num_options <= max_num_options);
+
+    CUDADriver::get_instance().module_load_data_ex(&cuda_module, ptx.c_str(), num_options, options, option_values);
+  }
   QD_TRACE("CUDA module load time : {}ms", (Time::get_time() - t) * 1000);
   // cudaModules.push_back(cudaModule);
   modules.push_back(std::make_unique<JITModuleCUDA>(cuda_module));
@@ -225,7 +279,8 @@ std::string convert(std::string new_name) {
   return new_name;
 }
 
-std::string JITSessionCUDA::compile_module_to_ptx(std::unique_ptr<llvm::Module> &module) {
+std::string JITSessionCUDA::compile_module_to_ptx(std::unique_ptr<llvm::Module> &module,
+                                                  std::string *cache_key_out) {
   QD_AUTO_PROF
   // Part of this function is borrowed from Halide::CodeGen_PTX_Dev.cpp
   if (llvm::verifyModule(*module, &llvm::errs())) {
@@ -270,6 +325,9 @@ std::string JITSessionCUDA::compile_module_to_ptx(std::unique_ptr<llvm::Module> 
   }
   std::string ptx_cache_key =
       ptx_cache_->make_cache_key(llvm_ir_str, fast_math_effective, fp_contract_override);
+  if (cache_key_out != nullptr) {
+    *cache_key_out = ptx_cache_key;  // W43B P0-1: cubin cache rides the same key
+  }
   std::optional<std::string> maybe_ptx = ptx_cache_->load_ptx(ptx_cache_key);
   if (maybe_ptx.has_value()) {
     QD_TRACE("Loaded PTX from cache for module {}", module->getName().str());
@@ -432,6 +490,189 @@ void append_compute_cache_bypass_nonce_if_disabled(std::string &ptx, const Compi
     return fmt::format("\n// quadrants-session-nonce: {}-{:08x}\n", static_cast<int64_t>(now), entropy);
   }();
   ptx.append(session_nonce);
+}
+
+// W43B P0-1: locate a usable ptxas binary. Priority: QD_PTXAS env override,
+// then well-known toolkit locations (highest CUDA-* version wins for the
+// ~/.local glob), then Triton's bundled ptxas next to the quadrants package.
+// Returns "" when nothing executable is found (=> legacy driver-JIT path).
+static std::string resolve_ptxas_path() {
+  auto is_exec = [](const std::string &p) {
+    return ::access(p.c_str(), X_OK) == 0;
+  };
+  if (const char *v = std::getenv("QD_PTXAS")) {
+    if (v[0] != '\0' && is_exec(v)) {
+      return v;
+    }
+  }
+  constexpr const char *kFixedCandidates[] = {
+      "/usr/local/cuda/bin/ptxas",
+      "/usr/local/cuda/bin/ptxas-13",
+      "/usr/local/cuda-13/bin/ptxas",
+      "/usr/local/cuda-12/bin/ptxas",
+  };
+  for (const auto *c : kFixedCandidates) {
+    if (is_exec(c)) {
+      return c;
+    }
+  }
+  // ~/.local/cuda-*/bin/ptxas — pick the highest version string.
+  std::string home_glob = std::string(std::getenv("HOME") ? std::getenv("HOME") : "") + "/.local/cuda-*/bin/ptxas";
+  glob_t g;
+  std::memset(&g, 0, sizeof(g));
+  if (::glob(home_glob.c_str(), 0, nullptr, &g) == 0 && g.gl_pathc > 0) {
+    std::string best;
+    for (size_t i = 0; i < g.gl_pathc; ++i) {
+      std::string p = g.gl_pathv[i];
+      if (is_exec(p) && p > best) {
+        best = p;
+      }
+    }
+    ::globfree(&g);
+    if (!best.empty()) {
+      return best;
+    }
+  }
+  // Triton's bundled ptxas, if quadrants is installed next to it.
+  if (const char *pkg = std::getenv("QD_PYTHON_PACKAGE_DIR")) {
+    std::string cand = fmt::format("{}/../triton/backends/nvidia/bin/ptxas", pkg);
+    if (is_exec(cand)) {
+      return cand;
+    }
+  }
+  return "";
+}
+
+std::string JITSessionCUDA::load_or_build_cubin(const std::string &ptx_cache_key,
+                                                const std::string &ptx,
+                                                int max_reg) {
+  // The register cap changes SASS, so it joins the key (mirrors the
+  // CU_JIT_MAX_REGISTERS option of the driver-JIT path).
+  std::string full_key = ptx_cache_key;
+  if (max_reg != 0) {
+    full_key += fmt::format("_r{}", max_reg);
+  }
+  const std::string cubin_path = join_path(cubin_cache_dir_, full_key + ".cubin");
+  {
+    // 1. Disk hit
+    std::ifstream ifs(cubin_path, std::ios::in | std::ios::binary);
+    if (ifs.is_open()) {
+      std::string cubin((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+      if (!cubin.empty()) {
+        return cubin;
+      }
+    }
+  }
+  // 2. Build with a bundled ptxas. Session-cached state so a broken/missing
+  // toolchain costs exactly one resolution and one failed spawn, not one per
+  // kernel.
+  static std::string ptxas_path = resolve_ptxas_path();
+  static int ptxas_state = 0;  // 0=untested, 1=ok, -1=broken
+  if (ptxas_path.empty()) {
+    return "";
+  }
+  if (ptxas_state == 0) {
+    std::string probe_cmd = fmt::format("'{}' --version > /dev/null 2>&1", ptxas_path);
+    ptxas_state = (std::system(probe_cmd.c_str()) == 0) ? 1 : -1;
+    if (ptxas_state == -1) {
+      QD_WARN("QD_CUBIN_CACHE: ptxas at '{}' failed --version; falling back to driver JIT", ptxas_path);
+    }
+  }
+  if (ptxas_state != 1) {
+    return "";
+  }
+
+  quadrants::create_directories(cubin_cache_dir_);
+  const std::string tmp_ptx = cubin_path + ".tmp.ptx";
+  const std::string tmp_cubin = cubin_path + ".tmp.cubin";
+  {
+    // The in-memory engine PTX carries the trailing NUL the driver contract
+    // expects (compile_module_to_ptx pushes '\0'); the ptxas CLI reads a FILE
+    // and treats an embedded NUL as premature EOF — strip it for the file.
+    std::string_view clean(ptx);
+    while (!clean.empty() && clean.back() == '\0') {
+      clean.remove_suffix(1);
+    }
+    std::ofstream ofs(tmp_ptx, std::ios::out | std::ios::binary | std::ios::trunc);
+    if (!ofs.is_open()) {
+      return "";
+    }
+    ofs.write(clean.data(), (std::streamsize)clean.size());
+    ofs.close();
+    if (!ofs) {
+      ::unlink(tmp_ptx.c_str());
+      return "";
+    }
+  }
+  int compute_capability = CUDAContext::get_instance().get_compute_capability();
+  std::string regcap;
+  if (max_reg != 0) {
+    regcap = fmt::format("--maxrregcount={} ", max_reg);
+  }
+  const std::string err_path = tmp_ptx + ".err";
+  std::string cmd = fmt::format("'{}' -arch=sm_{} {}-o '{}' '{}' 2>'{}'", ptxas_path, compute_capability, regcap,
+                                tmp_cubin, tmp_ptx, err_path);
+  const int rc = std::system(cmd.c_str());
+  std::string cubin;
+  if (rc == 0) {
+    std::ifstream ifs(tmp_cubin, std::ios::in | std::ios::binary);
+    if (ifs.is_open()) {
+      cubin = std::string((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    }
+  }
+  ::unlink(tmp_ptx.c_str());
+  if (rc != 0 || cubin.size() < 1024) {  // ELF header alone is never this small
+    // Keep the failure bounded: first 3 failures warn with the retained
+    // .err path so a toolchain/PTX-dialect mismatch is diagnosable without
+    // flooding the log on a 200-kernel scenario.
+    static std::atomic<int> warn_left{3};
+    if (warn_left.fetch_sub(1) > 0) {
+      std::string err_head;
+      {
+        std::ifstream efs(err_path, std::ios::in | std::ios::binary);
+        char buf[256] = {0};
+        efs.read(buf, sizeof(buf) - 1);
+        err_head = std::string(buf, (size_t)efs.gcount());
+      }
+      for (auto &ch : err_head) {
+        if (ch == '\n') {
+          ch = ' ';
+        }
+      }
+      QD_WARN("QD_CUBIN_CACHE: ptxas rc={} size={} key={} err: {}", rc, cubin.size(), full_key, err_head);
+    }
+    ::unlink(tmp_cubin.c_str());
+    ::unlink(err_path.c_str());
+    return "";  // fall through to legacy driver-JIT path
+  }
+  ::unlink(err_path.c_str());
+  // Publish atomically-ish: rename into place so concurrent readers never see
+  // a truncated cubin.
+  if (::rename(tmp_cubin.c_str(), cubin_path.c_str()) != 0) {
+    // Keep the in-memory copy usable for this session even if the publish
+    // fails (read-only cache dir etc.).
+    ::unlink(tmp_cubin.c_str());
+  }
+  return cubin;
+}
+
+std::string cubin_path_for_kernel(const std::string &offline_cache_path, int compute_capability,
+                                  const std::string &kernel_key) {
+  return join_path(offline_cache_path, fmt::format("cubin_cache_sm_{}", compute_capability),
+                   fmt::format("k_{}.cubin", kernel_key));
+}
+
+bool cubin_file_exists(const std::string &path) {
+  std::ifstream ifs(path, std::ios::in | std::ios::binary);
+  return ifs.is_open();
+}
+
+std::string cubin_file_read(const std::string &path) {
+  std::ifstream ifs(path, std::ios::in | std::ios::binary);
+  if (!ifs.is_open()) {
+    return "";
+  }
+  return std::string((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
 }
 
 std::unique_ptr<JITSession> create_llvm_jit_session_cuda(QuadrantsLLVMContext *tlctx,

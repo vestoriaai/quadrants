@@ -1,4 +1,7 @@
 #include "quadrants/program/sparse_matrix.h"
+#if defined(QD_WITH_CUDA)
+#include "quadrants/rhi/cuda/cuda_context.h"
+#endif
 
 #include <fstream>
 #include <sstream>
@@ -346,6 +349,10 @@ void CuSparseMatrix::build_csr_from_coo(void *coo_row_ptr, void *coo_col_ptr, vo
   // Step 1: Sort coo first
   cusparseHandle_t cusparse_handle = nullptr;
   CUSPARSEDriver::get_instance().cpCreate(&cusparse_handle);
+  // §173 流纪律: cusparse handle + D2D 显式绑定解析流(handle 缺省骑 legacy 流,
+  // 对 NON_BLOCKING 会话流零序; DtoD 同步档同病 — 4cb7100 同族根修)。
+  void *resolved_stream = CUDAContext::get_instance().get_stream();
+  CUSPARSEDriver::get_instance().cpSetStream(cusparse_handle, resolved_stream);
   cusparseSpVecDescr_t vec_permutation;
   cusparseDnVecDescr_t vec_values;
   void *d_permutation = nullptr, *d_values_sorted = nullptr;
@@ -365,7 +372,7 @@ void CuSparseMatrix::build_csr_from_coo(void *coo_row_ptr, void *coo_col_ptr, vo
   CUSPARSEDriver::get_instance().cpXcoosortByRow(cusparse_handle, rows_, cols_, nnz, coo_row_ptr, coo_col_ptr,
                                                  d_permutation, dbuffer);
   CUSPARSEDriver::get_instance().cpGather(cusparse_handle, vec_values, vec_permutation);
-  CUDADriver::get_instance().memcpy_device_to_device(coo_values_ptr, d_values_sorted, nnz * sizeof(float));
+  CUDADriver::get_instance().memcpy_device_to_device_async(coo_values_ptr, d_values_sorted, nnz * sizeof(float), resolved_stream);
   // Step 2: coo to csr
   void *csr_row_offset_ptr = nullptr;
   CUDADriver::get_instance().malloc(&csr_row_offset_ptr, sizeof(int) * (rows_ + 1));

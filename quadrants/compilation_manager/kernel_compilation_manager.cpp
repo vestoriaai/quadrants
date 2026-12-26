@@ -1,5 +1,11 @@
 #include "quadrants/compilation_manager/kernel_compilation_manager.h"
 
+#include "quadrants/util/environ_config.h"
+#if defined(QD_WITH_CUDA)
+#include "quadrants/rhi/cuda/cuda_context.h"
+#include "quadrants/runtime/cuda/jit_cuda.h"
+#endif
+
 #include "quadrants/analysis/offline_cache_util.h"
 #include "quadrants/codegen/compiled_kernel_data.h"
 #include "quadrants/util/offline_cache.h"
@@ -249,6 +255,9 @@ CompiledKernelData &KernelCompilationManager::cache_kernel(const std::string &ke
   k.metadata.size = 0;
   k.metadata.cache_mode = cache_mode;
   k.compiled_kernel_data = std::move(compiled_kernel_data);
+  // W43B P0-1b: remember the key this artifact lives under so the persisted
+  // metadata can alias its direct-cubin registration.
+  k.compiled_kernel_data->set_kernel_key(kernel_key);
   const auto &kernel_data = (caching_kernels_[kernel_key] = std::move(k));
   return *kernel_data.compiled_kernel_data;
 }
@@ -265,6 +274,30 @@ const CompiledKernelData *KernelCompilationManager::load_fast_cache(const std::s
 std::unique_ptr<CompiledKernelData> KernelCompilationManager::load_ckd(const std::string &kernel_key, Arch arch) {
   const auto filename = make_filename(kernel_key);
   if (std::ifstream ifs(filename, std::ios::in | std::ios::binary); ifs.is_open()) {
+#if defined(QD_WITH_CUDA)
+    // W43B P0-1b: direct-cubin fast path — when the key-aliased cubin exists,
+    // load metadata only (skip the .ll parse) and stage the cubin bytes for
+    // the launcher's module-less registration. Any mismatch falls back to the
+    // full LLVM load below.
+    if (arch == Arch::cuda && get_environ_config("QD_CUBIN_CACHE", 1) != 0) {
+      const std::string alias = cubin_path_for_kernel(
+          config_.offline_cache_path, CUDAContext::get_instance().get_compute_capability(), kernel_key);
+      std::string cubin = cubin_file_read(alias);
+      if (!cubin.empty()) {
+        CompiledKernelData::Err err;
+        auto ckd = CompiledKernelData::load(ifs, &err, /*with_module=*/false);
+        if (err == CompiledKernelData::Err::kNoError) {
+          ckd->set_kernel_key(kernel_key);
+          ckd->set_transient_cubin(std::move(cubin));
+          return ckd;
+        }
+        QD_DEBUG("Metadata-only load failed for {} ({}), falling back to full load", kernel_key,
+                 CompiledKernelData::get_err_msg(err));
+        ifs.clear();
+        ifs.seekg(0);
+      }
+    }
+#endif
     CompiledKernelData::Err err;
     auto ckd = CompiledKernelData::load(ifs, &err);
     if (err != CompiledKernelData::Err::kNoError) {

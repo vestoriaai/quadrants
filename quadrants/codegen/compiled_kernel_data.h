@@ -108,6 +108,9 @@ class CompiledKernelData {
   Err load(std::istream &is);
   Err dump(std::ostream &os) const;
 
+  // W43B P0-1b: metadata-only load — skip the derived-class src parse so the
+  // direct-cubin registration path never touches LLVM. Default = full load.
+
   virtual std::unique_ptr<CompiledKernelData> clone() const = 0;
 
   virtual Err debug_print(std::ostream &os) const {
@@ -126,7 +129,16 @@ class CompiledKernelData {
     return kernel_launch_handle_;
   }
 
-  static std::unique_ptr<CompiledKernelData> load(std::istream &is, Err *p_err);
+  static std::unique_ptr<CompiledKernelData> load(std::istream &is, Err *p_err, bool with_module = true);
+
+  // W43B P0-1b: the manager keys each artifact (and its direct-cubin alias)
+  // by the key THIS load/compile used; persisted in the qdc metadata so a
+  // later process can go straight from key to cubin without touching LLVM.
+  virtual void set_kernel_key(const std::string &) {}
+
+  // W43B P0-1b: process-only cubin bytes staged by the manager for the
+  // metadata-only load; never serialized.
+  virtual void set_transient_cubin(std::string) {}
 
   virtual std::string debug_dump_to_string() const {
     throw std::runtime_error("debug_dump_to_string not implemented");
@@ -135,7 +147,8 @@ class CompiledKernelData {
   static std::string get_err_msg(Err err);
 
  protected:
-  virtual Err load_impl(const CompiledKernelDataFile &file) = 0;
+  virtual Err load_impl(const CompiledKernelDataFile &file, bool with_module = true) = 0;
+
   virtual Err dump_impl(CompiledKernelDataFile &file) const = 0;
 
  private:

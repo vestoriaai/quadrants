@@ -14,6 +14,7 @@ import numpy as np
 
 import quadrants.types.primitive_types as types
 from quadrants import _snode
+from quadrants.ad._custom_vjp import get_custom_vjp  # direct submodule path (no package-attr circularity)
 from quadrants.lang import impl
 from quadrants.lang._ndarray import Ndarray
 from quadrants.lang.expr import Expr
@@ -293,6 +294,14 @@ class Tape:
                     self.loss.grad.fill_(1.0)
 
         for func, args in reversed(self.calls):
+            # Custom VJP registry (phase 1): registered primals replay through
+            # their registered vjp (same argument tuple) instead of the
+            # auto-generated adjoint — A86 invariant (ii) made explicit by the
+            # caller (see quadrants/ad/_custom_vjp.py).
+            _cvjp = get_custom_vjp(func)
+            if _cvjp is not None:
+                _cvjp(*args)
+                continue
             # we need to check whether "func" has "grad" attribute
             # since we insert write_int and write_float kernels to self.calls
             # e.g. x[()] = 0.0, this func has no grad attribute

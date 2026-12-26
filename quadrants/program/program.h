@@ -137,6 +137,12 @@ class QD_DLL_EXPORT Program {
 
   void dump_cache_data_to_disk();
 
+  // W43B P0-2: run the NeedsFinalizing chain (currently only PtxCache::dump).
+  // The A56 atexit hook flushes only the kernel-compilation-manager dump;
+  // without this the PTX cache is persisted only if ~Program (finalize)
+  // happens to run, which is order-dependent under interpreter shutdown.
+  void run_need_finalizing();
+
   const CompiledKernelData *load_fast_cache(const std::string &checksum,
                                             const std::string &kernel_name,
                                             const CompileConfig &compile_config,
@@ -415,6 +421,15 @@ class QD_DLL_EXPORT Program {
   // enter (or cannot legally run during) a capture. The window still ends
   // cleanly at step_capture_end (which reports -1).
   static void step_capture_poison(const std::string &reason);
+  // T3-P5(2026-12-23): 窗内毒标志查询 — 外源 raw 捕获窗(rev-graph)在实例化前
+  // 必须查询: transfers/unsafe op 毒化后的图含半捕获态, instantiate =
+  // libcuda 内部自旋锁解引用段错误(§161 实录)。与 step_capture_end 的
+  // g_step_capture_poisoned 检查同纪律。
+  static bool capture_poisoned();
+  // T3-P6(2026-12-23): 外部(python raw 窗)图的实例化入口 — 走与引擎图同一
+  // graph_instantiate_any 路径(QD_GRAPH_INSTANTIATE_FLAGS / M194 WithParams
+  // 逃逸门生效), 返回 exec 句柄; 失败返回 0。
+  static void *instantiate_graph_external(void *graph, unsigned long long flags);
   // CPU-10 补充 28: per-launch private-args mode (see program.cpp). The Python
   // capture driver toggles this around launches of kernels that run multiple
   // times per step with different args; the launcher then gives each such
@@ -523,6 +538,31 @@ class QD_DLL_EXPORT Program {
   bool step_while_nested_alloc(void *cond_array_dev, int32_t max_iterations);
   bool step_while_nested_begin();
   void step_while_nested_end();
+  // ---- feat/capture-if: wp.capture_if 对齐物 (capture_if_development_spec.md) ----
+  //
+  // 在活动 step_capture 窗口内插入 device 条件分支节点(condType=IF, 单体两
+  // 节点形态 —— CUDA 12.8/12.9 多体 reparent bug 回避, 同 warp):
+  //
+  //   insert: GetCaptureInfo -> 图+前沿 -> handle_create(default=0)
+  //           发射 set kernel(读条件数组 -> cudaGraphSetConditional)
+  //           GetCaptureInfo -> 前沿2 -> EndCapture 暂停
+  //           add IF 节点(双分支: 节点false 依 节点true) -> 体图句柄返回
+  //           (python 在此跑分支 callable —— 见 capture_if.py)
+  //   body_begin/body_end: 把捕获目标切到体图 / 关体图并校验非空
+  //   resume: BeginCaptureToGraph(main, [seed]) —— seed 传递性支配全部前序
+  //
+  // 与 step_while_nested 同一条条件节点管线(同 fatbin 模块、同 type-13 节点),
+  // 无循环簿记 scratch。失败 = poison 窗(python 报错, 调用方整段 eager 重跑;
+  // 捕获 ops 从未执行 —— exactly-once)。前置违例(非 cuda/无窗/参数坏)返回
+  // false 且不 poison 外层窗(house 纪律)。
+  bool capture_if_insert(intptr_t cond_array_dev, bool has_true, bool has_false,
+                         int64 *body_true_out, int64 *body_false_out);
+  bool capture_if_body_capture_begin(int64 body_graph);
+  bool capture_if_body_capture_end(int64 body_graph);
+  bool capture_if_resume();
+  // ensure_step_while_kernels_loaded + IF set kernels 就位判定(E2E 探测用;
+  // 顺便在窗外预载模块, 使窗内首插不在捕获态做 module load)。
+  bool capture_if_kernels_loaded();
   // Like step_capture_end, but additionally retains the materialized cuGraph
   // so step_graph_wrap_while can inject it as a child graph node. The handle
   // is launchable as usual (step_graph_launch). Must be paired with
@@ -634,6 +674,20 @@ class QD_DLL_EXPORT Program {
   // solver_niter 呈跨步陈旧值)。nested_end 成功恢复后置位; step_capture_end
   // 消费(单次自动发射)后与 step_capture_begin/abort 复位。
   bool step_while_nested_captured_{false};
+  // feat/capture-if: 暂停期状态(insert 与 resume 之间)。main_graph = 被暂停
+  // 的宿主图, seed_node = 最后加入的 IF 条件节点(resume 的依赖种子)。
+  struct CaptureIfPending {
+    bool active{false};
+    void *main_graph{nullptr};
+    void *seed_node{nullptr};
+  };
+  CaptureIfPending capture_if_pending_{};
+  // 捕获恢复种子账目(step_while_nested_begin / capture_if_insert 共同维护):
+  // 每次暂停后的恢复都以"最后一个显式节点"为 post 段依赖种子, 它传递性支配
+  // 暂停前的全部前沿 —— capture_if 嵌在 WHILE 体内时, nested_end 的恢复种子
+  // 必须升级为 IF 节点(否则 post 段与 IF 分支结构性并发)。无 capture_if 时
+  // 恒 = cond_node, 零行为变化。step_capture_end/abort 复位。
+  void *step_capture_resume_seed_{nullptr};
   // R2 freeze 上传专用 side stream(非 legacy, 非 capturing — 同步上传在
   // 捕获激活期从 legacy 流发起会触发 legacy 隐式同步语义 → 驱动段错误实测;
   // side stream + 同步等待 = 构建期立即执行且不与捕获交互)。
@@ -647,6 +701,11 @@ class QD_DLL_EXPORT Program {
   void *step_while_reset_func_{nullptr};
   void *step_while_cond_init_func_{nullptr};
   void *step_while_cond_tail_func_{nullptr};
+  // feat/capture-if: IF 分支 set kernels(同 fatbin 模块; 单线程发射,
+  // cudaGraphSetConditional 并发 UB 约束同 WHILE 族)。
+  void *capture_if_set_func_{nullptr};
+  void *capture_if_set_neg_func_{nullptr};
+  void *capture_if_set_two_func_{nullptr};
   void ensure_step_while_kernels_loaded();
 
  private:

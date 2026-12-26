@@ -36,6 +36,36 @@
 // behaviour (cuda_device_runtime_api.h:476), the same constraint the
 // graph_do_while condition kernels and the warp/mjwarp condition kernels
 // operate under (see _probe/d6_conditional_graph/d6_conditional_while.cu).
+//
+// capture_if (feat/capture-if): three IF-branch set kernels, same module.
+// The two-handle kernel writes both branch handles from one launch (two
+// sequential cudaGraphSetConditional calls in ONE thread are legal; warp's
+// set_conditional_if_else_handles_kernel does the same). Values are
+// normalized to 0/1: the IF node fires its body iff handle != 0, so this is
+// semantically identical to warp's raw `*value` passthrough for every
+// nonzero int32 bit pattern.
+
+// IF-only branch: handle = (cond[0] != 0).
+extern "C" __global__ void _qd_capture_if_set(cudaGraphConditionalHandle handle,
+                                              const int32_t *cond) {
+  cudaGraphSetConditional(handle, (*cond != 0) ? 1u : 0u);
+}
+
+// ELSE-only branch (no on_true): handle = (cond[0] == 0).
+extern "C" __global__ void _qd_capture_if_set_neg(cudaGraphConditionalHandle handle,
+                                                  const int32_t *cond) {
+  cudaGraphSetConditional(handle, (*cond == 0) ? 1u : 0u);
+}
+
+// Dual branch: one launch writes both handles (warp two-single-body-node
+// form; CUDA 12.8/12.9 mis-reparent multi-body IF nodes during instantiate,
+// fixed in 13.0 -- keep the portable shape for the 12.4+ driver range).
+extern "C" __global__ void _qd_capture_if_set_two(cudaGraphConditionalHandle handle_true,
+                                                  cudaGraphConditionalHandle handle_false,
+                                                  const int32_t *cond) {
+  cudaGraphSetConditional(handle_true, (*cond != 0) ? 1u : 0u);
+  cudaGraphSetConditional(handle_false, (*cond == 0) ? 1u : 0u);
+}
 
 #include <cstdint>
 #include <cuda_runtime.h>

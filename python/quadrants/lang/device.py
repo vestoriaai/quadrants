@@ -105,8 +105,10 @@ def capabilities_for_arch(arch) -> DeviceCapabilities:
             shared_memory_bytes=smem,
             subgroup_size=warp,
             # Program::step_capture_begin/end/abort (cuStreamBeginCapture
-            # window) 是 CUDA-only engine 件, 与 C++ 侧判定同源.
-            supports_graph_capture=True,
+            # window) 是 CUDA-only engine 件. §173 真值单源: 存在性经
+            # query_int64 键自 C++ 编译真值(与 step_capture_begin 同谓词),
+            # python 不再持硬表 True(双份漂移关闭, ledger :6121).
+            supports_graph_capture=bool(_qd_core.query_int64("supports_step_capture")),
             # §139 R1: f64 判定单点 = misc.is_dtype_supported(SPIR-V codegen
             # 同源原子事实), 本表为派生视图(各臂同式, 不再各自持硬表).
             supports_f64=is_dtype_supported(arch, f64),

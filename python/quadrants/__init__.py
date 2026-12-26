@@ -15,6 +15,49 @@ __version__ = (
 )
 __version_str__ = ".".join(map(str, __version__))
 
+
+def provenance():
+    """W43B P0-wheel: read ``<dist-info>/provenance.json`` written at wheel
+    build time (source commit, host, toolchain identity, cmake flags, native
+    module sha256, build time). Returns ``None`` when absent (source-tree
+    import or pre-provenance installs) — callers must treat None as
+    "unknown recipe", NOT as a verified build.
+
+    480 向前重认证前置件: dev79 判例 = 源树全同、配方不同、数值不同;
+    本接口让任意已装 wheel 可自证配方身份。
+    """
+    import json
+    import os
+
+    try:
+        from importlib.metadata import distributions
+
+        for dist in distributions():
+            try:
+                if (dist.metadata.get("Name") or "").lower() != "quadrants":
+                    continue
+            except Exception:  # noqa: BLE001 - malformed dist entries
+                continue
+            try:
+                # read_text resolves inside <dist-info>/ (locate_file resolves
+                # against site-packages root, so it is wrong for siblings).
+                raw = dist.read_text("provenance.json")
+                if raw:
+                    return json.loads(raw)
+            except Exception:  # noqa: BLE001
+                pass
+    except Exception:  # noqa: BLE001 - importlib.metadata unavailable
+        pass
+    # 兜底: 包目录旁 provenance.json (裸拷贝/editable 安装形态)
+    p = os.path.join(os.path.dirname(os.path.abspath(__file__)), "provenance.json")
+    try:
+        if os.path.exists(p):
+            with open(p, "rb") as f:
+                return json.loads(f.read().decode("utf-8"))
+    except Exception:  # noqa: BLE001 - provenance must never break import
+        pass
+    return None
+
 from quadrants import (
     ad,
     algorithms,

@@ -322,6 +322,11 @@ void CudaDevice::unmap(DeviceAllocation alloc) {
 void CudaDevice::memcpy_internal(DevicePtr dst, DevicePtr src, uint64_t size) {
   void *dst_ptr = static_cast<char *>(allocations_[dst.alloc_id].ptr) + dst.offset;
   void *src_ptr = static_cast<char *>(allocations_[src.alloc_id].ptr) + src.offset;
+  // §173 判定修正: 同步 DtoD(cuMemcpyDtoD_v2)= 宿主屏障 — 返回即完成, 任何
+  // 后续发射(含会话流)所见序正确, 与 4cb7100 教义(enqueue-and-return 的
+  // legacy 异步发射零序)不冲突, 保持原形。async 化首版会让 Ndarray::read 的
+  // map-after-copy 宿主读经 legacy 流 DtoH 读到未完成 staging(位变实录
+  // hash 471a/781e → 7332/aad2), 已回退。
   CUDADriver::get_instance().memcpy_device_to_device(dst_ptr, src_ptr, size);
 }
 

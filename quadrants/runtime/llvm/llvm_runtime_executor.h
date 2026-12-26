@@ -73,7 +73,8 @@ class LlvmRuntimeExecutor {
 
   // M120: |max_reg| > 0 applies CU_JIT_MAX_REGISTERS at module load (per-kernel
   // register cap; 0 keeps the default uncapped load).
-  JITModule *create_jit_module(std::unique_ptr<llvm::Module> module, int max_reg = 0);
+  JITModule *create_jit_module(std::unique_ptr<llvm::Module> module, int max_reg = 0,
+                               const std::string &kernel_key = "");
 
   JITModule *get_runtime_jit_module();
 
@@ -387,6 +388,16 @@ class LlvmRuntimeExecutor {
   DeviceAllocationUnique adstack_row_counters_alloc_ = nullptr;
   DeviceAllocationUnique adstack_bound_row_capacities_alloc_ = nullptr;
   std::size_t adstack_lazy_claim_capacity_{0};
+  // [M190] pinned constant stages for the per-launch lazy-claim reset. The reset
+  // contents are constants (zeros / UINT32_MAX); staging them in pinned host
+  // buffers lets the per-launch reset run as a stream-ordered ASYNC H2D on the
+  // current stream instead of a synchronous legacy-stream memcpy that drains
+  // the whole default-stream backlog (nsys M190 @4096x8: ~56 sync rounds/cycle
+  // == the +11ms/cycle host serialization). QD_ADSTACK_ASYNC_RESET=0 reverts.
+  void *lazy_claim_zero_pinned_{nullptr};
+  std::size_t lazy_claim_zero_cap_{0};
+  void *lazy_claim_umax_pinned_{nullptr};
+  std::size_t lazy_claim_umax_cap_{0};
 
   // Host-owned storage for the two per-launch adstack metadata arrays. We reuse these buffers across launches so
   // the device pointers we publish remain stable; they are grown (never shrunk) when a larger task is hit.

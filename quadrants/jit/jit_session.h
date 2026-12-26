@@ -26,7 +26,11 @@ class JITSession {
   JITSession(QuadrantsLLVMContext *tlctx, const CompileConfig &config);
 
   // Compile and load a module; cache requests compiled-byte reuse where supported (currently AMD only).
-  virtual JITModule *add_module(std::unique_ptr<llvm::Module> M, int max_reg = 0, bool cache = false) = 0;
+  // kernel_key (W43B P0-1b): the offline-cache key of the artifact this module
+  // belongs to, when known — the CUDA session persists a direct-cubin alias
+  // keyed by it so later processes can register without touching LLVM.
+  virtual JITModule *add_module(std::unique_ptr<llvm::Module> M, int max_reg = 0, bool cache = false,
+                                const std::string &kernel_key = "") = 0;
 
   // virtual void remove_module(JITModule *module) = 0;
 

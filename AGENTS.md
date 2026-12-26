@@ -46,3 +46,12 @@ Method names must start with a verb in the imperative, such as `get`, `create`, 
 Event callbacks may start with `on_` (including private names such as `_on_reset`). Names required by a base class, protocol, framework, or Python special method are also exempt from the imperative-verb requirement.
 
 Prefer explicit names over short names or abbreviations. For example, use `validate_and_get_final_field_names` rather than `final_field_names` when the method both validates fields and returns their names.
+
+## Machine memory safety for heavy compile/test runs (2026-12-22, mandatory)
+
+Three OOM incidents (two full-machine kills on 2026-12-20, one cgroup-ceiling SIGABRT on 2026-12-22) established this rule; this repo's multi-kernel probes and test suites are the main memory hogs on this machine.
+
+1. Wrap every compile-heavy run (test suites, batch runs, multi-kernel probes, benchmarks) in a cgroup ceiling: `systemd-run --user --scope -p MemoryMax=40G -p MemorySwapMax=0 -- <command>`. The machine has 62G RAM; the scope gets OOM-killed instead of the machine. **Final rule (user-mandated 1/3 rule, 2026-12-24): hard cap per scope = 1/3 of physical RAM = 20G (parallel or solo, max 2 windows); EVERY python/pytest/build invocation is wrapped with zero exceptions — judging 'heavy' by intuition failed twice (an unwrapped bare python hit 60.6GB anon-rss = global OOM killed the agent runtime); the zcode app scope additionally carries a 48G joint seatbelt ceiling (re-apply after app restarts).** Post-mortem: `journalctl --user --since <time> | grep -i oom`.
+2. Full-suite gates run **one pytest process per test file** (fresh cgroup each). In-process compiled kernels (LLVM sessions + runtime kernel cache) accumulate monotonically — a single cache=0 full-suite process hits ~40G at ~71% after ~3h. Precedent: `stage3_gate_dual_perfile.txt` (117 files x 2 anchors, 234 segments, zero aborts).
+3. Never share the offline cache across concurrent batch runs — run serially or with `QD_OFFLINE_CACHE=0` (shared-cache lock contention pollutes failure sets).
+4. An agent/session dying is not a machine crash: check `uptime -s`, `free -g`, and the journal first; if the machine is healthy, resume the agent from its transcript instead of restarting work from scratch.

@@ -727,6 +727,17 @@ def _register_exit_cache_dump() -> None:
                 prog.dump_cache_data_to_disk()
             except Exception:  # noqa: BLE001 - shutdown must not raise
                 pass
+            # W43B P0-2: flush the NeedsFinalizing chain (PtxCache::dump) here too,
+            # so the PTX cache persists on every graceful exit instead of only when
+            # ``~Program`` (finalize) happens to run — that ordering is not
+            # guaranteed at interpreter shutdown (see A56 above). Both dumps are
+            # idempotent: a later finalize sees empty buffers and no-ops. Older
+            # binaries without this export raise AttributeError and are skipped
+            # (status-quo behavior preserved).
+            try:
+                prog.run_need_finalizing()
+            except Exception:  # noqa: BLE001 - shutdown must not raise
+                pass
 
     atexit.register(_dump_caches_at_exit)
 
