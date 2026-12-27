@@ -244,6 +244,15 @@ try_launch/launch_cached_graph/yield DtoH 与 cuda 同构), 但本机无 AMD 硬
 - **capture-if 已并入**: squash 256d121 (原 feat/capture-if 三 commit 内容原样),
   `QD_CAPTURE_IF` 默认关 — 前文"可并"裁定兑现。480 载体二分嫌疑 (f8c920d /
   592f077) 已验证为误诊清除 (2026-12-26), default-on 前置解除。
+- **装轮验证清账 (2026-12-27)**: main 自建轮 (g5039e83, 隔离 venv) capture-if
+  套件 **9/9** (含窗内默认关响亮拒绝 / 捕获回放真值 / 重放再发射稳定 /
+  捕获 ≡ eager 逐位一致) + 标准冒烟 test_return **51/51** — 挂账清偿。过程中
+  发现 main squash 漏带 w43 线 spirv 两参签名修复 → **main tip 编译不过**
+  (codegen/spirv load_impl override 失配), 已补 5039e83 (与 39fb9b1 同款,
+  `with_module` 恒忽略)。运行注记: 构建入口为 `python -S -m qd_build.entry`
+  需 PATH 带 llvm cache bin + PYTHONPATH 带 bootstrap/3.13 (entry.py 无
+  `__main__` 守卫, `-m` 直跑只会空退出); 32 核冷全量构建需 MAKEFLAGS 限并行
+  (20G 帽内 -j6, 默认 -j32 会 OOM 杀 cc1plus)。
 - **§173 所有权归还**: 引擎域三件默认翻 ON (`QD_GDW_NATIVE_COND` /
   `QUADRANTS_ADSTACK_CAPTURE_CACHE` / `QD_GC_TUNE`, 均 =0 退出) — "裸装即生产"在引擎层
   成立; `supports_step_capture` 单源键落地 (见 §4.2), 本方案 capability 方向首件进线。
