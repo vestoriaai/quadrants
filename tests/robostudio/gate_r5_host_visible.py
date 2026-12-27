@@ -140,7 +140,15 @@ check(
 check("C5 opt-in ndarray flagged", hv._qd_host_visible is True and hv.arr.is_host_visible() is True)
 
 g = qd.ndarray(qd.f32, 16, needs_grad=True, host_visible=True)
-check("C5 grad buffer stays default", g.grad is not None and g.grad._qd_host_visible is False)
+# [ad-grad-hv] the grad companion follows the primal's host_visible placement
+# (default on; QD_AD_GRAD_HV=0 reverts to device-private companions) — the
+# gate pins the knob's CONTRACT so a silent divergence in either direction
+# is the bug, not a specific placement.
+import os as _os
+
+_expect_grad_hv = True if _os.environ.get("QD_AD_GRAD_HV", "1") != "0" else False  # primal is host_visible=True
+check("C5 grad buffer follows QD_AD_GRAD_HV policy",
+      g.grad is not None and g.grad._qd_host_visible is _expect_grad_hv)
 
 # to_numpy(dtype=...) still applies the cast on the fast path
 cast = hv.to_numpy(dtype=np.float64)

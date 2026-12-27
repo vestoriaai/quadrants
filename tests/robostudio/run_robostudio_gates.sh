@@ -23,6 +23,9 @@
 # head/serialize/body/read-only/computed-offset forms; unserialized loops
 # rebuild per-iteration, serialized loops keep pre-fix deterministic
 # semantics - ADJUDICATED R3 (2026-10-18), see the gate header).
+#   23 u1-arith  gate_u1_bool_arithmetic.py cpu+metal -> U1 GATE [arch]: PASS
+#                  (bool-mask mul lowers to OpLogicalAnd; u1 add loud rejection;
+#                   spirv u1-arithmetic defect fix line)
 #   7  C2        probe_spirv_vectorize.py metal    -> ALL PASS (bitwise scalar==vec)
 #   8  R5        gate_r5_host_visible.py metal     -> RESULT: PASS (byte parity +
 #                  relative perf pins; small readback <=x0.5 default, 64MB <=x1.2)
@@ -56,7 +59,7 @@ trap 'rm -rf "$TMP"' EXIT
 
 [[ -x "$PY" ]] || { echo "FATAL: no venv python at $PY (create .venv-consolidated, see docs/build_robostudio.md)" >&2; exit 1; }
 
-PASS=0; NFAIL=0; SKIP=0; TOTAL=22
+PASS=0; NFAIL=0; SKIP=0; TOTAL=23
 gate_pass() { echo "gate $1/$TOTAL [$2]: PASS"; (( PASS = PASS + 1 )); }
 gate_fail() { echo "gate $1/$TOTAL [$2]: FAIL -- $3"; (( NFAIL = NFAIL + 1 )); }
 gate_skip() { echo "gate $1/$TOTAL [$2]: SKIP -- $3"; (( SKIP = SKIP + 1 )); }
@@ -425,7 +428,7 @@ else
   elif wait_gpu_idle; then
     "${BVH_BORROW[@]}" "$PY" -u "$ROOT/tests/robostudio/gate_bvh.py" metal >"$TMP/g18_metal.log" 2>&1
     if (( $? == 0 )) && grep -q "RESULT: BVH GATE \[metal\]: ALL PASS" "$TMP/g18_metal.log"; then
-      echo "  bvh metal: ALL PASS"
+      G18=2; echo "  bvh metal: ALL PASS"
     else
       G18=0; echo "  bvh metal: expected ALL PASS:"; grep "^\[FAIL\]\|^RESULT" "$TMP/g18_metal.log" || tail -8 "$TMP/g18_metal.log"
     fi
@@ -523,6 +526,29 @@ if (( G22 == 3 || (G22 == 1 && G22_SKIP) )); then
                  || gate_pass 22 "metal fast_math flag (cpu strict + metal strict/fast)"
 else
   gate_fail 22 "metal fast_math flag" "see arms above"
+fi
+
+# Gate 23 (u1 bool arithmetic lowering): cmp-mask mul idiom must lower to
+# OpLogicalAnd (not OpIMul %bool = invalid SPIRV that segfaults the disabled-
+# validator optimizer); u1 add must be a loud named codegen error on the
+# SPIR-V (metal) path. One qd.init per process -> one process per arm.
+G23=0
+G23_SKIP=0
+"$PY" -u "$ROOT/tests/robostudio/gate_u1_bool_arithmetic.py" --arch cpu >"$TMP/g23_cpu.log" 2>&1 \
+  && grep -q "U1 GATE \\[cpu\\]: PASS" "$TMP/g23_cpu.log" && G23=$((G23 + 1)) \
+  || { echo "  u1-arith cpu arm: expected PASS:"; tail -6 "$TMP/g23_cpu.log"; }
+if (( ! METAL )); then
+  G23_SKIP=1; echo "  u1-arith metal arm: SKIP (metal unavailable on host)"
+else
+  "$PY" -u "$ROOT/tests/robostudio/gate_u1_bool_arithmetic.py" --arch metal >"$TMP/g23_metal.log" 2>&1 \
+    && grep -q "U1 GATE \\[metal\\]: PASS" "$TMP/g23_metal.log" && G23=$((G23 + 1)) \
+    || { echo "  u1-arith metal arm: expected PASS:"; tail -6 "$TMP/g23_metal.log"; }
+fi
+if (( G23 == 2 || (G23 == 1 && G23_SKIP) )); then
+  (( G23_SKIP )) && gate_pass 23 "u1 bool arithmetic lowering (cpu PASS; metal SKIP)" \
+                 || gate_pass 23 "u1 bool arithmetic lowering (cpu+metal)"
+else
+  gate_fail 23 "u1 bool arithmetic lowering" "see arms above"
 fi
 
 echo "UNION GATE: $PASS/$TOTAL PASS, $SKIP SKIP(host-face), $NFAIL FAIL"

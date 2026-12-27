@@ -341,6 +341,12 @@ if(QD_WITH_PYTHON)
     # nb::set_leak_warnings(false) would also silence unrelated default-domain extensions' diagnostics.
     nanobind_add_module(${CORE_WITH_PYBIND_LIBRARY_NAME} NB_DOMAIN quadrants NB_STATIC NOMINSIZE ${QUADRANTS_PYBIND_SOURCE})
 
+    # AppleClang 21(Xcode 26.6)的 -Warray-bounds 会命中 nanobind nb_func.h arg_data[-1]
+    # 容量探针惯用法;-Werror 下挡死绑定层编译,仅 Apple 平台关掉该告警。
+    if (APPLE)
+        target_compile_options(${CORE_WITH_PYBIND_LIBRARY_NAME} PRIVATE -Wno-array-bounds)
+    endif()
+
     # Remove symbols from static libs: https://stackoverflow.com/a/14863432/12003165
     if (LINUX)
         target_link_options(${CORE_WITH_PYBIND_LIBRARY_NAME} PUBLIC -Wl,--exclude-libs=ALL)

@@ -1,5 +1,5 @@
 <!-- INDEX — merged lines (newest last; each entry's full section via its header below) -->
-<!-- qd-copy-api 2ce5a850 · c2-emitter-fixes 83b2d1a2 · subgroup-cpu-support 8ebf8620 · reassociate-flag 19ff0276 · reassoc-subgroup-probe 9372c300 · r5-host-visible 67e27bc4 · spirv-vectorize 68bd7965 · algorithms-2 b12c125c · compiler-line 33e7dabf · n2-to-numpy-type 4a76ce7c · a10-nested-loop-raw c52711b5 · a19-stlf-fallback 3793c86d · a20-loop-var-scope 01d2037e · metal-i64 01d2037e · a7-m2-compound 869a00a0 · qd-native-bvh 76541b81 · cpu-head-state-per-iteration 4a400a11 · a32-static-return-order e0f35bdd · a34-bool-cast 91351dbd · a37-compile-uaf 4da921ff · familyr-realfunc-composite 57391b9f · audit-lint 2bb6b7f4 · ruff-import-sort 41175f2a · a46-recursion-guard 96cbd731 · a24-phase1-cfg-threshold 8ae3bfe4 · a47-float-parity 7a077591 · a45-normalize-parity【已回退】 · binary-identity 4e729612 · a56-fastcache-torch 68ce9b48 · a57-lowerast-usage e55c4c98 · a58-baseline-cleanup f4414e44 · render-perf e5015761 · residual-cleanup bc366ef7 · a63-scalarize-oor 233e60194 · a63-gdar-ndarray-scan 4e4573fb2 · a65-reverse-top-scalar 8e93b637d · a69-metal-fastmath 6bdba421b · a83-ib-dedup bcd2cbc79 -->
+<!-- qd-copy-api 2ce5a850 · c2-emitter-fixes 83b2d1a2 · subgroup-cpu-support 8ebf8620 · reassociate-flag 19ff0276 · reassoc-subgroup-probe 9372c300 · r5-host-visible 67e27bc4 · spirv-vectorize 68bd7965 · algorithms-2 b12c125c · compiler-line 33e7dabf · n2-to-numpy-type 4a76ce7c · a10-nested-loop-raw c52711b5 · a19-stlf-fallback 3793c86d · a20-loop-var-scope 01d2037e · metal-i64 01d2037e · a7-m2-compound 869a00a0 · qd-native-bvh 76541b81 · cpu-head-state-per-iteration 4a400a11 · a32-static-return-order e0f35bdd · a34-bool-cast 91351dbd · a37-compile-uaf 4da921ff · familyr-realfunc-composite 57391b9f · audit-lint 2bb6b7f4 · ruff-import-sort 41175f2a · a46-recursion-guard 96cbd731 · a24-phase1-cfg-threshold 8ae3bfe4 · a47-float-parity 7a077591 · a45-normalize-parity【已回退】 · binary-identity 4e729612 · a56-fastcache-torch 68ce9b48 · a57-lowerast-usage e55c4c98 · a58-baseline-cleanup f4414e44 · render-perf e5015761 · residual-cleanup bc366ef7 · a63-scalarize-oor 233e60194 · a63-gdar-ndarray-scan 4e4573fb2 · a65-reverse-top-scalar 8e93b637d · a69-metal-fastmath 6bdba421b · a83-ib-dedup bcd2cbc79 · u1-bool-arith 70a699be8 · msl-psb-load-temp (本线, sha 待 squash 回填) -->
 
 # robostudio_features.md — features ledger for robostudio-main
 
@@ -1697,6 +1697,17 @@ test_state_history_get_set`:旧 wheel = A19 assert 拒编译(FAIL);新 wheel =
 - **footprint**: quadrants/util/offline_cache.h +13/−1; tests/python/test_offline_cache.py +35。一次性实验脚本(编译分段探针/三臂指纹/GPU 批)按纪律未留仓, 数据台账 bench_artifacts/compile_eff_iter.log。
 - **限制/移交**: (1) qdcache kernel 键含构建身份 → wheel 升级后首次冷编译一次(~100s), 之后热; ptx_cache 键=LLVM IR 内容哈希, 跨构建内容同则键同。(2) 每进程剩余 ~4.6s = python materialize AST walk — fastcache(src_ll_cache L1/L2)是 `@qd.kernel(fastcache=True)` opt-in, robostudio 现有核全部裸 @qd.kernel(is_pure=False)→L1/L2 全关; robostudio 热核(TrajKin/DeviceLBFGS 主链 9 核)加 fastcache=True 可再省大部分 AST walk, 归 robostudio 落地。(3) bwd_vjp 单核编译 ~27s(IR pipeline)+AST walk 2.5s = SL/SP 静态展开 >50k 语句核的结构性成本, bwd_vjp 同名 hash cfg_optimization skipped ×7 = 单次编译内 full_simplify 7 相位各一(主线程 3 + codegen worker 4), 非重复编译; 砍展开=数值迁移风险, 归重认证流程裁决。(4) Pre-fix 写盘的 qdb 存的也是截断版本 → 修复后读侧截断对齐 → 旧元数据无缝延续(同版本=同 codegen)。
 - **状态**: landed-in-worktree(compile_eff 线); 门禁: test_return 51/51 绿 + union gate 17/22 PASS+4 SKIP(metal host-face)+1 FAIL(gate3 u8 torch-borrow preflight=本机既有环境缺口, 与基线逐项一致) + PTX sha256 对拍 + K=12 探针 x/f sha256 parity + 热缓存二遍主指标 5.07s。
+- **附注(2026-12-26 并发写损坏事故, 立此存照)**: 两个测试进程并发共享同一
+  qdcache 目录(root 全量套件 + per-arch 电池同时跑, kernel 键重叠)期间,
+  robostudio runtime 套件在 CPU KernelLauncher 内确定性 SIGSEGV(JIT 码
+  对 null 基址解引用, EXC_BAD_ACCESS @0x48); 隔离缓存目录后冷编译即愈
+  (同 wheel 同测试 1 passed)。废缓存目录中捕获到非 `T<hash>.qdc` 规范形
+  的撕裂文件名(`e343:T…qdc`/`e57:T…qdc`), mtime 全部落于两套件重叠窗口。
+  教训两条: (a) 运营纪律 — 一个缓存目录同一时刻只应有一个编译写者进程
+  (robostudio AGENTS "GPU 套件不得并行" 同源延伸到编译/缓存层);
+  (b) 鲁棒性缺口 — .qdc 载荷无完整性校验, 撕裂条目被静默 serve 成野指针
+  而非命名报错(与上游 spvtools ElementWidth 缺口同类, 最小接触面不触碰,
+  立此存照; 若上游加 checksum 随升级吸收)。
 
 ## q3-revert-480-door-break — QD_CTX_STAGING 条件体冻结块可移植性泛化回退(2026-12-14, robostudio devstrict 战役 P0 定罪, revert of 1d4cceb)
 - **描述**: 1d4cceb(Q3, QD_CTX_STAGING=auto|pinned|device) 的回退。robostudio 480 判定集(mp 240 + mb 240, panda stratified)实证: master 4a8d7ea wheel **mb 233/240(门≥237 FAIL) + mpinets 218/240(门≥231 FAIL)**, 对 dev65cert 归档 18 翻(mb: box_panda_flipped#29 att5→20 + cage_panda#16/22/25; mpinets: dresser_task_oriented 13L/cubby 1G)+ 110 accept-metadata drift; gA/gB 确定性对零翻转 = 确定性缺陷非竞争抖动。根因候选: kernel_launcher.cpp 条件体冻结块发射路径重构(HostMemoryPool 分配 + step_capture_poison 序列重排 + capture-arena 分支引入)扰动 CUDA 图捕获发射链 — **本机(RTX 3090) pinned 行为路径也翻**(QD_CTX_STAGING=1 不救), 非模式选择问题。
@@ -1710,8 +1721,81 @@ test_state_history_get_set`:旧 wheel = A19 assert 拒编译(FAIL);新 wheel =
 - **重落地要求**: rows 族发射税收益(−17.5%)需求**不被本 revert 丢弃** — 须以数值中性实现重新落地: alias 元数据只允许作用于不触浮点优化决策的域(如仅地址 LICM 且带全管线位级门), 或改为发射侧非 codegen 手段; 重落前置 = robostudio 480 双门 237/231 零翻转 + K=12 sha_probe 位级门全绿 + mujoqo rod 位级门复跑。
 - **状态**: reverted on fix/q3-revert-devstrict; 门禁: 与 Q3 revert 同批重编 wheel 后 robostudio 480 确认臂 + sha_probe 复验(见台账 iter2)。
 
+## u1-bool-arith — SPIR-V u1 (bool) 算术 lowering(mul=OpLogicalAnd, 其余响亮报错)
+- **描述**:`quadrants/codegen/spirv/spirv_operations.cpp` 算术族的 u1 (bool) 处理:
+  `SpirvOperations::mul` 由宏改显式函数, 操作数 dt 为 u1 时发 `OpLogicalAnd`
+  (taichi cmp 结果为 {0,1} 布尔, 乘积=合取; scalar 与 bool vector 通吃 —
+  SType.dt 承载分量 primitive, wide-chunk 路径与标量 visitor 同走此咽喉);
+  `add/sub/div/mod` 在 dt=u1 时 `QD_ERROR_IF` 响亮命名报错, 不再静默产出
+  非法模块。单文件修复, 调用侧 visitor 零改动, 零旗标零 cache-key 涉动。
+- **背景需求**:robostudio 0.1.dev102 wheel (macOS arm64): ik 内核 trust-region
+  接受掩码 `acc_tr = (pred > 0.0) * (rho >= rho_min)` (qd_kernels_nj.py:847,
+  bool×bool 无分支惯用法) 被发射为 `OpIMul %bool` = 结构性非法 SPIRV; opt
+  管线 validator 关闭 (spirv_codegen.cpp set_run_validator(false)), 无效模块
+  冲进 spvtools SimplificationPass 折叠, release 构建 assert 剥除后
+  `ElementWidth` 走 `AsInteger()->width()` 空指针读 (地址 0x24) = SIGSEGV。
+  robostudio 全机 metal 路径堵死: 480 跑批首个 IK 发射即崩、runtime
+  plan_position/graph 三测试段错误、batch_kin metal 臂不可达。归因链:
+  lldb frame0 folding_rules.cpp → 独立复现 (vendored tools 重建 spirv-as/opt
+  + 35-pass 管线复刻驱动) → 诊断构建类型打印 (kind=1=kBool, AsX 全不命中)
+  → 唯一罪犯 = before-opt 模块 `%tmp16247_u1 = OpIMul %bool` (行 16512)。
+- **状态**:landed(本线 commit; wheel 0.1.dev102+g2367071c4.d20261225 本机构建)。
+  门: union gate 23(新增, cpu+metal) PASS; 上游 test_return+test_matrix_return
+  55 passed; robostudio 侧本机全绿 — batch_kin 电池 metal+cpu 四臂 / 快层
+  cpu 191 passed / runtime 131 passed(原 3 SIGSEGV 全转绿)/ planning 410 /
+  collision 87 · kinematics 233 · reachability 54 / root 685(唯一 fail=
+  mico_ultra gallery 绝对路径 mesh 环境项, 与本线无关); 480 metal host 臂
+  双跑 gA/gB 零翻转零 drift (mb 213/240 + mpinets 224/240; host 臂形态,
+  认证双门 237/231 属 cuda+dev 形态 — cuda PTX 路径不经 SPIRV, 本线对
+  cuda 行为零改动, capif_dev100 的 235/229 问题归 wheel 谱系 stamp 重掷,
+  独立待归因)。
+- **附注**:上游 spvtools folding_rules `ElementWidth` 对非数值类型 release
+  assert 剥除后空指针解引用, 构成鲁棒性缺口(叠加本线 validator-off 管线)
+  — 立此存照不触碰(最小接触面); 若上游修则随 vendored 升级吸收。
+
+## msl-psb-load-temp — SPIRV-Cross MSL PhysicalStorageBuffer load 强制临时化
+- **描述**:`external/SPIRV-Cross/spirv_msl.cpp` `CompilerMSL::emit_instruction`
+  case OpLoad: 指针操作数 storage == PhysicalStorageBuffer 时
+  `forced_temporaries.insert(id)` — MSL 侧在该 load 定义点物化临时变量,
+  所有消费点消费同一快照。机理: MSL 后端对 volatile PhysicalStorageBuffer
+  load 走 lazy 转发(`should_forward`), 表达式在每个使用点重新解引用
+  (A5 per-access Volatile 的语义就是"每次使用都重读"); 当消费者是同一
+  buffer 的 store 时, intervening store 改变内存, 后续 use-site 的懒重读
+  拿到 post-store 值 — compare-swap 类模式(同一值先后两次 store)值被复制/
+  污染。强制临时恢复 SSA 快照语义: 定义点一次 volatile 读, 消费者不再
+  透过使用点重读越过 intervening store。
+- **背景需求**:robostudio 0.1.dev102 wheel (macOS): gate 18 (qd-native-bvh
+  borrow 形态) metal 臂 sort 段值污染 — A5 volatile 修复(producer 侧)
+  之后暴露的第二层: SPIRV 模块本身正确(每 load 带 Volatile|Aligned 4),
+  污染发生在 SPIRV→MSL 转译层的懒内联。定位链: probe_two_stores 最小复现
+  (两 store 同值, metal 读回首 store 位置的值错) → MSL 文本级对拍(修复前
+  use-site 重发 `(device int*)(...)[_106]` 解引用链, 修复后
+  `tmp38_i32 = (device int*)(...)[_106]` 定义点物化) → gate 18 standalone
+  ALL PASS。
+- **footprint**:external/SPIRV-Cross/spirv_msl.cpp +14;
+  tests/robostudio/run_robostudio_gates.sh(gate 18 metal 臂 ALL PASS 分支
+  漏置 `G18=2` 的 runner 计数 bug 顺修 — 此前 21/23 假失败之一源于此)。
+- **状态**:landed(本线 commit; wheel 0.1.dev103+g70a699be8.d20261226 本机
+  构建)。门: union gate 23/23 PASS(gate 8 与 gate 18 双修后); 上游
+  test_return+test_matrix_return 55 passed; robostudio 侧 dev103 wheel
+  电池 ALL ARMS PASS(metal+cpu) / 快层 cpu 191 passed / runtime 131
+  passed(缓存事故隔离后 + dual-arm approach 重试修) / planning 410 /
+  root 686 passed; 480 metal host 臂双跑 gA/gB 零翻转零 drift (mb
+  227/240 + mpinets 213/240 = 440/480, p50 mb 168.9/169.6ms · mpinets
+  79.6/80.7ms; host 臂形态 --opt auto→host)。跨 wheel 对 dev102_metal:
+  lost 14 / gained 17 (净 +3, 437→440) + drift 92 — 与 cuda capif_dev100
+  的 stamp 重掷签名同类: 本线 MSL 强制临时化改变 codegen 输出, metal
+  fastmath 下贴边题重掷属预期重滚, 内部复跑确定性不受影响; metal 臂无
+  认证双门 (237/231 属 cuda+dev 形态), cuda PTX 路径零改动。
+
+
 ## capture-if — `qd.capture_if` 设备条件分支用户面(2026-12-24, feat/capture-if, 未 squash)
 - **描述**: wp.capture_if 语义对齐物(上游源码逐条核对, 非 web 猜测): 活动整步捕获窗内 `qd.capture_if(condition, on_true, on_false)` 把分支 launch 段包进 device 条件图节点(CU_GRAPH_COND_TYPE_IF), 回放期设备侧零 host 同步分支执行。条件 = 数组**第一个元素** != 0(warp 对齐, 非 any-reduce — 多世界聚合是调用方前置 kernel 职责); eager 形态(无窗)= host 读回 + 分支执行(warp 同款, "零同步"只描述回放形态); 双分支 = 两个单体 IF 节点(CUDA 12.8/12.9 多体 reparent bug 回避, 同 warp)。机制: 与 step_while_nested 同一条条件节点管线(同 fatbin 模块 + type-13 节点 + 双段捕获形态), 新增 3 个 IF set kernels(`_qd_capture_if_set{,_neg,_two}`) + `graph_get_nodes` 驱动封装; 恢复种子账目 `step_capture_resume_seed_`(nested_begin/capture_if_insert 共同维护 — capture_if 嵌 WHILE 体内时 nested_end 恢复种子升级为 IF 节点, 防 post 段与 IF 分支结构性并发; 无 capture_if 时恒 = cond_node 零行为变化)。旋钮 `QD_CAPTURE_IF` 缺省关: 窗外 = eager 形态, 窗内 = 响亮拒绝(不 poison 外层窗 — 捕获窗内既不能同步读回也不能静默双分支)。文件: quadrants/program/program.{h,cpp}(+capture_if_insert/body_capture_begin/body_capture_end/resume/kernels_loaded + abort/end pending 清盘)、quadrants/rhi/cuda/cuda_driver_functions.inc.h(+1)、quadrants/runtime/cuda/graph_step_while_cond.{cu,fatbin.h}、quadrants/python/export_lang.cpp(+5 绑定)、python/quadrants/lang/capture_if.py(新)、lang/__init__.py(+1 星导出)、tests/python/test_capture_if.py(新 E2E)、docs/source/user_guide/graph.md(+用户面节)。
 - **背景需求**: mujoqo forward 路径 6 处条件消费候选(sensor._run_if_active、collision_flex 3 位点 _can_capture_if 形态、forward damping/sleep 守卫)目前恒跑保守态; A90 窗实证引擎已有 CU_GRAPH_NODE_TYPE_CONDITIONAL 机制(WHILE)但 forward 无用户面。上游参照 warp capture_if(context.py)+ wp_cuda_graph_insert_if_else(warp.cu)。
 - **数字(门禁 2026-12-24)**: ①test_return 51/51(dev102 wheel, 隔离 venv /tmp/qd_capif_venv); ②新 E2E tests/python/test_capture_if.py 9/9(旋钮缺省态与 QD_CAPTURE_IF=1 态双跑全绿; 回放期翻条件数组分支跟随 = 设备侧分支实证; capture 结果 == eager 逐位); ③robostudio 480: 本线对**本线 base** 逐题零翻转(cand dev102+g8e7c97842 vs base dev100+g96c68919d per-problem lost 0/gained 0, gA/gB 确定性对双臂各 0 翻转), **绝对门对 dev65cert 归档 = FAIL 但系 base 继承非本线引入** — 隔离链: dev79 wheel(poc venv, 1e9e630 同源)今日本机复跑 = 237/231 对归档零翻转(环境无罪) → 1e9e630..96c6891 之间的 M190/M192/M194/M197 引擎线携带 480 回归(mb 235/229, 6 翻签名 = master-tip 破门签名的温和子集: box_panda_flipped#29/cage_panda/dresser_task_oriented/cubby#17); QD_T3_CLEAN_CAPTURE=0 不恢复(exonerate M197 T3-P3), 载体候选 = 无旋钮行为变更两枚: f8c920d(R-DEF-1 skip 精化缓存)与 592f077(CUDAContext::launch 走 get_stream() 流解析变更); 载体二分 = M19x 线欠账, 归协调人裁决; ④K=12 sha_probe(probe_devcontract_kcheck K=12×16 态): base vs cand **ALL-BITWISE worst 0 ulp**; ⑤mujoqo rod 4 场景 40 步(0f018a7 git-archive 副本): rod/rod_articulated 全位同 + rod_twist(nw=4)全位同; rod_curved = 本底非确定(同 wheel 复跑即漂, nw=64/nw=4 皆然, world0 链+world0 qacc 全臂逐位稳, 且 base-vs-cand 一次配对全同) — 本底对照 exonerate; ⑥wheel: rm -rf build 全量重编双臂(base dev100+g96c68919d / cand dev102+g8e7c97842, manylinux tag, 干净树)装隔离 venv(/tmp/qd_capif_venv + /tmp/qd_capif_base_venv, uv venv + 本地 wheel; align41/align42 现役 venv 与任何现役 wheel 零接触)。
 - **状态**: 实现 + 门禁在 branch feat/capture-if(11cb8b7 设计 + 8e7c978 实现); 门①②④⑥ PASS + ③⑤ 本线零翻转 PASS/绝对门 FAIL 系 base 继承(见数字栏隔离链); 默认开裁决 = 待 base 480 归位后另议。
+
+## metal-ad-reverse-ordering — metal AD 反放游走错值双闸修复 + qdcache 跨构建隔离(2026-12-27, mujocoqd/cloud-dsw-bootstrap, darwin/arm64 本机)
+- **描述**: 合并 gitee/main 05093604a 后 metal 侧门禁出现游走错值。三层修复: ①`MetalStream::submit` 跨 cmdbuf 顺序化链 — Metal 单队列 FIFO 仅保证提交序、允许重叠执行, 而引擎全模型假设 "completion is in submission order"(flush 注释), 跨棒 RAW 依赖裸奔; MTLSharedEvent 链恢复按提交序串行完成(wait 位置无关实证: 永不满足 wait 编码在命令之后仍挂死整棒 → 编码点放 submit 内 finalize 之后即可; adstack sizer 合法的"后创建先提交"路径在提交序编号下天然正确, 创建序编号则会倒挂死锁 — 实测 `arm(19)→arm(20)→fin(21)→fin(20)` LIFO 提交), `QD_METAL_ORDERING_EVENT=0` 回退。②`Tape.grad` 入口 metal 门控设备排干(第二道闸): 事件链之上独立放大器仍有 ~2-3% x.grad 全零(逐 launch flush QD_GPU_TIME=2、关 QD_LAUNCH_REPLAY_FAST 均不消除, 通道未钉死 — 疑物理指针旁路 hazard tracking 的同棒/宿主通道), 前向→反放一次 wait_idle 两次实证 0/300+0/300; cpu/cuda 零触。③qdcache 目录按 `QD_COMMIT_HASH` 命名空间化(`compile_config.h` 默认路径): 版本门禁 Version=uint16[3]{0,1,0} 对全部 dev 构建相同 + cache key 未含二进制内容(cpu_head_state spec 在案), 跨 wheel(如 dev102/dev114 混装)互串; 旧共享目录留盘不删, 同 commit 多次构建仍共享。
+- **数字**: 合并后 6-file 门禁批次(test_return+matrix+capture_if+custom_vjp+graph_contract+tape_residual, cpu+metal 双 arch)失败率修复前 ~14%(3/21, 失败用例游走: custom_vjp_coexists / tape_residual unheld / register_vjp 对拍), 修复后 10/10 批次全绿 94 passed; 独立放大器(scale-chain Tape 循环)修复前 5/300、9/300、12/400(链) → 0/400(链+②) 且 QD_METAL_ORDERING_EVENT=0 下 0/300(②独立充分); sync 判别: tape 内一次 qd.sync() 即 0/300 × 2。
+- **状态**: landed(本线 commit; wheel dev114+g3d491cb9a.d20261227 本机); 挂账: ②的底层通道归因(物理指针旁路假说)待钉; CUDA 云端零触(②python 门控 arch==metal, ①仅 MetalStream 构造路径, ③目录策略全局但仅影响新构建缓存落点)。

@@ -195,10 +195,12 @@ void Program::launch_kernel_in_batch(const CompiledKernelData &compiled_kernel_d
 
 void Program::launch_kernel(const CompiledKernelData &compiled_kernel_data, LaunchContextBuilder &ctx) {
   // CPU-10 补充 26 (capture diag): per-launch current-stream trace
+#ifdef QD_WITH_CUDA
   if (std::getenv("QD_CAPTURE_BACKTRACE") != nullptr) {
     std::fprintf(stderr, "[lk] cur_stream=%p\n",
                  quadrants::lang::CUDAContext::get_instance().get_stream());
   }
+#endif
   // Diagnose-snapshot capture strategy depends on when the overflow check fires relative to ctx lifetime:
   //   - SPIR-V backends poll the overflow flag at `synchronize()` time, by which point the launch ctx is
   //     long gone; capture eagerly here, before the CPU launcher's `set_host_accessible_ndarray_ptrs`
@@ -782,7 +784,10 @@ struct GraphInstantiateParams {
   int result_out;
 };
 
-static uint32_t graph_instantiate_any(void **exec, void *graph) {
+// [[maybe_unused]]: 非 CUDA 构建下两个调用点(942/1006)随 #ifdef 裁剪, 无条件
+// Python 绑定 instantiate_graph_external 的 #else 分支也不经此函数。
+[[maybe_unused]] static uint32_t graph_instantiate_any(void **exec, void *graph) {
+#ifdef QD_WITH_CUDA
   static const unsigned long long flags = [] {
     const char *v = std::getenv("QD_GRAPH_INSTANTIATE_FLAGS");
     if (v == nullptr || v[0] == '\0') {
@@ -798,9 +803,14 @@ static uint32_t graph_instantiate_any(void **exec, void *graph) {
     return driver.graph_instantiate_with_params.call(exec, graph, &params);
   }
   return driver.graph_instantiate.call(exec, graph, nullptr, nullptr, 0);
+#else
+  *exec = nullptr;
+  return 0;
+#endif
 }
 
 void *Program::instantiate_graph_external(void *graph, unsigned long long flags) {
+#ifdef QD_WITH_CUDA
   CUDAContext::get_instance().make_current();
   // 旗标经 graph_instantiate_any 的一次性静态读, 无法按调用传 — 环境变量
   // 在进程首次实例化前设置即可(与 fwd 图同旋钮同值)。
@@ -808,6 +818,11 @@ void *Program::instantiate_graph_external(void *graph, unsigned long long flags)
   void *exec = nullptr;
   graph_instantiate_any(&exec, graph);
   return exec;
+#else
+  (void)graph;
+  (void)flags;
+  return nullptr;
+#endif
 }
 
 // A90 归因窗 (QD_GRAPH_DUMP, default-off): 整步捕获图只读拓扑 dump。
@@ -817,7 +832,7 @@ void *Program::instantiate_graph_external(void *graph, unsigned long long flags)
 // 产物: 每图一段文本(QD_GRAPH_DUMP=<path> 追加写; 否则 stderr)。
 // ---------------------------------------------------------------------------
 namespace {
-void qd_a90_dump_graph_recursive(void *graph, const char *label, int depth, FILE *out) {
+[[maybe_unused]] void qd_a90_dump_graph_recursive(void *graph, const char *label, int depth, FILE *out) {
   auto &driver = CUDADriver::get_instance();
   std::size_t nnodes = 0;
   if (driver.graph_get_nodes.call(graph, nullptr, &nnodes) != 0) {
@@ -1142,10 +1157,14 @@ std::vector<int32_t> Program::step_graph_while_dbg_read(int64 handle) {
   if (ptr == 0) {
     return {};
   }
+#ifdef QD_WITH_CUDA
   CUDAContext::get_instance().make_current();
   int32_t host[8] = {0, 0, 0, 0, 0, 0, 0, 0};
   CUDADriver::get_instance().memcpy_device_to_host.call(host, reinterpret_cast<void *>(ptr), sizeof(host));
   return std::vector<int32_t>(host, host + 8);
+#else
+  return {};
+#endif
 }
 
 bool Program::step_while_body_capture() {

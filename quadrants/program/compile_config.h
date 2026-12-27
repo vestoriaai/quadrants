@@ -1,5 +1,6 @@
 #pragma once
 
+#include "quadrants/common/commit_hash.h"
 #include "quadrants/rhi/arch.h"
 #include "quadrants/util/lang_util.h"
 
@@ -127,7 +128,15 @@ struct CompileConfig {
 
   // Offline cache options
   bool offline_cache{false};
-  std::string offline_cache_file_path{get_repo_dir() + "qdcache"};
+  // 跨 wheel 构建隔离(2026-12-27, metal AD 反放游走错值归因): 版本门禁 Version=
+  // uint16[3]{0,1,0} 对全部 dev 构建相同, 而 cache key 未含二进制内容
+  // (cpu_head_state spec 记录在案)——两枚不同 wheel(如 dev102/dev114)共享同一
+  // qdcache 时, 旧构建编译的 .qdc 以同键服务新进程, ABI 失配呈游走式非确定错值
+  // (本机混装期实测 6-file 门禁批次 ~20% 挂, 失败用例逐轮漂移)。目录按
+  // QD_COMMIT_HASH(逐构建由 CMake 配置生成)命名空间化, 跨构建结构性隔离;
+  // 旧共享目录 qdcache 不再读写(留盘不删), 同 commit 的多次构建仍共享缓存。
+  std::string offline_cache_file_path{get_repo_dir() + "qdcache-g" +
+                                      std::string(QD_COMMIT_HASH).substr(0, 12)};
   std::string offline_cache_cleaning_policy{"lru"};        // "never"|"version"|"lru"|"fifo"
   int offline_cache_max_size_of_files{100 * 1024 * 1024};  // bytes, default: 100MB
   double offline_cache_cleaning_factor{0.25};              // [0.f, 1.f]

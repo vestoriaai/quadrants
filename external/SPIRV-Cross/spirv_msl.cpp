@@ -9484,6 +9484,20 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
 	{
 		uint32_t id = ops[1];
 		uint32_t ptr = ops[2];
+
+		// Raw-buffer loads on MSL must materialize at their definition. The
+		// accesses are volatile (MoltenVK LICM workaround on the producer
+		// side, plus per-access Volatile masks), and a forwarded lazy load
+		// expression re-dereferences at each use — when a consumer is a
+		// store to the same buffer, that re-read happens after an
+		// intervening store and silently returns the post-store value
+		// (compare-swap patterns store the same value twice). Forcing the
+		// temporary keeps SSA semantics: one read at the load point, every
+		// consumer sees that snapshot.
+		const auto &ptr_type = expression_type(ptr);
+		if (ptr_type.pointer && ptr_type.storage == StorageClassPhysicalStorageBuffer)
+			forced_temporaries.insert(id);
+
 		if (is_tessellation_shader())
 		{
 			if (!emit_tessellation_io_load(ops[0], id, ptr))

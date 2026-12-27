@@ -7,9 +7,19 @@ Value SpirvOperations::popcnt(Value x) {
   return ir_.make_value(spv::OpBitCount, x.stype, x);
 }
 
+// SPIR-V arithmetic (OpIAdd/OpIMul/...) requires integer or float operand
+// types; taichi's u1 lowers to OpTypeBool, for which only the logic family
+// is legal. taichi cmp results are {0,1} booleans, so u1 mul is exactly
+// OpLogicalAnd; add/sub/div/mod on u1 have no faithful lowering without
+// inventing wrap semantics and fail loudly here — the opt pipeline runs
+// with the validator disabled, so an invalid module would otherwise crash
+// the optimizer (ElementWidth on a non-numeric type) instead of erroring.
 #define DEFINE_SPIRV_BINARY_USIGN_OP(_OpName, _Op)         \
   Value SpirvOperations::_OpName(Value a, Value b) {       \
     QD_ASSERT(a.stype.id == b.stype.id);                   \
+    QD_ERROR_IF(a.stype.dt->is_primitive(PrimitiveTypeID::u1), \
+                "SPIR-V codegen: u1 arithmetic '{} unsupported; lower it explicitly (bool mul = OpLogicalAnd)", \
+                #_OpName);                                 \
     if (is_integral(a.stype.dt)) {                         \
       return ir_.make_value(spv::OpI##_Op, a.stype, a, b); \
     } else {                                               \
@@ -21,6 +31,9 @@ Value SpirvOperations::popcnt(Value x) {
 #define DEFINE_SPIRV_BINARY_SIGN_OP(_OpName, _Op)           \
   Value SpirvOperations::_OpName(Value a, Value b) {        \
     QD_ASSERT(a.stype.id == b.stype.id);                    \
+    QD_ERROR_IF(a.stype.dt->is_primitive(PrimitiveTypeID::u1), \
+                "SPIR-V codegen: u1 arithmetic '{} unsupported; lower it explicitly", \
+                #_OpName);                                  \
     if (is_integral(a.stype.dt) && is_signed(a.stype.dt)) { \
       return ir_.make_value(spv::OpS##_Op, a.stype, a, b);  \
     } else if (is_integral(a.stype.dt)) {                   \
@@ -33,11 +46,24 @@ Value SpirvOperations::popcnt(Value x) {
 
 DEFINE_SPIRV_BINARY_USIGN_OP(add, Add);
 DEFINE_SPIRV_BINARY_USIGN_OP(sub, Sub);
-DEFINE_SPIRV_BINARY_USIGN_OP(mul, Mul);
 DEFINE_SPIRV_BINARY_SIGN_OP(div, Div);
+
+Value SpirvOperations::mul(Value a, Value b) {
+  QD_ASSERT(a.stype.id == b.stype.id);
+  if (a.stype.dt->is_primitive(PrimitiveTypeID::u1)) {
+    return ir_.make_value(spv::OpLogicalAnd, a.stype, a, b);
+  }
+  if (is_integral(a.stype.dt)) {
+    return ir_.make_value(spv::OpIMul, a.stype, a, b);
+  }
+  QD_ASSERT(is_real(a.stype.dt));
+  return ir_.make_value(spv::OpFMul, a.stype, a, b);
+}
 
 Value SpirvOperations::mod(Value a, Value b) {
   QD_ASSERT(a.stype.id == b.stype.id);
+  QD_ERROR_IF(a.stype.dt->is_primitive(PrimitiveTypeID::u1),
+              "SPIR-V codegen: u1 arithmetic 'mod unsupported; lower it explicitly");
   if (is_integral(a.stype.dt) && is_signed(a.stype.dt)) {
     // FIXME: figure out why OpSRem does not work
     return sub(a, mul(b, div(a, b)));

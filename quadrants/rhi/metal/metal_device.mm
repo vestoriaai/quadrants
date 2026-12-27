@@ -1381,7 +1381,14 @@ MTLCommandBuffer_id MetalCommandList::finalize() {
 }
 
 MetalStream::MetalStream(const MetalDevice &device, MTLCommandQueue_id mtl_command_queue, bool owns_queue)
-    : device_(&device), mtl_command_queue_(mtl_command_queue), owns_queue_(owns_queue) {}
+    : device_(&device), mtl_command_queue_(mtl_command_queue), owns_queue_(owns_queue) {
+  // 跨 cmdbuf 顺序化链开关(QD_METAL_ORDERING_EVENT=0 = 逐字回退裸重叠时序)。
+  if (std::getenv("QD_METAL_ORDERING_EVENT") != nullptr &&
+      std::string(std::getenv("QD_METAL_ORDERING_EVENT")) == "0") {
+    return;
+  }
+  ordering_event_ = [device.mtl_device() newSharedEvent];
+}
 MetalStream::~MetalStream() { destroy(); }
 
 MetalStream *MetalStream::create(const MetalDevice &device) {
@@ -1394,6 +1401,10 @@ MetalStream *MetalStream::create_with_external_queue(const MetalDevice &device, 
 void MetalStream::destroy() {
   if (!is_destroyed_) {
     command_sync();
+    if (ordering_event_ != nullptr) {
+      [ordering_event_ release];
+      ordering_event_ = nullptr;
+    }
     if (owns_queue_) {
       [mtl_command_queue_ release];
     }
@@ -1412,6 +1423,21 @@ StreamSemaphore MetalStream::submit(CommandList *cmdlist, const std::vector<Stre
   MetalCommandList *cmdlist2 = (MetalCommandList *)cmdlist;
 
   MTLCommandBuffer_id cmdbuf = [cmdlist2->finalize() retain];
+  // 跨 cmdbuf 顺序化链(2026-12-27, metal AD 反放游走错值修复): Metal 单队列只保证
+  // cmdbuf 的提交顺序, 不保证前棒完成后才开始下一棒(允许重叠执行), 而引擎全模型
+  // 假设 "completion is in submission order"(GfxRuntime flush 注释), 跨棒 RAW 依赖
+  // 因此裸奔 —— metal AD 反放实测 1.7-3% 游走错值(反向核读到前向未写入的零页
+  // residual, x.grad 全零; 独立放大器 300 轮可复现, tape 内插一次 qd.sync() 即全绿)。
+  // 修复 = MTLSharedEvent 链: 每棒提交时(encodeWait 对整棒生效, 与编码位置无关,
+  // 已用永不满足 wait 探针实证)先 wait 上一棒完成值、结束时 signal 下一值, 恢复
+  // 严格按提交序串行完成的语义。GPU 侧等待, host 提交流水线不受阻; 依赖关系
+  // 天然正确 —— adstack sizer 等合法的"后创建先提交"路径, 提交序即其真实依赖序。
+  // QD_METAL_ORDERING_EVENT=0 = 逐字回退裸重叠时序(bisect 旋钮)。
+  if (ordering_event_ != nullptr) {
+    [cmdbuf encodeWaitForEvent:ordering_event_ value:ordering_value_];
+    [cmdbuf encodeSignalEvent:ordering_event_ value:ordering_value_ + 1];
+    ordering_value_ += 1;
+  }
   // A72 kernel profiler: a command buffer tagged by begin_profiler_scope carries
   // exactly one task (GfxRuntime flushes per task in profiler mode), so its
   // GPUStartTime/GPUEndTime span is that kernel's GPU time. The completion handler

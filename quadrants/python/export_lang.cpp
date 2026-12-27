@@ -596,8 +596,12 @@ void export_lang(nb::module_ &m) {
       // Same resolution the internal launcher uses (program.cpp launch_kernel).
       .def("get_current_cuda_stream",
            [](Program * /*p*/) {
+#ifdef QD_WITH_CUDA
              return reinterpret_cast<uint64>(
                  quadrants::lang::CUDAContext::get_instance().get_stream());
+#else
+             return static_cast<uint64>(0);
+#endif
            })
       // T3-P8(2026-12-23): ndarray 物理连续 memcpy D2D — 引擎当前流
       // (capture 窗内 = 捕获流 → 图 memcpy 节点), dlpack 同款 raw-ptr 解析。

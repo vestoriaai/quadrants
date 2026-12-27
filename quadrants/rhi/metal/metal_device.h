@@ -34,6 +34,7 @@ DEFINE_METAL_ID_TYPE(MTLComputePipelineState);
 DEFINE_METAL_ID_TYPE(MTLRenderPipelineState);
 DEFINE_METAL_ID_TYPE(MTLCommandQueue);
 DEFINE_METAL_ID_TYPE(MTLCommandBuffer);
+DEFINE_METAL_ID_TYPE(MTLSharedEvent);
 DEFINE_METAL_ID_TYPE(MTLBlitCommandEncoder);
 DEFINE_METAL_ID_TYPE(MTLComputeCommandEncoder);
 DEFINE_METAL_ID_TYPE(MTLRenderCommandEncoder);
@@ -482,6 +483,10 @@ class MetalStream final : public Stream {
   MTLCommandQueue_id mtl_command_queue_;
   std::vector<MTLCommandBuffer_id> pending_cmdbufs_;
   uint64_t gpu_time_seq_ = 0;  // QD_GPU_TIME debug sequence counter
+  // 跨 cmdbuf 顺序化链(MTLSharedEvent, 详见 MetalCommandList::arm_ordering 注释);
+  // nullptr = 链关闭(QD_METAL_ORDERING_EVENT=0 或事件创建失败)。
+  MTLSharedEvent_id ordering_event_{nullptr};
+  uint64_t ordering_value_{0};
   bool owns_queue_{true};
   bool is_destroyed_{false};
 };

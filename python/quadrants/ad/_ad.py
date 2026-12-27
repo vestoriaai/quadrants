@@ -325,6 +325,16 @@ class Tape:
         assert self.entered, "Before evaluating gradients tape must be entered."
         assert not self.gradient_evaluated, "Gradients of grad can be evaluated only once."
 
+        # Metal AD 反放边界同步(2026-12-27, 游走错值修复的第二道闸): 即便有跨 cmdbuf
+        # 顺序化链(MetalStream::submit 的 MTLSharedEvent 链), metal 独立放大器仍有
+        # ~2-3% x.grad 全零(反向核读到前向未写入的零页 residual; 逐 launch flush /
+        # 关重放快路径均不消除, 而 tape 内一次 qd.sync() 两次实证 0/300 —— 竞态在
+        # 事件链不可达的通道, 疑物理指针旁路 hazard tracking 的同棒/宿主通道)。
+        # 前向到反放的设备级排干是最小正确性保障: 每个 Tape.grad 一次 wait_idle,
+        # 反放本身的开销量级远大于此; cpu/cuda 路径零触。
+        if impl.current_cfg().arch is not None and impl.current_cfg().arch.name == "metal":
+            impl.get_runtime().sync()
+
         # Detach the tape before evaluating gradients. Grad functions (grad_for
         # blocks, host-side FD reruns) launch forward kernels legitimately; with
         # the tape still mounted those launches were appended to self.calls and
