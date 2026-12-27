@@ -65,3 +65,11 @@ The primary checkout (`/home/qwe/src/test_mj/repos/quadrants`) is an integration
 - Work lands on `main` only via squash merge of the worktree branch; pre-squash gates run from the worktree, not the main checkout.
 - If you catch yourself editing files or producing artifacts in the main checkout, stop and relocate to a worktree first. Evidence/artifacts accidentally produced there must be moved out to the owning worktree.
 - Precedent: the A91② engine-side pilot (`feat/tape-snapshot-api`) was developed directly in the main checkout — corrected 2026-12-27 by giving the branch its own worktree (`/home/qwe/src/test_mj/wt/qd_tape`) and restoring the main checkout to a clean `main`.
+
+## Single-file line cap: 800 lines (2026-12-27, user-mandated)
+
+One source file must stay within a hard cap of 800 lines.
+
+- New files must not exceed the cap. Legacy over-cap files are split mechanically in the campaign window that touches them — no bulk retroactive splitting.
+- Mechanical split discipline: move whole top-level blocks byte-for-byte plus import wiring only (zero function-body edits, zero renames, zero signature changes, zero logic reordering). The facade file stays a pure re-export with getattr/setattr delegation; consumers must not break — residual monkeypatch surfaces stay live through cross-module dynamic delegation (a facade setattr forwards to the owning module and all consumers observe the rebinding). Document any exception (e.g. stack-probe filename contracts) in the campaign ledger.
+- Precedent: mujoqo A91⑤ `ad_ift` split (facade + 16 modules, mujoqo ledger §180); the same rule is recorded in mujoqo AGENTS.md.
