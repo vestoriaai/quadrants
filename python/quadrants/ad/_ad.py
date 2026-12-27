@@ -15,6 +15,13 @@ import numpy as np
 import quadrants.types.primitive_types as types
 from quadrants import _snode
 from quadrants.ad._custom_vjp import get_custom_vjp  # direct submodule path (no package-attr circularity)
+from quadrants.ad._tape_residual import (  # direct submodule path (no package-attr circularity)
+    hold_buffers_on_tape,
+    note_tape_enter,
+    note_tape_exit,
+    release_buffers_from_tape,
+    sweep_tape_default_holds,
+)
 from quadrants.lang import impl
 from quadrants.lang._ndarray import Ndarray
 from quadrants.lang.expr import Expr
@@ -235,16 +242,61 @@ class Tape:
             with torch.no_grad():
                 self.loss.fill_(0.0)
 
+        # A91①: register the capture window with the residual pin registry —
+        # placed after every validation above so a failed __enter__ leaves no
+        # window entry behind (enter/exit stay strictly paired).
+        note_tape_enter(self)
         # Attach the context manager to runtime
         self.runtime.target_tape = self
         return self
 
     def __exit__(self, _type, value, tb):
         self.runtime.target_tape = None
-        if self.eval_on_exit:
-            self.grad()
-        for calls, mode in zip(self.calls, self.modes):
-            calls[0].autodiff_mode = mode
+        try:
+            if self.eval_on_exit:
+                self.grad()
+            for calls, mode in zip(self.calls, self.modes):
+                calls[0].autodiff_mode = mode
+        finally:
+            # A91①: leave the capture window (finally: even a raising grad()
+            # must not orphan the window); the outermost exit sweeps every
+            # remaining default pin (nested exits over-hold by design).
+            note_tape_exit(self)
+
+    def hold(self, *arrays):
+        """Pin residual buffers for the forward-write/reverse-read window (A91①).
+
+        Registers the arrays in the residual pin registry (§4.3 single
+        contract point) under strong references held by the tape, keeping
+        their storage alive and unrecycled until reverse has read them.
+
+        Args:
+            *arrays: The residual buffers (ndarrays/fields) written by the
+                forward kernels and consumed by the reverse replay.
+
+        Returns:
+            A handle. Used bare (``tape.hold(a, b)``) the pins are default
+            holds released when ``grad()`` completes and/or the tape context
+            exits (nested tapes over-hold until the outermost exit). Used as
+            a context manager (``with tape.hold(a, b):``) the pins release
+            when the ``with`` block exits.
+
+        Example::
+
+            >>> with qd.ad.Tape(loss=loss) as tape:
+            >>>     tape.hold(residual)          # or: with tape.hold(residual): ...
+            >>>     step()
+        """
+        return hold_buffers_on_tape(self, *arrays)
+
+    def release(self, *arrays):
+        """Release pins taken by :meth:`hold` early; idempotent.
+
+        Args:
+            *arrays: The buffers to unpin. With no arguments, releases every
+                pin this tape holds.
+        """
+        release_buffers_from_tape(self, *arrays)
 
     def insert(self, func, args):
         # A86 追踪五十: 内部数据搬运 helper(`quadrants._kernels` 的 fill_field/
@@ -312,6 +364,11 @@ class Tape:
         if self.grad_checker:
             self.grad_checker.add_calls(self.calls)
             self.grad_checker.check_grad()
+        # A91①: reverse replay (and any grad-check FD rerun) has consumed
+        # every residual — default pins of an unnested tape release here;
+        # nested tapes over-hold until the outermost tape exits (conservative,
+        # 宁多不少).
+        sweep_tape_default_holds(self)
 
 
 def clear_all_gradients(gradient_type=SNodeGradType.ADJOINT):

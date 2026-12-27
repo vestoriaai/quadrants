@@ -63,6 +63,14 @@ class DeviceCapabilities:
     # "host-written scalars host-visible" = unified_memory (cpu+metal).
     unified_memory: bool = False
     host_bridge_required: bool = False
+    # §4.3 capability 键 (P0 修订域, 2026-12-26): graph exec 缓存 buffer
+    # 指针跨 launch, buffer 释放必须令 replay 失配/拒飞 — 即 `graph_buffer_pin`.
+    # v1 真值 = python 表 (存在 GraphExec 缓存指针形态的后端): cuda=1
+    # (cuGraphExec), amdgpu=1 (hipGraphExec 同构, P2 真机门挂账), 其余 0
+    # (vulkan 重录 / metal 未用 ICB / cpu 解释执行 — 无跨 launch 缓存指针
+    # 面). P1 RHI 契约落地时转 query_int64("graph_buffer_pin") C++ 编译
+    # 真值单源 (supports_step_capture §173 同模式), 本表退为派生视图.
+    supports_graph_buffer_pin: bool = False
     cuda_compute_capability: Optional[int] = None
     multiprocessor_count: Optional[int] = None
     max_threads_per_sm: Optional[int] = None
@@ -116,6 +124,8 @@ def capabilities_for_arch(arch) -> DeviceCapabilities:
             # access goes through bridge copies.
             unified_memory=False,
             host_bridge_required=True,
+            # §4.3: cuGraphExec 缓存节点参数 buffer 指针 — 持针契约后端.
+            supports_graph_buffer_pin=True,
             cuda_compute_capability=cc,
             multiprocessor_count=int(_qd_core.query_int64("cuda_multiprocessor_count")),
             max_threads_per_sm=int(_qd_core.query_int64("cuda_max_threads_per_multiprocessor")),
@@ -172,6 +182,9 @@ def capabilities_for_arch(arch) -> DeviceCapabilities:
             # host<->device access crosses bridge copies (cuda 臂同语义).
             unified_memory=False,
             host_bridge_required=True,
+            # §4.3: hipGraphExec 与 cuGraphExec 同构 (缓存指针形态成立);
+            # P2 契约对齐前按 §4 表形态真值登记, 真机门挂账.
+            supports_graph_buffer_pin=True,
             max_threads_per_block=1024,
         )
     if arch == _qd_core.vulkan:

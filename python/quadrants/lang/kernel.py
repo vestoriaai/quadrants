@@ -1124,6 +1124,15 @@ class Kernel(FuncBase):
                     self.src_ll_cache_observations.cache_stored = True
             self._last_compiled_kernel_data = compiled_kernel_data
             launch_ctx.use_graph = self.use_graph and _GRAPH_ENABLED
+            if launch_ctx.use_graph:
+                # §4.3 launch 前持针校验门 (P0 修订域, backend 设计文档
+                # §10.3): GraphExec 登记的 pinned_buffers 必须 replay 时仍处
+                # pin 存活态, 违规拒绝 launch — 不许带悬垂 storage 起飞.
+                # 默认态(无登记 exec)为 no-op, 未用图路径逐字不变; lazy
+                # import 使非图 launch 零开销零接触.
+                from quadrants.lang._graph_contract import validate_pinned_graph_launch
+
+                validate_pinned_graph_launch()
             if self.use_graph and qd_stream is not None:
                 raise RuntimeError(
                     "qd_stream is not compatible with graph=True kernels. "
