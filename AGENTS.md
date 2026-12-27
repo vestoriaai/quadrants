@@ -55,3 +55,13 @@ Three OOM incidents (two full-machine kills on 2026-12-20, one cgroup-ceiling SI
 2. Full-suite gates run **one pytest process per test file** (fresh cgroup each). In-process compiled kernels (LLVM sessions + runtime kernel cache) accumulate monotonically — a single cache=0 full-suite process hits ~40G at ~71% after ~3h. Precedent: `stage3_gate_dual_perfile.txt` (117 files x 2 anchors, 234 segments, zero aborts).
 3. Never share the offline cache across concurrent batch runs — run serially or with `QD_OFFLINE_CACHE=0` (shared-cache lock contention pollutes failure sets).
 4. An agent/session dying is not a machine crash: check `uptime -s`, `free -g`, and the journal first; if the machine is healthy, resume the agent from its transcript instead of restarting work from scratch.
+
+## Main checkout is not a development area (2026-12-27, user-mandated)
+
+The primary checkout (`/home/qwe/src/test_mj/repos/quadrants`) is an integration/reading surface only — never a development area.
+
+- It stays on `main` at all times: no feature branches checked out, no uncommitted changes, no WIP, no probe files, no run artifacts left in it.
+- All development happens in dedicated git worktrees (e.g. `/home/qwe/src/test_mj/wt/*`): one worktree per campaign branch, cut from the latest main.
+- Work lands on `main` only via squash merge of the worktree branch; pre-squash gates run from the worktree, not the main checkout.
+- If you catch yourself editing files or producing artifacts in the main checkout, stop and relocate to a worktree first. Evidence/artifacts accidentally produced there must be moved out to the owning worktree.
+- Precedent: the A91② engine-side pilot (`feat/tape-snapshot-api`) was developed directly in the main checkout — corrected 2026-12-27 by giving the branch its own worktree (`/home/qwe/src/test_mj/wt/qd_tape`) and restoring the main checkout to a clean `main`.
