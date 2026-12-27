@@ -22,6 +22,12 @@ from quadrants.ad._tape_residual import (  # direct submodule path (no package-a
     release_buffers_from_tape,
     sweep_tape_default_holds,
 )
+from quadrants.ad._tape_snapshot import (  # direct submodule path (no package-attr circularity)
+    restore_tape_snapshot,
+    snapshot_on_tape,
+    sweep_tape_snapshots_after_grad,
+    sweep_tape_snapshots_on_exit,
+)
 from quadrants.lang import impl
 from quadrants.lang._ndarray import Ndarray
 from quadrants.lang.expr import Expr
@@ -262,6 +268,11 @@ class Tape:
             # must not orphan the window); the outermost exit sweeps every
             # remaining default pin (nested exits over-hold by design).
             note_tape_exit(self)
+            # A91②: same lifecycle for the snapshot stack — the outermost exit
+            # blanket-sweeps every tape's frames (nested exits over-hold);
+            # frames already threaded into caller-side channels survive via
+            # those refs.
+            sweep_tape_snapshots_on_exit(self)
 
     def hold(self, *arrays):
         """Pin residual buffers for the forward-write/reverse-read window (A91①).
@@ -297,6 +308,44 @@ class Tape:
                 pin this tape holds.
         """
         release_buffers_from_tape(self, *arrays)
+
+    def snapshot(self, *arrays):
+        """Snapshot overwrite-saved scratch buffers on this tape's LIFO stack (A91②).
+
+        Allocates same-shape twins, copies (device→device, outside the tape)
+        and pushes one frame per call — forward-exit values preserved against
+        later overwrite by scratch reuse, for the reverse replay of *this*
+        step (overwrite-save; :meth:`hold` is the pin form and does not
+        apply to buffers that are legitimately rewritten afterwards).
+
+        The stack is tape instance state (no module-level ``id()`` keys);
+        nested tapes are independent. The tape holds the frames strongly
+        until the capture window closes (``grad()`` completion for an
+        unnested tape / outermost exit blanket sweep).
+
+        Returns:
+            A :class:`~quadrants.ad.TapeSnapshotFrame` with positionally
+            aligned ``arrays``/``twins``; ``frame.restore()`` restores this
+            frame without popping, :meth:`restore_snapshot` pops the top.
+
+        Example::
+
+            >>> with qd.ad.Tape(loss=loss) as tape:
+            >>>     solve(scratch_a, scratch_b)
+            >>>     frame = tape.snapshot(scratch_a, scratch_b)  # step-exit values
+            >>>     # ... later steps overwrite the scratch ...
+            >>>     # in the step's gradient: frame.restore() (or tape.restore_snapshot())
+        """
+        return snapshot_on_tape(self, *arrays)
+
+    def restore_snapshot(self):
+        """Pop the top snapshot frame and restore it (LIFO; A91②).
+
+        Returns:
+            The popped :class:`~quadrants.ad.TapeSnapshotFrame`, or ``None``
+            if this tape's snapshot stack is empty.
+        """
+        return restore_tape_snapshot(self)
 
     def insert(self, func, args):
         # A86 追踪五十: 内部数据搬运 helper(`quadrants._kernels` 的 fill_field/
@@ -379,6 +428,9 @@ class Tape:
         # nested tapes over-hold until the outermost tape exits (conservative,
         # 宁多不少).
         sweep_tape_default_holds(self)
+        # A91②: same conservative shape for snapshot frames (sole-tape sweep
+        # here; blanket sweep at the outermost exit).
+        sweep_tape_snapshots_after_grad(self)
 
 
 def clear_all_gradients(gradient_type=SNodeGradType.ADJOINT):

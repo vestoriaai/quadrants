@@ -130,11 +130,18 @@ def test_register_vjp_validation():
     qd_ad.register_vjp(dummy, vjp_ok)
     with pytest.raises(ValueError, match="already has a custom VJP"):
         qd_ad.register_vjp(dummy, vjp_ok)
+    # A91④ key normalization: the wrapper and its inner primal Kernel key the
+    # SAME entry — both forms collide on the canonical key (what reverse
+    # replay looks up in tape.calls)
+    with pytest.raises(ValueError, match="already has a custom VJP"):
+        qd_ad.register_vjp(dummy._primal, vjp_ok)
     qd_ad.register_vjp(dummy, vjp_ok, replace=True)
     assert qd_ad.has_custom_vjp(dummy)
-    assert dummy in qd_ad.list_registered_primals()
+    # the registry stores canonical keys: the wrapper unwraps to the kernel
+    assert dummy._primal in qd_ad.list_registered_primals()
+    assert dummy not in qd_ad.list_registered_primals()
 
-    qd_ad.unregister_vjp(dummy)
+    qd_ad.unregister_vjp(dummy._primal)  # either form unregisters the entry
     assert not qd_ad.has_custom_vjp(dummy)
     # unregister is idempotent
     qd_ad.unregister_vjp(dummy)

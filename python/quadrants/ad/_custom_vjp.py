@@ -40,6 +40,28 @@ __all__ = [
 _REGISTRY = {}
 
 
+def _canonical_primal(primal):
+    """A91④: registration/query key normalization.
+
+    ``Tape.grad()`` reverse replay looks its calls up by what a launch
+    actually recorded in ``tape.calls`` — for a kernel that is the inner
+    primal ``Kernel`` (``callable._primal``, see ``lang/kernel_impl.py``),
+    not the ``@qd.kernel`` ``QuadrantsCallable`` wrapper. A registry keyed
+    by the wrapper therefore never dispatched: the auto-generated adjoint
+    silently covered the miss (mathematically identical values, so gates
+    stayed green — A91② engine-side observation, mujoqo ledger §177).
+
+    Normalize every registry key to the inner primal: kernel wrappers (and
+    data-oriented bound methods, same ``_primal`` wiring) unwrap; bare
+    ``Kernel`` objects and ``grad_replaced`` python functions pass through
+    unchanged (their ``tape.calls`` identity already matches). Both
+    registration and query sides normalize, so either form registers,
+    dispatches, queries and unregisters symmetrically.
+    """
+    inner = getattr(primal, "_primal", None)
+    return primal if inner is None else inner
+
+
 def register_vjp(primal, vjp, *, replace=False):
     """Register a custom VJP for a kernel.
 
@@ -48,11 +70,14 @@ def register_vjp(primal, vjp, *, replace=False):
     instead of the auto-generated adjoint.
 
     Args:
-        primal: The primal unit — typically a kernel (a
-            :class:`~quadrants.lang.kernel_impl.Kernel` produced by
-            ``@qd.kernel``) or a :func:`quadrants.ad.grad_replaced`-decorated
-            python function (its recorded ``Tape.insert`` entry is what the
-            registry lookup hits during reverse replay).
+        primal: The primal unit — typically a kernel (the ``@qd.kernel``
+            ``QuadrantsCallable`` wrapper or its inner
+            :class:`~quadrants.lang.kernel_impl.Kernel`; both forms key the
+            same registry entry — A91④ key normalization, since reverse
+            replay looks up the inner ``Kernel`` recorded in ``tape.calls``)
+            or a :func:`quadrants.ad.grad_replaced`-decorated python function
+            (its recorded ``Tape.insert`` entry is what the registry lookup
+            hits during reverse replay).
         vjp: The reverse kernel or host callable. It must accept the same
             argument tuple as ``primal``; it consumes the output-adjoint
             fields (``y.grad``) and accumulates into the input-adjoint fields
@@ -81,6 +106,7 @@ def register_vjp(primal, vjp, *, replace=False):
     """
     if vjp is None or not callable(vjp):
         raise TypeError("vjp must be callable (a kernel or a host function)")
+    primal = _canonical_primal(primal)
     try:
         hash(primal)
     except TypeError as e:
@@ -100,7 +126,7 @@ def get_custom_vjp(primal):
     reverse replay.
     """
     try:
-        return _REGISTRY.get(primal)
+        return _REGISTRY.get(_canonical_primal(primal))
     except TypeError:  # unhashable callables never register, never match
         return None
 
@@ -112,7 +138,7 @@ def has_custom_vjp(primal):
 
 def unregister_vjp(primal):
     """Remove the registration for ``primal``; a no-op if absent."""
-    _REGISTRY.pop(primal, None)
+    _REGISTRY.pop(_canonical_primal(primal), None)
 
 
 def list_registered_primals():

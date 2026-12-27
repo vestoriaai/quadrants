@@ -130,3 +130,54 @@ pinned 对象的 id 在持针期内不可复用, 新分配复用已释放设备�
 引擎面 7×双 arch: hold 后 buffer 存活至反向读取 / grad 完成释放 /
 scoped 上下文退出释放 / 嵌套保守至最外层 / release 幂等 / 未持针路径
 零差 / 多 buffer 多 owner 独立追踪。
+
+## 7. A91② tape 域快照 API(`Tape.snapshot`/`restore_snapshot`, 2026-12-27 交割)
+
+A86 不变量(ii)("forward 时被快照")的**显式形态 = tape 域快照栈**: 求解器
+逐步覆写的 scratch(overwrite-save 语义 — 本步反向需要的是本步出口值,
+pin/hold 不适用, buffer 在快照后被合法改写)由
+`quadrants/ad/_tape_snapshot.py` 统一承载: 孪生分配 + 抑制窗批量拷贝 +
+**tape 实例域 LIFO 栈** + tape 强引用。栈随 tape 生死、嵌套 tape 各自独立
+— 消灭调用方模块级 `id(data)` 全局键栈(§173 病类: 死 id 残留 × id 复用
+混桶)的整个面。
+
+API(`quadrants.ad` 公开面):
+
+- `Tape.snapshot(*arrays)`: 分配同形状孪生 + 单发射逐对 device→device 拷贝
+  (全程 no-tape 抑制窗 — 拷贝是状态保存不是图节点, 入带则反向重放会用事后
+  值覆写孪生, A86 T=2 失效模式)+ 压栈; 返回 `TapeSnapshotFrame`
+  (positionally 对齐的 `arrays`/`twins`)。tape 强持有帧与孪生至捕获窗关闭。
+- `Tape.restore_snapshot()`: 弹栈顶 + 恢复(帧内 dst←src 批量), 返回弹出帧
+  (空栈 None)— 纯引擎域 LIFO 形。
+- `TapeSnapshotFrame.restore()`: 恢复**本帧**不弹栈 — 供自持 LIFO 通道的
+  调用方(mujoqo plan/桥协议按自己的栈弹序驱动, 帧随其条目走)。
+- 生命周期(保守过持, 与 A91① 同形): 非嵌套 tape `grad()` 成功完成即清扫;
+  最外层 tape 退出全量清扫(嵌套过持至最外层); 已被调用方通道引用的帧不受
+  清扫影响(清扫只解除 tape 栈持有)。
+- v1 边界(如实标注): 孪生每次新分配(池化后置 — 旧 QD_A84_POOL 路径仍服务
+  未迁移区); 拷贝逐对发射(无分段合批); 单数组孪生分配失败跳过该数组
+  (与旧 per-array try/except 语义同)。孪生带 `_qd_a84_twin` 标记(mujoqo
+  plan/桥孪生扫描契约: F-a pin/退役、DRY 钉扎照常识别; 引擎孪生不入池,
+  池退役半边对其结构性 no-op)。
+
+试点(mujoqo euler_solve_ift, 本窗): 前向五件套快照块(~45 行 → 10 行
+`target_tape.snapshot(...)`)与反向恢复块(~36 行 → 8 行 `frame.restore()`)
+迁移至引擎 API; snap 载体 = dict 子类 + 帧属性(所有 plan/桥 dict 消费者
+逐字不变, 帧不入 items()); `_EULER_SNAP_STACK` 保留为 plan/桥通道
+(F-a 归因 / 重放重推 / DRY 回推契约逐字), 反向弹栈 + observer 交付路径
+不动。tape 未激活路径(RL rollout)行为逐字不变(快照本不发生)。
+
+门: `tests/python/test_tape_snapshot.py` 18 passed(x64+cuda 双 arch) —
+LIFO 弹序逐位 / 嵌套 tape 栈独立 / frame.restore 不弹栈 + twins 句柄形 /
+调用方过滤形(qd_perstep 契约) / gc 跨越强引用 / grad 完成清扫 + 最外层
+全量清扫 / 反向 VJP 消费恢复快照(frame 形 + pop 形)/ 未快照覆写腐蚀对照;
+既有面回归 test_tape_residual 19P + test_custom_vjp 7P +
+test_ad_basics 108P 零破坏。mujoqo 侧门(plan_ad_ift/plan_ad_reverse 逐位
++ t3 hash 三档 + bptt + constraint + smooth)见战役窗报告。
+
+**引擎侧观察(A91① 遗留面, 如实入账)**: `register_vjp` 以 `@qd.kernel`
+返回的 QuadrantsCallable 为键, 而 `Tape.grad()` 反放查询命中的是
+`kernel.py` 插带的内层 Kernel 对象(`tape.calls` 实录 `func is
+callable._primal`)— 裸 kernel 注册的 dispatch 在现构建**不命中**(auto
+adjoint 兜底, 数学同值故 A91① 门未显红)。引擎测试键 `primal._primal`
+可达真 dispatch; wrapper→Kernel 键归一为 A91③/P1 面挂账(非本窗修)。

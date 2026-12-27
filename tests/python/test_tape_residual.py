@@ -153,6 +153,42 @@ def test_hold_keeps_buffer_alive_until_reverse_read():
 
 
 @test_utils.test()
+def test_register_vjp_wrapper_key_normally_dispatches():
+    """A91④ key normalization: wrapper-keyed registration dispatches for real.
+
+    Reverse replay looks up the inner ``Kernel`` recorded in ``tape.calls``;
+    pre-normalization a wrapper-keyed entry never matched and the
+    auto-generated adjoint silently covered it (same values, gate-invisible —
+    A91② engine-side observation, mujoqo ledger §177). A host sentinel vjp
+    makes dispatch observable: fallback leaves the sentinel unset.
+    """
+    x, y, residual, scale, scale_vjp, N = _make_scale_chain()
+    a = 2.0
+    hits = []
+
+    def vjp(a):  # same argument tuple as the primal call
+        hits.append(1)
+        scale_vjp(a)
+
+    qd_ad.register_vjp(scale, vjp)  # wrapper form (dead key pre-normalization)
+    try:
+        assert qd_ad.has_custom_vjp(scale)  # cross-form query resolves too
+        assert qd_ad.has_custom_vjp(scale._primal)
+        for i in range(N):
+            x[i] = i + 0.5
+        with qd.ad.Tape(loss=y):
+            y[()] = 0
+            scale(a)
+        assert hits == [1]  # registered vjp ran (not the auto adjoint)
+        expect = 2.0 * a * (np.arange(N) + 0.5) * 2.0
+        assert np.allclose(x.grad.to_numpy(), expect)
+    finally:
+        qd_ad.unregister_vjp(scale)  # wrapper form unregisters the same entry
+    assert not qd_ad.has_custom_vjp(scale._primal)
+    assert qd_ad.get_custom_vjp(scale._primal) is None
+
+
+@test_utils.test()
 def test_grad_completion_releases_default_holds():
     """Default holds (bare ``tape.hold``) release once grad has completed."""
     x, y, residual, scale, scale_vjp, N = _make_scale_chain()
