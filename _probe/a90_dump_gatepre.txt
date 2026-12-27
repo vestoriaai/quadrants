@@ -1,0 +1,373 @@
+=== step-capture #0 (whole_window=1) ===
+[qd-graph-dump] graph=0x19edb330 label=whole depth=0 nodes=171 edges=170
+  n[000] kernel        <noname>
+  n[001] kernel        <noname>
+  n[002] kernel        <noname>
+  n[003] kernel        <noname>
+  n[004] kernel        <noname>
+  n[005] kernel        <noname>
+  n[006] kernel        <noname>
+  n[007] kernel        <noname>
+  n[008] kernel        <noname>
+  n[009] kernel        <noname>
+  n[010] kernel        <noname>
+  n[011] kernel        <noname>
+  n[012] kernel        <noname>
+  n[013] kernel        <noname>
+  n[014] kernel        <noname>
+  n[015] kernel        <noname>
+  n[016] memset        <noname>
+  n[017] memset        <noname>
+  n[018] kernel        <noname>
+  n[019] kernel        <noname>
+  n[020] kernel        <noname>
+  n[021] memset        <noname>
+  n[022] memset        <noname>
+  n[023] kernel        <noname>
+  n[024] kernel        <noname>
+  n[025] kernel        <noname>
+  n[026] kernel        <noname>
+  n[027] kernel        <noname>
+  n[028] kernel        <noname>
+  n[029] kernel        <noname>
+  n[030] memset        <noname>
+  n[031] memset        <noname>
+  n[032] memset        <noname>
+  n[033] memset        <noname>
+  n[034] memset        <noname>
+  n[035] kernel        <noname>
+  n[036] kernel        <noname>
+  n[037] kernel        <noname>
+  n[038] memcpy        <noname>
+  n[039] kernel        <noname>
+  n[040] kernel        <noname>
+  n[041] memset        <noname>
+  n[042] memset        <noname>
+  n[043] kernel        <noname>
+  n[044] kernel        <noname>
+  n[045] kernel        <noname>
+  n[046] kernel        <noname>
+  n[047] kernel        <noname>
+  n[048] memset        <noname>
+  n[049] memset        <noname>
+  n[050] kernel        <noname>
+  n[051] kernel        <noname>
+  n[052] kernel        <noname>
+  n[053] kernel        <noname>
+  n[054] kernel        <noname>
+  n[055] kernel        <noname>
+  n[056] kernel        <noname>
+  n[057] kernel        <noname>
+  n[058] kernel        <noname>
+  n[059] memset        <noname>
+  n[060] memcpy        <noname>
+  n[061] kernel        <noname>
+  n[062] memcpy        <noname>
+  n[063] kernel        <noname>
+  n[064] memset        <noname>
+  n[065] kernel        <noname>
+  n[066] kernel        <noname>
+  n[067] kernel        <noname>
+  n[068] kernel        <noname>
+  n[069] kernel        <noname>
+  n[070] kernel        <noname>
+  n[071] memset        <noname>
+  n[072] memset        <noname>
+  n[073] memset        <noname>
+  n[074] kernel        <noname>
+  n[075] kernel        <noname>
+  n[076] kernel        <noname>
+  n[077] kernel        <noname>
+  n[078] kernel        <noname>
+  n[079] kernel        <noname>
+  n[080] memcpy        <noname>
+  n[081] kernel        <noname>
+  n[082] kernel        <noname>
+  n[083] kernel        <noname>
+  n[084] memcpy        <noname>
+  n[085] kernel        <noname>
+  n[086] memcpy        <noname>
+  n[087] kernel        <noname>
+  n[088] memcpy        <noname>
+  n[089] kernel        <noname>
+  n[090] memcpy        <noname>
+  n[091] kernel        <noname>
+  n[092] kernel        <noname>
+  n[093] memset        <noname>
+  n[094] memcpy        <noname>
+  n[095] kernel        <noname>
+  n[096] memset        <noname>
+  n[097] kernel        <noname>
+  n[098] memset        <noname>
+  n[099] memcpy        <noname>
+  n[100] kernel        <noname>
+  n[101] kernel        <noname>
+  n[102] kernel        <noname>
+  n[103] kernel        <noname>
+  n[104] kernel        <noname>
+  n[105] kernel        <noname>
+  n[106] kernel        <noname>
+  n[107] kernel        <noname>
+  n[108] kernel        <noname>
+  n[109] kernel        <noname>
+  n[110] kernel        <noname>
+  n[111] kernel        <noname>
+  n[112] memcpy        <noname>
+  n[113] kernel        <noname>
+  n[114] kernel        <noname>
+  n[115] memset        <noname>
+  n[116] kernel        <noname>
+  n[117] kernel        <noname>
+  n[118] memcpy        <noname>
+  n[119] kernel        <noname>
+  n[120] kernel        <noname>
+  n[121] kernel        <noname>
+  n[122] kernel        <noname>
+  n[123] kernel        <noname>
+  n[124] kernel        <noname>
+  n[125] memcpy        <noname>
+  n[126] kernel        <noname>
+  n[127] kernel        <noname>
+  n[128] kernel        <noname>
+  n[129] kernel        <noname>
+  n[130] memcpy        <noname>
+  n[131] kernel        <noname>
+  n[132] memcpy        <noname>
+  n[133] kernel        <noname>
+  n[134] memcpy        <noname>
+  n[135] kernel        <noname>
+  n[136] kernel        <noname>
+  n[137] kernel        <noname>
+  n[138] kernel        <noname>
+  n[139] kernel        <noname>
+  n[140] kernel        <noname>
+  n[141] kernel        <noname>
+  n[142] kernel        <noname>
+  n[143] kernel        <noname>
+  n[144] kernel        <noname>
+  n[145] kernel        <noname>
+  n[146] kernel        <noname>
+  n[147] kernel        <noname>
+  n[148] kernel        <noname>
+  n[149] CONDITIONAL   <conditional>
+  n[150] kernel        <noname>
+  n[151] memcpy        <noname>
+  n[152] kernel        <noname>
+  n[153] memcpy        <noname>
+  n[154] kernel        <noname>
+  n[155] memcpy        <noname>
+  n[156] memcpy        <noname>
+  n[157] memcpy        <noname>
+  n[158] kernel        <noname>
+  n[159] kernel        <noname>
+  n[160] kernel        <noname>
+  n[161] kernel        <noname>
+  n[162] kernel        <noname>
+  n[163] memcpy        <noname>
+  n[164] kernel        <noname>
+  n[165] memset        <noname>
+  n[166] kernel        <noname>
+  n[167] kernel        <noname>
+  n[168] kernel        <noname>
+  n[169] kernel        <noname>
+  n[170] kernel        <noname>
+  e[000] n[000] -> n[001]
+  e[001] n[001] -> n[002]
+  e[002] n[002] -> n[003]
+  e[003] n[003] -> n[004]
+  e[004] n[004] -> n[005]
+  e[005] n[005] -> n[006]
+  e[006] n[006] -> n[007]
+  e[007] n[007] -> n[008]
+  e[008] n[008] -> n[009]
+  e[009] n[009] -> n[010]
+  e[010] n[010] -> n[011]
+  e[011] n[011] -> n[012]
+  e[012] n[012] -> n[013]
+  e[013] n[013] -> n[014]
+  e[014] n[014] -> n[015]
+  e[015] n[015] -> n[016]
+  e[016] n[016] -> n[017]
+  e[017] n[017] -> n[018]
+  e[018] n[018] -> n[019]
+  e[019] n[019] -> n[020]
+  e[020] n[020] -> n[021]
+  e[021] n[021] -> n[022]
+  e[022] n[022] -> n[023]
+  e[023] n[023] -> n[024]
+  e[024] n[024] -> n[025]
+  e[025] n[025] -> n[026]
+  e[026] n[026] -> n[027]
+  e[027] n[027] -> n[028]
+  e[028] n[028] -> n[029]
+  e[029] n[029] -> n[030]
+  e[030] n[030] -> n[031]
+  e[031] n[031] -> n[032]
+  e[032] n[032] -> n[033]
+  e[033] n[033] -> n[034]
+  e[034] n[034] -> n[035]
+  e[035] n[035] -> n[036]
+  e[036] n[036] -> n[037]
+  e[037] n[037] -> n[038]
+  e[038] n[038] -> n[039]
+  e[039] n[039] -> n[040]
+  e[040] n[040] -> n[041]
+  e[041] n[041] -> n[042]
+  e[042] n[042] -> n[043]
+  e[043] n[043] -> n[044]
+  e[044] n[044] -> n[045]
+  e[045] n[045] -> n[046]
+  e[046] n[046] -> n[047]
+  e[047] n[047] -> n[048]
+  e[048] n[048] -> n[049]
+  e[049] n[049] -> n[050]
+  e[050] n[050] -> n[051]
+  e[051] n[051] -> n[052]
+  e[052] n[052] -> n[053]
+  e[053] n[053] -> n[054]
+  e[054] n[054] -> n[055]
+  e[055] n[055] -> n[056]
+  e[056] n[056] -> n[057]
+  e[057] n[057] -> n[058]
+  e[058] n[058] -> n[059]
+  e[059] n[059] -> n[060]
+  e[060] n[060] -> n[061]
+  e[061] n[061] -> n[062]
+  e[062] n[062] -> n[063]
+  e[063] n[063] -> n[064]
+  e[064] n[064] -> n[065]
+  e[065] n[065] -> n[066]
+  e[066] n[066] -> n[067]
+  e[067] n[067] -> n[068]
+  e[068] n[068] -> n[069]
+  e[069] n[069] -> n[070]
+  e[070] n[070] -> n[071]
+  e[071] n[071] -> n[072]
+  e[072] n[072] -> n[073]
+  e[073] n[073] -> n[074]
+  e[074] n[074] -> n[075]
+  e[075] n[075] -> n[076]
+  e[076] n[076] -> n[077]
+  e[077] n[077] -> n[078]
+  e[078] n[078] -> n[079]
+  e[079] n[079] -> n[080]
+  e[080] n[080] -> n[081]
+  e[081] n[081] -> n[082]
+  e[082] n[082] -> n[083]
+  e[083] n[083] -> n[084]
+  e[084] n[084] -> n[085]
+  e[085] n[085] -> n[086]
+  e[086] n[086] -> n[087]
+  e[087] n[087] -> n[088]
+  e[088] n[088] -> n[089]
+  e[089] n[089] -> n[090]
+  e[090] n[090] -> n[091]
+  e[091] n[091] -> n[092]
+  e[092] n[092] -> n[093]
+  e[093] n[093] -> n[094]
+  e[094] n[094] -> n[095]
+  e[095] n[095] -> n[096]
+  e[096] n[096] -> n[097]
+  e[097] n[097] -> n[098]
+  e[098] n[098] -> n[099]
+  e[099] n[099] -> n[100]
+  e[100] n[100] -> n[101]
+  e[101] n[101] -> n[102]
+  e[102] n[102] -> n[103]
+  e[103] n[103] -> n[104]
+  e[104] n[104] -> n[105]
+  e[105] n[105] -> n[106]
+  e[106] n[106] -> n[107]
+  e[107] n[107] -> n[108]
+  e[108] n[108] -> n[109]
+  e[109] n[109] -> n[110]
+  e[110] n[110] -> n[111]
+  e[111] n[111] -> n[112]
+  e[112] n[112] -> n[113]
+  e[113] n[113] -> n[114]
+  e[114] n[114] -> n[115]
+  e[115] n[115] -> n[116]
+  e[116] n[116] -> n[117]
+  e[117] n[117] -> n[118]
+  e[118] n[118] -> n[119]
+  e[119] n[119] -> n[120]
+  e[120] n[120] -> n[121]
+  e[121] n[121] -> n[122]
+  e[122] n[122] -> n[123]
+  e[123] n[123] -> n[124]
+  e[124] n[124] -> n[125]
+  e[125] n[125] -> n[126]
+  e[126] n[126] -> n[127]
+  e[127] n[127] -> n[128]
+  e[128] n[128] -> n[129]
+  e[129] n[129] -> n[130]
+  e[130] n[130] -> n[131]
+  e[131] n[131] -> n[132]
+  e[132] n[132] -> n[133]
+  e[133] n[133] -> n[134]
+  e[134] n[134] -> n[135]
+  e[135] n[135] -> n[136]
+  e[136] n[136] -> n[137]
+  e[137] n[137] -> n[138]
+  e[138] n[138] -> n[139]
+  e[139] n[139] -> n[140]
+  e[140] n[140] -> n[141]
+  e[141] n[141] -> n[142]
+  e[142] n[142] -> n[143]
+  e[143] n[143] -> n[144]
+  e[144] n[144] -> n[145]
+  e[145] n[145] -> n[146]
+  e[146] n[146] -> n[147]
+  e[147] n[147] -> n[148]
+  e[148] n[148] -> n[149]
+  e[149] n[149] -> n[150]
+  e[150] n[150] -> n[151]
+  e[151] n[151] -> n[152]
+  e[152] n[152] -> n[153]
+  e[153] n[153] -> n[154]
+  e[154] n[154] -> n[155]
+  e[155] n[155] -> n[156]
+  e[156] n[156] -> n[157]
+  e[157] n[157] -> n[158]
+  e[158] n[158] -> n[159]
+  e[159] n[159] -> n[160]
+  e[160] n[160] -> n[161]
+  e[161] n[161] -> n[162]
+  e[162] n[162] -> n[163]
+  e[163] n[163] -> n[164]
+  e[164] n[164] -> n[165]
+  e[165] n[165] -> n[166]
+  e[166] n[166] -> n[167]
+  e[167] n[167] -> n[168]
+  e[168] n[168] -> n[169]
+  e[169] n[169] -> n[170]
+[qd-graph-dump] graph=0x6eeeb1e0 label=while-body depth=1 nodes=15 edges=14
+  n[000] kernel        <noname>
+  n[001] kernel        <noname>
+  n[002] kernel        <noname>
+  n[003] kernel        <noname>
+  n[004] kernel        <noname>
+  n[005] kernel        <noname>
+  n[006] kernel        <noname>
+  n[007] kernel        <noname>
+  n[008] kernel        <noname>
+  n[009] kernel        <noname>
+  n[010] kernel        <noname>
+  n[011] kernel        <noname>
+  n[012] kernel        <noname>
+  n[013] kernel        <noname>
+  n[014] kernel        <noname>
+  e[000] n[000] -> n[001]
+  e[001] n[001] -> n[002]
+  e[002] n[002] -> n[003]
+  e[003] n[003] -> n[004]
+  e[004] n[004] -> n[005]
+  e[005] n[005] -> n[006]
+  e[006] n[006] -> n[007]
+  e[007] n[007] -> n[008]
+  e[008] n[008] -> n[009]
+  e[009] n[009] -> n[010]
+  e[010] n[010] -> n[011]
+  e[011] n[011] -> n[012]
+  e[012] n[012] -> n[013]
+  e[013] n[013] -> n[014]

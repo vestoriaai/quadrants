@@ -1,0 +1,30 @@
+Running as unit: run-r4153582397a84cb9a3f810eb57172361.scope; invocation ID: 38d4acd413234fbb800b8eefa7adb223
+/tmp/qd_a90/exp9/arm_base/mujoco_qd/_src/warp_util.py:404: RuntimeWarning: overflow encountered in cast
+  data = data.astype(_np.float32)
+[W 12/24/26 08:28:20.961 1667684] QuadrantsWarning
+While compiling `fill_ndarray_cda47c466f5_0`, File "/home/qwe/src/test_mj/venvs/align42/lib/python3.13/site-packages/quadrants/_kernels.py", line 29, in fill_ndarray:
+        ndarray[I] = val
+        ^^^^^^^^^^^^^^^^
+Assign may lose precision: u1 <- i32
+[W 12/24/26 08:28:21.142 1667684] QuadrantsWarning
+While compiling `ext_arr_to_ndarray_cdb76b4046c_8`, File "/home/qwe/src/test_mj/venvs/align42/lib/python3.13/site-packages/quadrants/_kernels.py", line 108, in ext_arr_to_ndarray:
+        ndarray[I] = arr[I]
+        ^^^^^^^^^^^^^^^^^^^
+Assign may lose precision: i32 <- f32
+[W 12/24/26 08:28:48.289 1667684] QuadrantsWarning
+While compiling `kernel__efc_contact_jac_sparse_flex_cb96f665d1a_0`, File "/tmp/qd_a90/exp9/arm_base/mujoco_qd/_src/constraint.py", line 5184, in kernel__efc_contact_jac_sparse_flex:
+                      sign = float(-1.0) if side == 0 else float(1.0)
+                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+Assign may lose precision: i32 <- f32
+[W 12/24/26 08:28:48.619 1667684] [simplify.cpp:full_simplify@618] cfg_optimization skipped for kernel kernel__efc_contact_jac_sparse_flex_cb96f665d1a_0: statement count exceeds cfg_auto_skip_threshold=50000
+/home/qwe/src/test_mj/venvs/align42/lib/python3.13/site-packages/quadrants/_warnings.py:11: UserWarning: cannot create weak reference to 'DisableBit' object. Quadrants cannot use this object as a weak cache key. For a slotted dataclass, use @dataclass(slots=True, weakref_slot=True). For a regular class with __slots__, include "__weakref__" in its slots.
+  warnings.warn(message)
+[W 12/24/26 08:30:34.707 1667684] QuadrantsWarning
+While compiling `fill_ndarray_cda47c466f5_2`, File "/home/qwe/src/test_mj/venvs/align42/lib/python3.13/site-packages/quadrants/_kernels.py", line 29, in fill_ndarray:
+        ndarray[I] = val
+        ^^^^^^^^^^^^^^^^
+Assign may lose precision: u1 <- i32
+[Quadrants] version 49127359.0.0, llvm 22.1.0, commit 640d4a78, linux, python 3.13.18
+[Quadrants] Starting on arch=cuda
+== repo=/tmp/qd_a90/exp9/arm_base scene=rod_curved census_cfg=False
+== steps=200 stats: {'replay_ok': 197, 'guard_miss': 0, 'capture': 1, 'capture_fail': 0, 'capture_exc': 0}

@@ -3,7 +3,10 @@
 #include <iostream>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <unordered_map>
 #include <utility>
+#include <vector>
 #include "program.h"
 
 #include <mutex>
@@ -807,6 +810,73 @@ void *Program::instantiate_graph_external(void *graph, unsigned long long flags)
   return exec;
 }
 
+// A90 归因窗 (QD_GRAPH_DUMP, default-off): 整步捕获图只读拓扑 dump。
+// 枚举 cuGraphGetNodes + cuGraphGetDependencies + cuGraphNodeGetType/GetName,
+// 递归条件体一层。定位 A90: whole-form 回放对 pre 段发射序列/节点数敏感 —
+// 敏感/不敏感两形态的图结构 diff(节点清单/依赖边/条件体嵌套)取证工具。
+// 产物: 每图一段文本(QD_GRAPH_DUMP=<path> 追加写; 否则 stderr)。
+// ---------------------------------------------------------------------------
+namespace {
+void qd_a90_dump_graph_recursive(void *graph, const char *label, int depth, FILE *out) {
+  auto &driver = CUDADriver::get_instance();
+  std::size_t nnodes = 0;
+  if (driver.graph_get_nodes.call(graph, nullptr, &nnodes) != 0) {
+    std::fprintf(out, "[qd-graph-dump] %s depth=%d GetNodes(size) FAILED\n", label, depth);
+    return;
+  }
+  std::vector<void *> nodes(nnodes == 0 ? 0 : nnodes);
+  if (nnodes > 0) {
+    driver.graph_get_nodes.call(graph, nodes.data(), &nnodes);
+  }
+  std::size_t nedges = 0;
+  driver.graph_get_edges.call(graph, nullptr, nullptr, &nedges);
+  std::vector<void *> from(nedges == 0 ? 0 : nedges), to(nedges == 0 ? 0 : nedges);
+  if (nedges > 0) {
+    driver.graph_get_edges.call(graph, from.data(), to.data(), &nedges);
+  }
+  std::fprintf(out, "[qd-graph-dump] graph=%p label=%s depth=%d nodes=%zu edges=%zu\n",
+               graph, label, depth, nnodes, nedges);
+  std::unordered_map<void *, int> idx;
+  static const char *kTypeNames[] = {"kernel", "memcpy", "memset", "host", "graph-child",
+                                     "empty", "event-record", "event-wait", "mem-alloc",
+                                     "mem-free", "batch-memop", "type11", "type12",
+                                     "CONDITIONAL"};
+  for (std::size_t i = 0; i < nodes.size(); ++i) {
+    idx[nodes[i]] = (int)i;
+    int ntype = -1;
+    driver.graph_node_get_type.call(nodes[i], &ntype);
+    const char *tn = (ntype >= 0 && ntype <= 13) ? kTypeNames[ntype] : "unknown";
+    char nname[192] = {0};
+    uint32 name_err = 1;
+    if (ntype == 0) {
+      // kernel 节点: KernelNodeGetParams 首字段 = CUfunction (布局跨版本稳定,
+      // 128B 零垫接收 v1/v2 变体), 经 cuFuncGetName 取核名 (本驱动不导出
+      // cuGraphNodeGetName)。
+      unsigned char kparams[128];
+      std::memset(kparams, 0, sizeof(kparams));
+      if (driver.graph_kernel_node_get_params.call(nodes[i], kparams) == 0) {
+        void *func = *reinterpret_cast<void **>(kparams);
+        std::size_t nlen = sizeof(nname) - 1;
+        name_err = driver.func_get_name.call(func, nname, &nlen);
+      }
+    }
+    if (ntype == 13) {
+      std::fprintf(out, "  n[%03zu] %-13s <conditional>\n", i, tn);
+    } else {
+      std::fprintf(out, "  n[%03zu] %-13s %s\n", i, tn,
+                   name_err == 0 ? nname : "<noname>");
+    }
+  }
+  for (std::size_t e = 0; e < nedges; ++e) {
+    auto fi = idx.find(from[e]);
+    auto ti = idx.find(to[e]);
+    std::fprintf(out, "  e[%03zu] n[%03d] -> n[%03d]\n", e,
+                 fi == idx.end() ? -1 : fi->second, ti == idx.end() ? -1 : ti->second);
+  }
+  std::fflush(out);
+}
+}  // namespace
+
 int64 Program::step_capture_end() {
 #ifdef QD_WITH_CUDA
   QD_ASSERT(step_capture_stream_ != nullptr);
@@ -839,6 +909,32 @@ int64 Program::step_capture_end() {
   if (g_step_capture_poisoned.load(std::memory_order_relaxed)) {
     CUDADriver::get_instance().graph_destroy(graph);
     return -1;
+  }
+  // A90 归因窗: QD_GRAPH_DUMP 非空 = dump 本窗口物化前的捕获图拓扑
+  // (G_whole + 条件体一层)。default-off; 仅读, 不改行为。
+  // [w43 汇合适配] 体图来源 = step_while_pending_.body_graph(本点 pending
+  // 尚未消费; diag 原块的 step_while_last_body_graph_ 已被 capture_if 机制
+  // 取代, 其复位职责归 HEAD 后段流程)。
+  {
+    static const char *dump_path = std::getenv("QD_GRAPH_DUMP");
+    if (dump_path != nullptr) {
+      static int dump_seq = 0;
+      FILE *out = dump_path[0] != '\0' ? std::fopen(dump_path, "a") : stderr;
+      if (out != nullptr) {
+        std::fprintf(out, "=== step-capture #%d (whole_window=%d) ===\n", dump_seq,
+                     (int)whole_window);
+        qd_a90_dump_graph_recursive(graph, "whole", 0, out);
+        void *while_body =
+            step_while_pending_.active ? step_while_pending_.body_graph : nullptr;
+        if (while_body != nullptr) {
+          qd_a90_dump_graph_recursive(while_body, "while-body", 1, out);
+        }
+        if (out != stderr) {
+          std::fclose(out);
+        }
+        ++dump_seq;
+      }
+    }
   }
   void *exec = nullptr;
   graph_instantiate_any(&exec, graph);

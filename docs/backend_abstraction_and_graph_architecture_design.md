@@ -253,6 +253,13 @@ try_launch/launch_cached_graph/yield DtoH 与 cuda 同构), 但本机无 AMD 硬
   需 PATH 带 llvm cache bin + PYTHONPATH 带 bootstrap/3.13 (entry.py 无
   `__main__` 守卫, `-m` 直跑只会空退出); 32 核冷全量构建需 MAKEFLAGS 限并行
   (20G 帽内 -j6, 默认 -j32 会 OOM 杀 cc1plus)。
+- **39fb9b1 余量单一 squash 补账**: w43 汇合窗的 squash 长在 70ca5ec 之上(门全绿:
+  六 sha 逐位 ON≡OFF + capture_if smoke + mmjlab w4096 cache-ON 零崩)但从未推送
+  (无分支悬挂) → 按单一 commit squash 约定补账: W43B P0-1b alias 必覆写修复
+  (jit_cuda, 修两会话汇编形态不同 → 直载别名与 qdc IR 脱钩 → 暖直载 lookup 失败,
+  mmjlab 崩) + QD_GRAPH_DUMP 嫁接(program/driver inc) + A90 取证件探针入册 +
+  kernel_compilation_manager graph_get_nodes 去重; spirv 签名已由 5039e83 先行
+  同款; 文档取 main 侧较新版。
 - **§173 所有权归还**: 引擎域三件默认翻 ON (`QD_GDW_NATIVE_COND` /
   `QUADRANTS_ADSTACK_CAPTURE_CACHE` / `QD_GC_TUNE`, 均 =0 退出) — "裸装即生产"在引擎层
   成立; `supports_step_capture` 单源键落地 (见 §4.2), 本方案 capability 方向首件进线。

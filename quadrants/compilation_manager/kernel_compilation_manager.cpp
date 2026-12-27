@@ -8,6 +8,9 @@
 
 #include "quadrants/analysis/offline_cache_util.h"
 #include "quadrants/codegen/compiled_kernel_data.h"
+#if defined(QD_WITH_CUDA)
+#include "quadrants/codegen/llvm/compiled_kernel_data.h"
+#endif
 #include "quadrants/util/offline_cache.h"
 #include "quadrants/util/environ_config.h"
 
@@ -287,14 +290,39 @@ std::unique_ptr<CompiledKernelData> KernelCompilationManager::load_ckd(const std
         CompiledKernelData::Err err;
         auto ckd = CompiledKernelData::load(ifs, &err, /*with_module=*/false);
         if (err == CompiledKernelData::Err::kNoError) {
-          ckd->set_kernel_key(kernel_key);
-          ckd->set_transient_cubin(std::move(cubin));
-          return ckd;
+          // P0-1b FIX (stale-alias guard): kernel_key hashes config+caps+AST
+          // only, while the cubin's entry names carry a session-scoped
+          // ordinal — an alias written by a session with a different assembly
+          // shape can desync from this qdc's IR (mmjlab humanoid w4096:
+          // qdc `_7` vs alias `_5` -> "Cannot look up function"). Verify
+          // every task name is present in the cubin before engaging the
+          // direct load; otherwise fall back to the full LLVM load, which
+          // re-derives a matching alias at add_module (self-healing).
+          bool names_match = true;
+          if (arch == Arch::cuda) {
+            const auto &ll_ckd = static_cast<const LLVM::CompiledKernelData &>(*ckd);
+            for (const auto &task : ll_ckd.get_internal_data().compiled_data.tasks) {
+              if (!task.name.empty() && cubin.find(task.name) == std::string::npos) {
+                names_match = false;
+                break;
+              }
+            }
+          }
+          if (names_match) {
+            ckd->set_kernel_key(kernel_key);
+            ckd->set_transient_cubin(std::move(cubin));
+            return ckd;
+          }
+          QD_WARN("QD_CUBIN_CACHE: stale cubin alias for {} (entry-name mismatch), falling back to full load",
+                  kernel_key);
+          ifs.clear();
+          ifs.seekg(0);
+        } else {
+          QD_DEBUG("Metadata-only load failed for {} ({}), falling back to full load", kernel_key,
+                   CompiledKernelData::get_err_msg(err));
+          ifs.clear();
+          ifs.seekg(0);
         }
-        QD_DEBUG("Metadata-only load failed for {} ({}), falling back to full load", kernel_key,
-                 CompiledKernelData::get_err_msg(err));
-        ifs.clear();
-        ifs.seekg(0);
       }
     }
 #endif

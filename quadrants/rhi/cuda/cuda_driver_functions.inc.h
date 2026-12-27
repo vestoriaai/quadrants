@@ -119,6 +119,15 @@ PER_CUDA_FUNCTION(stream_begin_capture_to_graph, cuStreamBeginCaptureToGraph, vo
 // M197 T3(rev-graph capture): child-graph-node 嵌入后更新捕获前沿 — 窗内后续
 // 流序 op 保持对被嵌入子图节点的依赖序(否则排序断裂)。flags: 0=ADD。
 PER_CUDA_FUNCTION(stream_update_capture_dependencies, cuStreamUpdateCaptureDependencies, void *, void **, std::size_t, unsigned long long);
+// A90 归因窗 (QD_GRAPH_DUMP=1, default-off): 捕获图只读拓扑内省 — dump-only,
+// 不参与任何发射/捕获行为。符号面按现役驱动实测校准 (595.99.02): 导出
+// cuGraphGetEdges(非 GetDependencies)/cuGraphKernelNodeGetParams/cuFuncGetName,
+// 不导出 cuGraphNodeGetName/cuGraphConditionalNodeGetParams。
+// [w43 汇合适配] graph_get_nodes 已由 capture-if 侧声明(上行), 此处不再重复。
+PER_CUDA_FUNCTION(graph_get_edges, cuGraphGetEdges, void *, void **, void **, std::size_t *);
+PER_CUDA_FUNCTION(graph_node_get_type, cuGraphNodeGetType, void *, int *);
+PER_CUDA_FUNCTION(graph_kernel_node_get_params, cuGraphKernelNodeGetParams, void *, void *);
+PER_CUDA_FUNCTION(func_get_name, cuFuncGetName, void *, char *, std::size_t *);
 
 // JIT linker (for loading condition kernel with cudadevrt)
 PER_CUDA_FUNCTION(link_create, cuLinkCreate_v2, uint32, void *, void *, void **);

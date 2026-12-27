@@ -195,6 +195,13 @@ JITModule *JITSessionCUDA::add_module(std::unique_ptr<llvm::Module> M, int max_r
   // register-cap axis (max_reg) participates in the cubin cache key, matching
   // the CU_JIT_MAX_REGISTERS semantics of the driver-JIT path.
   bool cubin_loaded = false;
+  // Kernel-key cubin alias path (P0-1b). Computed once; empty when this
+  // module carries no artifact key (e.g. the runtime module).
+  const std::string kernel_alias_path =
+      kernel_key.empty()
+          ? std::string()
+          : cubin_path_for_kernel(config_.offline_cache_file_path,
+                                  CUDAContext::get_instance().get_compute_capability(), kernel_key);
   if (this->config_.offline_cache && get_environ_config("QD_CUBIN_CACHE", 1) != 0) {
     std::string cubin = load_or_build_cubin(ptx_cache_key, ptx, max_reg);
     if (!cubin.empty()) {
@@ -202,20 +209,36 @@ JITModule *JITSessionCUDA::add_module(std::unique_ptr<llvm::Module> M, int max_r
       cubin_loaded = true;
       // P0-1b: alias the cubin under the ARTIFACT's offline-cache key so the
       // next process can register straight from key -> cubin (no LLVM).
-      if (!kernel_key.empty() && !cubin_file_exists(cubin_path_for_kernel(config_.offline_cache_file_path,
-                                                                          CUDAContext::get_instance().get_compute_capability(),
-                                                                          kernel_key))) {
-        const std::string alias = cubin_path_for_kernel(config_.offline_cache_file_path,
-                                                        CUDAContext::get_instance().get_compute_capability(),
-                                                        kernel_key);
+      //
+      // P0-1b FIX (mmjlab lookup failure): the kernel name baked into the IR
+      // carries a session-scoped ordinal ("..._<n>_kernel_0_range_for", the
+      // per-program kernel counter) while kernel_key hashes only
+      // config+caps+AST and is ordinal-free. Two sessions with different
+      // assembly shapes therefore build DIFFERENT IR/cubins under the SAME
+      // key, and the qdc dump is last-writer-wins — so a first-writer-wins
+      // alias desyncs from the qdc IR, and a warm direct-load then fails
+      // lookup_function (mmjlab humanoid w4096: qdc said `_7`, alias held
+      // `_5`). ALWAYS overwrite here: this same session dumps the qdc with
+      // this same module's IR at exit, keeping the pair consistent.
+      if (!kernel_alias_path.empty()) {
         quadrants::create_directories(cubin_cache_dir_);
-        std::ofstream ofs(alias, std::ios::out | std::ios::binary | std::ios::trunc);
+        std::ofstream ofs(kernel_alias_path, std::ios::out | std::ios::binary | std::ios::trunc);
         if (ofs.is_open()) {
           ofs.write(cubin.data(), (std::streamsize)cubin.size());
+        } else {
+          QD_WARN("QD_CUBIN_CACHE: cannot write kernel cubin alias '{}'", kernel_alias_path);
         }
       }
       QD_TRACE("Loaded cached cubin for {} ({}B)", ptx_cache_key, cubin.size());
     }
+  }
+  if (!cubin_loaded && !kernel_alias_path.empty() && cubin_file_exists(kernel_alias_path)) {
+    // This session registered the kernel through the legacy driver JIT (cubin
+    // cache disabled, or ptxas missing/failed) while an alias from an older
+    // session sits on disk — its content no longer matches the qdc IR this
+    // session will dump. Invalidate it so future direct-loads fall back to
+    // the always-correct full LLVM load instead of a stale-name lookup.
+    ::unlink(kernel_alias_path.c_str());
   }
 
   // P0-1b: direct-cubin registration — a metadata-only artifact (no LLVM
