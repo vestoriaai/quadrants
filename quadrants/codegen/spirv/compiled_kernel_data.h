@@ -40,7 +40,10 @@ class CompiledKernelData : public lang::CompiledKernelData {
   }
 
  protected:
-  Err load_impl(const CompiledKernelDataFile &file) override;
+  // W43B P0-1b: base gained `with_module` (metadata-only load for the CUDA
+  // direct-cubin path). SPIR-V artifacts carry the shader binary in src_code,
+  // not an LLVM module, so the flag is simply ignored here.
+  Err load_impl(const CompiledKernelDataFile &file, bool with_module = true) override;
   Err dump_impl(CompiledKernelDataFile &file) const override;
 
  private:

@@ -21,7 +21,7 @@ std::unique_ptr<lang::CompiledKernelData> CompiledKernelData::clone() const {
   return std::make_unique<CompiledKernelData>(arch_, data_);
 }
 
-CompiledKernelData::Err CompiledKernelData::load_impl(const CompiledKernelDataFile &file) {
+CompiledKernelData::Err CompiledKernelData::load_impl(const CompiledKernelDataFile &file, bool /*with_module*/) {
   arch_ = file.arch();
   if (!arch_uses_spirv(arch_)) {
     return Err::kArchNotMatched;
