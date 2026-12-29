@@ -904,7 +904,12 @@ bool GraphManager::ensure_built(int launch_id,
   cache_.emplace(launch_id, std::move(cached));
   // P1-5 split: build-only semantics — no launch here. try_launch (the
   // implicit path) performs the launch right after ensure_built; the
-  // explicit materializer stops at this point.
+  // explicit materializer stops at this point. Topology bookkeeping lives
+  // at the BUILD (the getters document "most recent successful graph build
+  // / cached launch") so a materialize-only call is observable; the launch
+  // path overwrites the same fields with identical values.
+  num_nodes_on_last_call_ = total_nodes;
+  num_checkpoints_on_last_call_ = cp_plan.num_distinct_checkpoints;
   return true;
 }
 

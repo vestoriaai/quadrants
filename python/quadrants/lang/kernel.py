@@ -1214,6 +1214,10 @@ class Kernel(FuncBase):
         差异 = 不经 fuse_args/Tensor 解包/checkpoint resume 面 (物化面 v1 口
         径, 裸 positional 参数)。
         """
+        # launch 路径在 __call__ 里从 runtime config 取该 flag (同 :1487 源)
+        # — 物化面不经 __call__, 首用同源补齐 (headless 编译门同款前置)。
+        if not hasattr(self, "raise_on_templated_floats"):
+            self.raise_on_templated_floats = impl.current_cfg().raise_on_templated_floats
         key = self.ensure_compiled(*py_args)
         kernel_cpp = self.materialized_kernels[key]
         compiled_kernel_data = self.compiled_kernel_data_by_key.get(key, None)
