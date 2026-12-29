@@ -35,13 +35,28 @@ def parse_notes_metadata(readobj: str, hsaco: Path) -> list[dict]:
     out = subprocess.run([readobj, "--notes", str(hsaco)], capture_output=True, text=True)
     text = out.stdout
     kernels = []
-    # amdhsa.kernels msgpack 文本形态 (llvm-readobj YAML-ish):
-    #   - .symbol:          'kernel_name'
-    #     .vgpr_count:      0xNN / N
-    # 字段顺序无关, 按 .symbol 切块后逐字段抓取。
-    blocks = re.split(r"\n\s*-\s*\.symbol:", text)
+    # amdhsa.kernels 文本形态 (llvm-readobj --notes, LLVM 22 实测):
+    #   amdhsa.kernels:
+    #     - .agpr_count:     0
+    #       .args: ...
+    #       .name:           <kernel>
+    #       .sgpr_count:     8
+    #       .symbol:         <kernel>.kd
+    #       .vgpr_count:     1
+    # 条目以 `- .` 起行, 字段按字母序铺开 — 按条目行切块, .name 优先
+    # (无 .kd 后缀), 缺位回退 .symbol; 字段顺序无关, 逐字段抓取。
+    # kernel 条目行缩进精确 2 空格 (amdhsa.kernels 顶层列表, LLVM 22 实测);
+    # .args 子项缩进 6 空格 (`      - .address_space`), 不落 2 空格锚 —
+    # 子项留在所属 kernel 块内, 不产生假行。
+    blocks = re.split(r"\n  - \.", text)
     for block in blocks[1:]:
-        entry = {"symbol": block.splitlines()[0].strip().strip("'\"")}
+        sym = re.search(r"\.symbol:\s*(.+)", block)
+        if sym is None:
+            # 兜底: 无 .symbol 的残余片段不是 kernel 行, 如实跳过 (不猜)。
+            continue
+        # 取名用 .symbol (恒为 kernel 本名 + ".kd"; .name 会撞上 .args 里
+        # 的参数名 — trivial 模块实测 args 带 .name: context)。
+        entry = {"symbol": sym.group(1).strip().strip("'\"").removesuffix(".kd")}
         for field in (
             "vgpr_count",
             "sgpr_count",

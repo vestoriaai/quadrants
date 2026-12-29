@@ -756,7 +756,22 @@ class Kernel(FuncBase):
                             "Re-create the fields and kernel under the current runtime."
                         )
 
-            self.runtime.materialize()
+            # Headless amdgpu compile-only (amd_support P0-2): runtime
+            # materialization builds SNode trees (device data buffers) —
+            # pure compilation needs none of them, and headless has no
+            # device to host a root buffer. Guard = env + amdgpu arch so
+            # CUDA/Metal/CPU runtimes are untouched.
+            if os.environ.get("QD_AMDGPU_MCPU"):
+                from quadrants._lib import core as _qd_core  # noqa: PLC0415 — cold path
+
+                headless_amdgpu = (
+                    os.environ.get("QD_AMDGPU_MCPU")
+                    and impl.current_cfg().arch == _qd_core.amdgpu
+                )
+            else:
+                headless_amdgpu = False
+            if not headless_amdgpu:
+                self.runtime.materialize()
             used_py_dataclass_parameters = self._try_load_fastcache(py_args, key)
             kernel_name = f"{self.func.__name__}_c{self.kernel_name_hash}_{key[1]}"
             _logging.trace(f"Materializing kernel {kernel_name} in {self.autodiff_mode}...")

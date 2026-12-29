@@ -3,7 +3,9 @@
 #include <map>
 
 #include "quadrants/runtime/amdgpu/kernel_launcher.h"
+#include "quadrants/common/exceptions.h"
 #include "quadrants/rhi/amdgpu/amdgpu_context.h"
+#include "quadrants/rhi/amdgpu/amdgpu_mcpu.h"
 #include "quadrants/rhi/amdgpu/amdgpu_stream_pin.h"
 #include "quadrants/program/adstack_size_expr_eval.h"
 #include "quadrants/program/graph_do_while_driver.h"
@@ -439,6 +441,17 @@ bool KernelLauncher::on_amdgpu_device(void *ptr) {
 }
 
 void KernelLauncher::launch_llvm_kernel(Handle handle, LaunchContextBuilder &ctx) {
+  // Headless compile-only Program (amd_support P0-2): QD_AMDGPU_MCPU set
+  // means no HIP runtime/driver on this machine — the registered JIT module
+  // is a null placeholder and the driver function table is unloaded, so
+  // reaching AMDGPUContext::make_current() below would call a null symbol
+  // (SIGSEGV). Compile-gate semantics demand a loud refusal here instead.
+  if (amdgpu_headless_compile()) {
+    throw QuadrantsRuntimeError(
+        "amdgpu headless compile-only Program: kernel launch refused "
+        "(QD_AMDGPU_MCPU set — kernels cross-compile to hsaco, but there is "
+        "no HIP runtime/driver on this machine to execute them)");
+  }
   QD_ASSERT(handle.get_launch_id() < contexts_.size());
 
   // HIP graph fast path. Used when the kernel was declared `@qd.kernel(graph=True)` AND there is no `graph_do_while`
