@@ -400,3 +400,29 @@ tape-residual(A91①)与 GraphExec(GraphBuilder)的缓冲生命周期耦合契�
     compile→gfx942 ELF 落盘 + launch 显式拒飞三测); 资源账工具 =
     `scripts/amdgpu_resource_audit.py`(llvm-readobj notes 的 amdhsa
     msgpack 字段解析 + spill/LDS 红牌)。
+
+**显式图物化器 + 图拓扑 dry-run golden(P1-5/P1-6 期)✅** — launch policy
+ladder 第二机制全链(2026-12-30, feat/amd-support @ 18f08a90a):
+- `GraphManager::ensure_built`(cuda/amdgpu 对称): try_launch 的建图半边
+  (资格闸+arg 摊铺+建节点+instantiate+入缓存)剥离为独立入口, 不发射;
+  try_launch = ensure_built + launch_cached_graph, 行为恒等。资格闸在
+  graph-manager 层补 use_graph 检查 — 显式物化可被任意 kernel 调用,
+  非图 kernel 不得被 graph 化。
+- launcher 面: `KernelLauncher::materialize_graph` 虚口(基类默认 False=
+  后端优雅不适用; cuda=register+ensure_built, 捕获窗内 False 同快车道
+  闸; amdgpu=headless 编译机与 launch 同闸响亮异常 — 建图触 HIP driver)。
+- python 面: `Kernel.materialize_graph(*args)`(launch_kernel 冷分支
+  `_graph_materialize_only`, 终站停物化回传资格布尔, launch 语义零触碰;
+  v1 口径=裸 positional, 不经 __call__ 的 fuse_args/Tensor 解包面) +
+  `QuadrantsCallable` 透传(`@qd.kernel` 包装面可达)。
+- 建图为纯 host 侧(节点构造+instantiate, 无 kernel 执行)→ "不发射件"
+  可数据面判定: 全零输入经物化仍全零; 物化后的图普通发射即用(首发射
+  不再隐付建图税)。
+- P1-6 golden: `test_graph_materialize.py` — 物化期 node 数 == 发射期
+  node 数(双/三 loop 两形状), 即拓扑=(offloaded_tasks, checkpoints) 的
+  纯函数, 与建图触发路径无关; cuda vs amdgpu 跨后端对账挂 P2 云验收窗
+  (同一测试文件, amdgpu 真机跑同断言)。
+- 本机实证: amdgpu-only wheel 下 headless 门 4/4(新增第 4 测=graph
+  materialize 响亮拒绝)+capabilities+materialize 资格闸全绿(10P/4S);
+  ninja 70/70 零失败。cuda 侧行为 3 测(零执行/幂等/golden)随 CUDA
+  wheel 构建后跑。
