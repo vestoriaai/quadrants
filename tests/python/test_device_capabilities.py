@@ -54,6 +54,8 @@ def test_amdgpu_arm_machine_model_pure():
     assert caps.dense_fp64 is True
     # 能力面锚点不回归: 整步捕获缺位 (§3.1 平铺图物化落地前恒 False)。
     assert caps.supports_graph_capture is False
+    # M13b 标的事实: 并行 atomic 认领序浮动 → 需规范化 (cuda 同判)。
+    assert caps.deterministic_atomic_claim_order is False
     # 放置面: discrete GPU, host<->device 走 bridge。
     assert caps.unified_memory is False
     assert caps.host_bridge_required is True
@@ -69,6 +71,7 @@ def test_metal_arm_machine_model_pure():
     assert caps.dense_fp64 is False
     assert caps.has_matrix_core is None  # 不暴露 → 谓词 False (保守退档)
     assert caps.matrix_core is False
+    assert caps.deterministic_atomic_claim_order is None  # 未暴露, 退档归调用方
 
 
 def test_cpu_arm_machine_model_pure():
@@ -79,6 +82,7 @@ def test_cpu_arm_machine_model_pure():
     assert caps.has_coop is False
     assert caps.vgpr_limit is None
     assert caps.matrix_core is False
+    assert caps.deterministic_atomic_claim_order is True  # 串行 = 池升序确定
 
 
 @test_utils.test(arch=qd.cuda)
@@ -94,6 +98,7 @@ def test_cuda_arm_machine_model_runtime():
     assert caps.matrix_core is True
     assert caps.fp64_fp32_rate == 0.03125
     assert caps.dense_fp64 is False
+    assert caps.deterministic_atomic_claim_order is False
     # occupancy 数学仍工作 (machine-model 字段不影响既有面)。
     assert caps.max_active_blocks_per_sm(256) is not None
 

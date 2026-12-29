@@ -8,6 +8,7 @@
 #include "llvm/Transforms/IPO.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/IRBuilder.h"
+#include "quadrants/rhi/amdgpu/amdgpu_mcpu.h"
 #include "llvm/Support/SourceMgr.h"
 #include "llvm/Transforms/Utils/ValueMapper.h"
 #include "llvm/Transforms/Utils/Cloning.h"
@@ -80,7 +81,7 @@ struct AMDGPUConvertAllocaInstAddressSpacePass : public FunctionPass {
   AMDGPUConvertAllocaInstAddressSpacePass() : FunctionPass(ID) {
   }
   bool runOnFunction(llvm::Function &f) override {
-    f.addFnAttr("target-cpu", "gfx" + AMDGPUContext::get_instance().get_mcpu().substr(3, 4));
+    f.addFnAttr("target-cpu", "gfx" + resolve_amdgpu_mcpu().substr(3, 4));
     // Force wave64 codegen on every AMDGPU target. RDNA (gfx10+) defaults to wave32 in the AMDGPU backend; explicitly
     // enabling +wavefrontsize64 / disabling -wavefrontsize32 makes RDNA emit wave64 instructions matching CDNA, so we
     // only have to maintain one wave size in the runtime and codegen. Mirrors the libdevice variant pinned in
@@ -256,7 +257,7 @@ struct AMDGPUConvertFuncParamAddressSpacePass : public ModulePass {
       auto new_func = llvm::Function::Create(new_func_type, f->getLinkage(), f->getAddressSpace());
       new_func->setCallingConv(llvm::CallingConv::AMDGPU_KERNEL);
       new_func->addFnAttr("amdgpu-flat-work-group-size", "1, 1024");
-      new_func->addFnAttr("target-cpu", "gfx" + AMDGPUContext::get_instance().get_mcpu().substr(3, 4));
+      new_func->addFnAttr("target-cpu", "gfx" + resolve_amdgpu_mcpu().substr(3, 4));
       new_func->setComdat(f->getComdat());
       f->getParent()->getFunctionList().insert(f->getIterator(), new_func);
       new_func->takeName(f);

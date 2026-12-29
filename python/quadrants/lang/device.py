@@ -104,6 +104,12 @@ class DeviceCapabilities:
     # (7.0/8.0/9.0/10.0) 1:2=0.5, 其余(NV 消费级) 1:32=0.03125; CDNA 向量
     # 1:2=0.5(RDNA 系远低于此, 本表取 CDNA 口径宁高勿低, gfx 细分挂账 P2)。
     fp64_fp32_rate: Optional[float] = None
+    # ``deterministic_atomic_claim_order``: 并行 atomic 认领序是否
+    # run-to-run 确定(M13b flex 接触行规范化的标的事实, amd_support P0-3)。
+    # cuda/amdgpu = False(并行 atomic 认领序浮动 → 需规范化), cpu = True
+    # (池升序抓取 = conid 序, 原 kernel 即确定), metal = None(未暴露,
+    # 调用方保守退 False)。None = 事实不存在, 由调用方策略定退档。
+    deterministic_atomic_claim_order: Optional[bool] = None
 
     def max_active_blocks_per_sm(self, block_dim: int, smem_per_block: int = 0) -> Optional[int]:
         """Conservative device-level occupancy bound (blocks per SM).
@@ -188,6 +194,7 @@ def capabilities_for_arch(arch) -> DeviceCapabilities:
             vgpr_limit=255,
             has_matrix_core=cc >= 80,
             fp64_fp32_rate=_cuda_fp64_fp32_rate(cc),
+            deterministic_atomic_claim_order=False,
         )
     if arch == _qd_core.metal:
         return DeviceCapabilities(
@@ -225,6 +232,8 @@ def capabilities_for_arch(arch) -> DeviceCapabilities:
             host_bridge_required=False,
             # CPU virtual blocks accept block_dim in [1, 1024] (simt/block.py).
             max_threads_per_block=1024,
+            # serial execution: pool ascending claim = deterministic (M13b).
+            deterministic_atomic_claim_order=True,
         )
     if arch == _qd_core.amdgpu:
         return DeviceCapabilities(
@@ -250,6 +259,9 @@ def capabilities_for_arch(arch) -> DeviceCapabilities:
             vgpr_limit=256,
             has_matrix_core=True,
             fp64_fp32_rate=0.5,
+            # parallel atomic claim order floats run-to-run (cuda 臂同事实,
+            # M13b 规范化标的); P2 真机复核。
+            deterministic_atomic_claim_order=False,
         )
     if arch == _qd_core.vulkan:
         return DeviceCapabilities(

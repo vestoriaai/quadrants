@@ -54,20 +54,11 @@ static void kernel_printf_via_pybuf(const char *fmt, ...) {
 #include "quadrants/rhi/amdgpu/amdgpu_device.h"
 #if defined(QD_WITH_AMDGPU)
 #include "quadrants/rhi/amdgpu/amdgpu_context.h"
-
-// A53: see kernel_printf_via_pybuf above.
-static void kernel_printf_via_pybuf(const char *fmt, ...) {
-  va_list ap;
-  va_start(ap, fmt);
-  char stackbuf[4096];
-  int n = std::vsnprintf(stackbuf, sizeof(stackbuf), fmt, ap);
-  va_end(ap);
-  if (n <= 0)
-    return;
-  if (n >= (int)sizeof(stackbuf))
-    n = (int)sizeof(stackbuf) - 1;
-  quadrants::py_cout << std::string_view(stackbuf, (std::size_t)n);
-}
+#include "quadrants/rhi/amdgpu/amdgpu_mcpu.h"
+// A53 kernel_printf_via_pybuf: the unconditional definition above serves all
+// archs. A second copy inside this AMDGPU block previously made every
+// amdgpu-enabled build fail with a redefinition error (amdgpu-only builds
+// never compiled this TU); removed in amd_support P0-2.
 #endif
 
 namespace quadrants::lang {
@@ -123,9 +114,16 @@ LlvmRuntimeExecutor::LlvmRuntimeExecutor(CompileConfig &config, KernelProfilerBa
     if (!is_rocm_api_available()) {
       QD_WARN("No AMDGPU ROCm API detected.");
       config.arch = host_arch();
-    } else if (!AMDGPUContext::get_instance().detected()) {
+    } else if (!lang::amdgpu_headless_compile() &&
+               !AMDGPUContext::get_instance().detected()) {
       QD_WARN("No AMDGPU device detected.");
       config.arch = host_arch();
+    } else if (lang::amdgpu_headless_compile()) {
+      // Headless cross-compile (amd_support P0-2): compile-only Program.
+      // No HIP runtime, no context, no memory pool — kernel compilation
+      // runs through the LLVM AMDGPU pipeline (QD_AMDGPU_MCPU target) and
+      // hsacos are dumped instead of loaded; any launch dies on first use.
+      use_device_memory_pool_ = false;
     } else {
       // AMDGPU runtime created successfully
       use_device_memory_pool_ = AMDGPUContext::get_instance().supports_mem_pool();
@@ -188,7 +186,13 @@ LlvmRuntimeExecutor::LlvmRuntimeExecutor(CompileConfig &config, KernelProfilerBa
   }
 #endif
 #if defined(QD_WITH_AMDGPU)
-  else if (config.arch == Arch::amdgpu) {
+  else if (config.arch == Arch::amdgpu && lang::amdgpu_headless_compile()) {
+    // Headless cross-compile (amd_support P0-2): device attribute queries
+    // need the HIP driver — use conservative compile-time defaults.
+    config.max_block_dim = 1024;
+    config.saturating_grid_dim = 1024;
+    device_ = nullptr;
+  } else if (config.arch == Arch::amdgpu) {
     int num_workgroups{1};
     AMDGPUDriver::get_instance().device_get_attribute(&num_workgroups, HIP_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, 0);
     int query_max_block_dim{1024};

@@ -381,3 +381,22 @@ tape-residual(A91①)与 GraphExec(GraphBuilder)的缓冲生命周期耦合契�
   `test_device_capabilities.py` 6 测试(纯表 5 无设备可跑 + cuda 臂 1
   经 @test 装饰器)。上层(23 处 arch 分支)迁移在 mujoqo 侧
   amd_support 分支跟进(P0-3)。
+  **Headless amdgpu 编译管线(P0-2 期)✅** — 无 HIP runtime/驱动/设备的
+  机器上交叉编译 DSL 内核到目标 gfx 的完整通路, 供编译门/资源账/CI 使用:
+  - `QD_AMDGPU_MCPU=<gfx>`(如 gfx942): mcpu 解析旁路 — codegen 面
+    (`jit_amdgpu` TargetMachine×2 + hsaco key、`llvm_context` shuffle 准备
+    与 libdevice 链接)改经 `resolve_amdgpu_mcpu()`(新 `rhi/amdgpu/amdgpu_mcpu.h/.cpp`
+    单源); 真机路径逐字节不变(单例值恒等)。
+  - headless 语义: `is_rocm_api_available` 返回真(arch 选择不降级)、
+    Program init 跳过设备探测/mempool/属性查询(保守默认 block_dim 1024)、
+    hsaco `load` 退化为 null module(析构已有 null 守卫; launch 走 null
+    module 首次即显式失败=编译门语义)。
+  - `QD_AMDGPU_DUMP_DIR=<dir>`: headless 下每用户内核 hsaco 以 kernel_key
+    落盘(资源账取数口; runtime 模块走 cache 路径不落)。
+  - 伴生环境: `QD_LIB_DIR=<dir 含 runtime_rocm70/>`(ROCm 设备位码, 仓内
+    `external/amdgpu_libdevice_rocm70/`)+ `ROCM_PATH=<prefix 含 llvm/bin/ld.lld>`
+    (hsaco 链接步, 无 ROCm 机器用本机 lld prefix)。
+  - 门: `test_amdgpu_headless_compile.py`(init 不降级 + trivial 内核
+    compile→gfx942 ELF 落盘 + launch 显式拒飞三测); 资源账工具 =
+    `scripts/amdgpu_resource_audit.py`(llvm-readobj notes 的 amdhsa
+    msgpack 字段解析 + spill/LDS 红牌)。
