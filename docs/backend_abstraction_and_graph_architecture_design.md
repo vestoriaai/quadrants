@@ -362,3 +362,22 @@ tape-residual(A91①)与 GraphExec(GraphBuilder)的缓冲生命周期耦合契�
   proxy(装轮 .so 533f7fe0 + 窗口触碰文件树版字节; tree python 全量
   ×装轮 .so 的不相容点在 kernel_impl.py — 触碰域之外, full-tree
   配对随重装轮窗收口)。
+
+- **amd_support 战役窗交割行(2026-12-29, feat/amd-support)**:
+  **DeviceCapabilities machine-model 层(P0-1 descriptor)✅** — 能力快照
+  增补机器参数三字段(全部 Optional/None=保守未知, frozen dataclass
+  纯增量, 既有消费面零破坏): `vgpr_limit`(NV sm_70+ 255 / gfx9x 256,
+  occupancy 数学用)、`has_matrix_core`(MFMA/WMMA/mma 级, cuda cc≥80 /
+  amdgpu 真)、`fp64_fp32_rate`(向量管 FP64:FP32 保守档位: NV 数据中心
+  cc 显式集合 7.0/8.0/9.0/10.0=0.5 其余消费级=0.03125, CDNA=0.5 —
+  映射单点 `_cuda_fp64_fp32_rate` 纯函数可无设备单测; gfx/设备级细分
+  probe 挂账 P2)。派生**命名谓词**三枚供上层分支消费(替代 `arch ==`
+  散判, 用户面 `qd.cfg.arch` 枚举不动): `wide_wave`(subgroup≥64,
+  lane-per-element wave 布局资格)、`dense_fp64`(f64 有且 ≥1:4, 数据
+  中心默认精度档资格)、`matrix_core`(tile matmul pattern 资格面)。
+  三层分工: arch=用户面选栈口径 / 谓词=分支策略面 / 裸字段=引擎内部
+  (由 arch 单源派生, 不进编译缓存键, §120 不变量延续)。本表已含
+  amdgpu 臂先例(LDS 64KB/wave64/hipGraphExec pin=1)。门:
+  `test_device_capabilities.py` 6 测试(纯表 5 无设备可跑 + cuda 臂 1
+  经 @test 装饰器)。上层(23 处 arch 分支)迁移在 mujoqo 侧
+  amd_support 分支跟进(P0-3)。
