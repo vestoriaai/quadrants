@@ -134,3 +134,28 @@ def test_headless_null_module_launch_refused():
     except Exception:
         raised = True
     assert raised, "headless launch must fail loudly (null module), not succeed silently"
+
+
+@test_utils.test(arch=qd.amdgpu, offline_cache=False, src_ll_cache=False)
+def test_headless_graph_materialize_refused():
+    """headless 物化面与发射面同闸 (P1-5): 建图触 HIP driver → 响亮拒绝。
+
+    materialize_graph = 建图+实例化 (graph_create/instantiate 全 driver 面),
+    无设备机器上与 launch 同语义 — 异常拒绝, 不静默。
+    """
+
+    def _never_materialize_headless(x: qd.types.ndarray(dtype=float, ndim=1)):
+        x[0] = x[0] + 1.0
+
+    kernel = Kernel(_never_materialize_headless, autodiff_mode=AutodiffMode.NONE)
+    kernel.raise_on_templated_floats = qd_impl.current_cfg().raise_on_templated_floats
+    # 装饰器路径 (kernel_impl.kernel()) 会设 use_graph — 直构同款补齐,
+    # 否则资格闸先拒, 走不到 headless 响亮拒绝。
+    kernel.use_graph = True
+    kernel.ensure_compiled(np.zeros(8, dtype=np.float32))
+    raised = False
+    try:
+        kernel.materialize_graph(np.zeros(8, dtype=np.float32))
+    except Exception:
+        raised = True
+    assert raised, "headless graph materialization must fail loudly (no HIP driver)"

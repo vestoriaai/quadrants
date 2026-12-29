@@ -744,11 +744,31 @@ bool GraphManager::try_launch(int launch_id,
                               const std::vector<std::pair<int, Callable::Parameter>> &parameters,
                               const std::vector<OffloadedTask> &offloaded_tasks,
                               LlvmRuntimeExecutor *executor) {
-  if (offloaded_tasks.empty()) {
+  const bool use_graph_do_while = ctx.has_graph_do_while();
+  // P1-5 explicit materializer: build (or reuse) the cached graph, then
+  // launch. First launch goes through the same launch_cached_graph path as
+  // every subsequent launch (unchanged from the pre-split behavior).
+  if (!ensure_built(launch_id, ctx, use_graph_do_while, cuda_module, parameters, offloaded_tasks, executor)) {
     return false;
   }
+  auto it = cache_.find(launch_id);
+  return launch_cached_graph(it->second, ctx, use_graph_do_while);
+}
 
-  const bool use_graph_do_while = ctx.has_graph_do_while();
+bool GraphManager::ensure_built(int launch_id,
+                                LaunchContextBuilder &ctx,
+                                bool use_graph_do_while,
+                                JITModule *cuda_module,
+                                const std::vector<std::pair<int, Callable::Parameter>> &parameters,
+                                const std::vector<OffloadedTask> &offloaded_tasks,
+                                LlvmRuntimeExecutor *executor) {
+  // Defense at the graph-manager level: the streaming launcher only reaches
+  // try_launch with use_graph already set, but the explicit materializer can
+  // be called on any kernel — a non-graph kernel must stay ineligible here
+  // so it cannot be graph-ified behind the streaming path's back.
+  if (!ctx.use_graph || offloaded_tasks.empty()) {
+    return false;
+  }
 
   QD_ERROR_IF(ctx.result_buffer_size > 0,
               "graph=True is not supported for kernels with struct return "
@@ -773,7 +793,7 @@ bool GraphManager::try_launch(int launch_id,
 
   auto it = cache_.find(launch_id);
   if (it != cache_.end()) {
-    return launch_cached_graph(it->second, ctx, use_graph_do_while);
+    return true;
   }
 
   // Up-front scan of qd.checkpoint() metadata: counts distinct cp_ids, decides whether any of them yield, picks the SM
@@ -881,11 +901,11 @@ bool GraphManager::try_launch(int launch_id,
            cached.num_checkpoints, launch_id, use_graph_do_while ? " (with graph_do_while)" : "");
 
   ++total_builds_;
-  auto [cache_it, _inserted] = cache_.emplace(launch_id, std::move(cached));
-  // First launch goes through the same code path as every subsequent launch so the yield_signal read-back (and any
-  // other per-launch bookkeeping) doesn't have to be duplicated. Slightly redundant memcpys for arg buffer / counter
-  // slot, but those happen once per graph build and are well under a microsecond each.
-  return launch_cached_graph(cache_it->second, ctx, use_graph_do_while);
+  cache_.emplace(launch_id, std::move(cached));
+  // P1-5 split: build-only semantics — no launch here. try_launch (the
+  // implicit path) performs the launch right after ensure_built; the
+  // explicit materializer stops at this point.
+  return true;
 }
 
 }  // namespace cuda

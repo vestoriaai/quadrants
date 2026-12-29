@@ -890,6 +890,7 @@ class Kernel(FuncBase):
         *args,
         qd_stream=None,
         _resume_from_checkpoint: int | None = None,
+        _graph_materialize_only: bool = False,
     ) -> Any:
         global _GV_IN
         assert len(args) == len(self.arg_metas), f"{len(self.arg_metas)} arguments needed but {len(args)} provided"
@@ -1173,6 +1174,11 @@ class Kernel(FuncBase):
             if stream_handle:
                 prog.set_current_cuda_stream(stream_handle)
             try:
+                if _graph_materialize_only:
+                    # P1-5 显式图物化器 (amd_support 调研档 §11.6): 终站停在
+                    # build+instantiate, 不发射件 — launch 语义零触碰。
+                    # 回传资格布尔 (True=已建/False=不适用)。
+                    return prog.materialize_graph(compiled_kernel_data, launch_ctx)
                 prog.launch_kernel(compiled_kernel_data, launch_ctx)
             finally:
                 if stream_handle:
@@ -1197,6 +1203,21 @@ class Kernel(FuncBase):
         if len(return_type) == 1:
             return self.construct_kernel_ret(launch_ctx, return_type[0], (0,))
         return tuple([self.construct_kernel_ret(launch_ctx, ret_type, (i,)) for i, ret_type in enumerate(return_type)])
+
+    def materialize_graph(self, *py_args) -> bool:
+        """P1-5 显式图物化器 (amd_support 调研档 §11.6): 建图+实例化, 不发射件。
+
+        返回 True = graph 路径资格成立且缓存图已就绪 (后续发射只付发射价,
+        首发射不再隐付建图税); False = 资格不成立 (kernel 未声明 graph=True /
+        捕获窗内 / 后端无图支持 — 后端拒绝如 amdgpu headless 走响亮异常)。
+        参数形与发射一致 (host ndarray 外部数组同款签名路径); 与 __call__ 的
+        差异 = 不经 fuse_args/Tensor 解包/checkpoint resume 面 (物化面 v1 口
+        径, 裸 positional 参数)。
+        """
+        key = self.ensure_compiled(*py_args)
+        kernel_cpp = self.materialized_kernels[key]
+        compiled_kernel_data = self.compiled_kernel_data_by_key.get(key, None)
+        return self.launch_kernel(key, kernel_cpp, compiled_kernel_data, *py_args, _graph_materialize_only=True)
 
     def construct_kernel_ret(self, launch_ctx: KernelLaunchContext, ret_type: Any, indices: tuple[int, ...]):
         if isinstance(ret_type, CompoundType):

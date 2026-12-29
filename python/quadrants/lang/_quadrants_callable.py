@@ -100,6 +100,17 @@ class QuadrantsCallable:
     def __call__(self, *args, **kwargs):
         return self.wrapper.__call__(*args, **kwargs)
 
+    def materialize_graph(self, *args) -> bool:
+        """P1-5 显式图物化器: 建+实例化缓存图, 不发射件 (委托 primal Kernel)。
+
+        返回 True = 图路径资格成立且缓存图就绪 (后续发射只付发射价);
+        False = 资格不成立 (kernel 未声明 graph=True / 捕获窗内 / 后端无图);
+        compile-only 机器 (amdgpu headless) 上与 launch 同闸 — 响亮异常。
+        """
+        primal = self._primal
+        assert primal is not None, "materialize_graph is only available on @qd.kernel callables"
+        return primal.materialize_graph(*args)
+
     def resume(self, *args, from_checkpoint, **kwargs):
         """Continues a paused graph kernel from the checkpoint labelled ``from_checkpoint``.
 

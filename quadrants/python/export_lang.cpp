@@ -701,6 +701,10 @@ void export_lang(nb::module_ &m) {
           nb::arg("items"))
       .def("get_device_caps", &Program::get_device_caps)
       .def("subgroup_size", &Program::subgroup_size)
+      // P1-5 explicit graph materializer: build + instantiate the cached
+      // graph WITHOUT launching (returns eligibility). See
+      // Program::materialize_graph / Kernel.materialize_graph.
+      .def("materialize_graph", &Program::materialize_graph)
       .def("get_graph_cache_size", &Program::get_graph_cache_size)
       .def("get_graph_cache_used_on_last_call", &Program::get_graph_cache_used_on_last_call)
       .def("get_num_offloaded_tasks_on_last_call", &Program::get_num_offloaded_tasks_on_last_call)

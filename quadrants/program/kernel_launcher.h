@@ -11,6 +11,16 @@ class KernelLauncher {
 
   virtual void launch_kernel(const CompiledKernelData &compiled_kernel_data, LaunchContextBuilder &ctx) = 0;
 
+  // Explicit graph materializer (amd_support P1-5, 调研档 §11.6): build +
+  // instantiate the cached graph WITHOUT launching. Returns true when the
+  // graph path is usable for this kernel (graph now cached, a subsequent
+  // launch pays only launch cost), false when ineligible (non-graph
+  // kernel, capture window, unsupported backend) and the caller should
+  // fall back to regular streaming semantics. Default: unsupported.
+  virtual bool materialize_graph(const CompiledKernelData &compiled_kernel_data, LaunchContextBuilder &ctx) {
+    return false;
+  }
+
   virtual std::size_t get_graph_cache_size() const {
     return 0;
   }

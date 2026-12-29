@@ -159,6 +159,15 @@ class QD_DLL_EXPORT Program {
                                const Kernel &kernel_def);
 
   void launch_kernel(const CompiledKernelData &compiled_kernel_data, LaunchContextBuilder &ctx);
+
+  // P1-5 explicit graph materializer (amd_support 调研档 §11.6): build +
+  // instantiate the cached graph WITHOUT launching. True = graph path usable
+  // and built; false = ineligible (non-graph kernel / capture window /
+  // backend without graph support). Loud throw on backend-refusal (e.g.
+  // amdgpu headless compile-only).
+  bool materialize_graph(const CompiledKernelData &compiled_kernel_data, LaunchContextBuilder &ctx) {
+    return program_impl_->get_kernel_launcher().materialize_graph(compiled_kernel_data, ctx);
+  }
   // [R5c] Batch-replay fast path: same dispatch as launch_kernel but skips the
   // per-launch diagnose snapshot and adstack overflow poll. The overflow poll runs
   // ONCE per batch (caller); the diagnose snapshot reflects the FIRST launch of the

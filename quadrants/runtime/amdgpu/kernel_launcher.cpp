@@ -440,6 +440,30 @@ bool KernelLauncher::on_amdgpu_device(void *ptr) {
   return ::quadrants::lang::amdgpu::on_amdgpu_device(ptr);
 }
 
+// P1-5 explicit graph materializer (amd_support 调研档 §11.6): build +
+// instantiate the cached HIP graph WITHOUT launching. Same headless gate as
+// the launch path — graph build touches the HIP driver, which does not
+// exist on a compile-only machine.
+bool KernelLauncher::materialize_graph(const CompiledKernelData &compiled_kernel_data, LaunchContextBuilder &ctx) {
+  if (amdgpu_headless_compile()) {
+    throw QuadrantsRuntimeError(
+        "amdgpu headless compile-only Program: graph materialization refused "
+        "(QD_AMDGPU_MCPU set — no HIP runtime/driver on this machine)");
+  }
+  const auto &amdgpu_ckd = dynamic_cast<const LLVM::CompiledKernelData &>(compiled_kernel_data);
+  if (!ctx.use_graph) {
+    return false;
+  }
+  auto handle = register_llvm_kernel(amdgpu_ckd);
+  auto &lctx = contexts_[handle.get_launch_id()];
+  const bool ok = graph_manager_.ensure_built(handle.get_launch_id(), ctx, lctx.jit_module, *lctx.parameters,
+                                              lctx.offloaded_tasks, get_runtime_executor());
+  if (!ok) {
+    graph_manager_.mark_not_used();
+  }
+  return ok;
+}
+
 void KernelLauncher::launch_llvm_kernel(Handle handle, LaunchContextBuilder &ctx) {
   // Headless compile-only Program (amd_support P0-2): QD_AMDGPU_MCPU set
   // means no HIP runtime/driver on this machine — the registered JIT module
