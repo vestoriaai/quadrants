@@ -52,9 +52,12 @@ static void kernel_printf_via_pybuf(const char *fmt, ...) {
 #include "quadrants/platform/amdgpu/detect_amdgpu.h"
 #include "quadrants/rhi/amdgpu/amdgpu_driver.h"
 #include "quadrants/rhi/amdgpu/amdgpu_device.h"
+// mcpu.h 必须无守卫包含: 其在非 amdgpu 构建下提供 inline 回退(resolve 返回空 /
+// headless 恒 false), 供下方无条件调用点编链; 否则 mac(强制 QD_WITH_AMDGPU=OFF)
+// 断在编译(声明缺失)。
+#include "quadrants/rhi/amdgpu/amdgpu_mcpu.h"
 #if defined(QD_WITH_AMDGPU)
 #include "quadrants/rhi/amdgpu/amdgpu_context.h"
-#include "quadrants/rhi/amdgpu/amdgpu_mcpu.h"
 // A53 kernel_printf_via_pybuf: the unconditional definition above serves all
 // archs. A second copy inside this AMDGPU block previously made every
 // amdgpu-enabled build fail with a redefinition error (amdgpu-only builds
