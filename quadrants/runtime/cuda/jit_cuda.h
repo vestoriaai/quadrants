@@ -87,7 +87,9 @@ class JITSessionCUDA : public JITSession {
   // W43B P0-1 (cubin fast path): given the PTX-cache key and the PTX text,
   // return the final SASS image for `cuModuleLoadDataEx`, bypassing the
   // in-driver JIT (ptxas). Order: (1) disk cubin cache hit; (2) invoke a
-  // bundled ptxas (QD_PTXAS / well-known locations) to precompile and cache;
+  // bundled ptxas (QD_PTXAS / well-known locations) to precompile and cache,
+  // dispatched through the W44 R5 subprocess pool (QD_PTXAS_JOBS, see
+  // ptxas_pool.h — =1 keeps the legacy inline serial call);
   // (3) empty string => caller falls back to the legacy PTX driver-JIT path.
   // Cache key = PTX cache key (sm + fast_math + fp_contract + IR text) plus
   // the register-cap axis, since a CU_JIT_MAX_REGISTERS equivalent

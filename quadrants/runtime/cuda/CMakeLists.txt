@@ -8,6 +8,7 @@ target_sources(cuda_runtime
     cuda_utils.cpp
     jit_cuda.cpp
     kernel_launcher.cpp
+    ptxas_pool.cpp
     ptx_cache.cpp
   )
 
