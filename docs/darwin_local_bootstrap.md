@@ -121,6 +121,20 @@ ln -sf ~/.cache/qd-build-cache/llvm-22.1.0-*/bin/clang++ /opt/homebrew/Cellar/ll
 每次从 gitee pull / 新 wheel 后应跑标准集;metal AD 通道的回归(游走全零)就
 是由它接住的。
 
+可选机械拦截(push 钩子,自行决定是否启用):写入 `.git/hooks/pre-push`
+并 `chmod +x`,push 前自动跑标准集,失败即阻断——把"本机门禁"从纪律变成机制:
+
+```bash
+#!/bin/zsh
+cd /Users/mini0/Code/quadrants || exit 1
+PY=.venv/bin/python; T=tests/python
+$PY -m pytest $T/test_return.py $T/test_matrix_return.py $T/test_capture_if.py \
+  $T/test_custom_vjp.py $T/test_graph_contract.py $T/test_tape_residual.py \
+  -q --no-header >/tmp/qd_pushgate.log 2>&1 || {
+  echo "本机门禁未过(见 /tmp/qd_pushgate.log), push 已阻断"; exit 1; }
+echo "本机门禁通过"
+```
+
 ## 5. metal AD 顺序化双闸(31e54de40)与回放放大器
 
 根因两层,均已实证:
