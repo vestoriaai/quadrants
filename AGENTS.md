@@ -73,3 +73,35 @@ One source file must stay within a hard cap of 800 lines.
 - New files must not exceed the cap. Legacy over-cap files are split mechanically in the campaign window that touches them — no bulk retroactive splitting.
 - Mechanical split discipline: move whole top-level blocks byte-for-byte plus import wiring only (zero function-body edits, zero renames, zero signature changes, zero logic reordering). The facade file stays a pure re-export with getattr/setattr delegation; consumers must not break — residual monkeypatch surfaces stay live through cross-module dynamic delegation (a facade setattr forwards to the owning module and all consumers observe the rebinding). Document any exception (e.g. stack-probe filename contracts) in the campaign ledger.
 - Precedent: mujoqo A91⑤ `ad_ift` split (facade + 16 modules, mujoqo ledger §180); the same rule is recorded in mujoqo AGENTS.md.
+
+## Backend-gated symbols must compile on every shipped platform (2026-12-30, mandatory)
+
+The cloud verification builds run with every backend enabled (`QD_WITH_CUDA=ON`,
+`QD_WITH_AMDGPU=ON`); macOS and Windows wheel builds force these OFF at CMake
+level. Any backend-only symbol called from an **always-built TU** (`runtime/llvm/*`,
+`program/*`, `python/*`, `rhi/common/*`, `platform/*`, …) therefore breaks the
+mac build even though the cloud build is green. This has happened three times
+(CUDA-context guards ×5, amdgpu headless ×2 surfaces); treat it as a review
+blocker.
+
+Rules for agents writing backend-campaign code:
+
+- Never call a backend-only function from an always-built TU without one of the
+  two sanctioned patterns:
+  1. **Call-site guard**: wrap the call (and any symbol-adjacent code) in
+     `#if defined(QD_WITH_CUDA)` / `#if defined(QD_WITH_AMDGPU)` with a
+     behavior-preserving `#else` branch. Precedent: `program.cpp` CUDAContext
+     guards.
+  2. **Header-level fallback** (preferred when call sites are many): the
+     backend header declares extern functions under the macro and provides
+     `inline` fallbacks otherwise (headless → `false`, resolver → empty).
+     Precedents: `rhi/amdgpu/amdgpu_mcpu.h`, `platform/amdgpu/detect_amdgpu.cpp`
+     (`#else return false`). Such headers must stay dependency-clean (no HIP/CUDA
+     SDK includes outside the guarded branch).
+- Landing a backend campaign: either run the local non-cloud gate on at least
+  one forced-OFF platform (macOS: `docs/darwin_local_bootstrap.md` §4, ~9s after
+  a warm build), or mark the landing explicitly "mac unverified" in the commit
+  message so the next mac session runs it before building on top.
+- If you are working on a mac machine, run the §4 gate after every `git pull`
+  and before any squash-to-main; a wandering-gradient failure counts as a real
+  failure (see §7 triage note), not flakiness to retry away.
