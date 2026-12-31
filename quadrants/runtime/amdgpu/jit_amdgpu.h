@@ -121,7 +121,11 @@ class JITSessionAMDGPU : public JITSession {
   }
 
   // Compile an LLVM IR module to HSACO bytes and load them; cache requests reuse of compiled bytes.
-  JITModule *add_module(std::unique_ptr<llvm::Module> M, int max_reg, bool cache = false) override;
+  // amd_support P0-2: signature follows the JITSession base (kernel_key param
+  // added upstream for the CUDA session alias); the amdgpu override had not
+  // been updated and made amdgpu-enabled builds fail with 'does not override'.
+  JITModule *add_module(std::unique_ptr<llvm::Module> M, int max_reg, bool cache = false,
+                        const std::string &kernel_key = "") override;
 
   llvm::DataLayout get_data_layout() override {
     return data_layout;

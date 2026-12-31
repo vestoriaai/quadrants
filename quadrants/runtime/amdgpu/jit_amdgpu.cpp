@@ -1,6 +1,7 @@
 #include "quadrants/runtime/amdgpu/jit_amdgpu.h"
 #include "quadrants/runtime/llvm/amdgpu_libdevice_files.h"
 #include "quadrants/runtime/amdgpu/runtime_hsaco_cache_key.h"
+#include "quadrants/rhi/amdgpu/amdgpu_mcpu.h"
 #include "quadrants/util/environ_config.h"
 
 #include "quadrants/runtime/llvm/llvm_context.h"
@@ -11,24 +12,59 @@
 
 #include <fstream>
 #include <cstdlib>
+#include <cctype>
+#include <functional>
+#include <mutex>
 
 namespace quadrants {
 namespace lang {
 #if defined(QD_WITH_AMDGPU)
 namespace {
 constexpr const char *kAmdgpuFeatures = "+wavefrontsize64,-wavefrontsize32";
+
+// Headless cross-compile (amd_support P0-2): persist the produced hsaco so
+// compile gates / resource accounting can consume it without a device.
+// Filename = kernel_key (sanitized) with a content-hash fallback when the
+// key is empty.
+void dump_hsaco_headless(const std::string &kernel_key, const std::string &hsaco) {
+  if (!amdgpu_headless_compile()) {
+    return;
+  }
+  const char *dump_dir = std::getenv("QD_AMDGPU_DUMP_DIR");
+  if (dump_dir == nullptr || dump_dir[0] == '\0') {
+    return;
+  }
+  std::string name = kernel_key;
+  bool name_ok = false;
+  for (char &c : name) {
+    if (!std::isalnum(static_cast<unsigned char>(c)) && c != '_' && c != '-') {
+      c = '_';
+    } else if (c != '_') {
+      name_ok = true;
+    }
+  }
+  if (!name_ok || name.empty()) {
+    name = fmt::format("module_{:016x}", std::hash<std::string>{}(hsaco));
+  }
+  std::string path = std::string(dump_dir) + "/" + name + ".hsaco";
+  std::ofstream out(path, std::ios::binary | std::ios::trunc);
+  out << hsaco;
+  QD_INFO("Headless hsaco dumped: {} ({} bytes)", path, hsaco.size());
+}
 }  // namespace
 
 JITModule *JITSessionAMDGPU::add_module(std::unique_ptr<llvm::Module> M, int max_reg, bool cache,
-                                        const std::string & /*kernel_key*/) {
+                                        const std::string &kernel_key) {
   if (!cache || !config_.offline_cache || config_.print_kernel_llvm_ir || config_.print_kernel_llvm_ir_optimized ||
       config_.print_kernel_amdgcn || get_environ_config("QD_DUMP_IR") != 0) {
     QD_TRACE("AMDGPU runtime HSACO cache bypass");
-    return load_hsaco_bytes(compile_module_to_hsaco(M));
+    std::string hsaco = compile_module_to_hsaco(M);
+    dump_hsaco_headless(kernel_key, hsaco);
+    return load_hsaco_bytes(hsaco);
   }
 
   RuntimeHsacoKey key =
-      make_runtime_hsaco_key(*M, AMDGPUContext::get_instance().get_mcpu(), kAmdgpuFeatures, config_.fast_math);
+      make_runtime_hsaco_key(*M, resolve_amdgpu_mcpu(), kAmdgpuFeatures, config_.fast_math);
   static RuntimeHsacoCache hsaco_cache;
   bool hit;
   std::string hsaco = hsaco_cache.get_or_compile(key, [&] { return compile_module_to_hsaco(M); }, hit);
@@ -38,6 +74,16 @@ JITModule *JITSessionAMDGPU::add_module(std::unique_ptr<llvm::Module> M, int max
 
 JITModule *JITSessionAMDGPU::load_hsaco_bytes(const std::string &hsaco) {
   QD_TRACE("hsaco size: {:.2f}KB", hsaco.size() / 1024.0);
+
+  // Headless cross-compile (amd_support P0-2): there is no device to load
+  // onto — return a null module handle. Compile-only callers (kernel
+  // compilation gates / resource accounting) consume the hsaco from the
+  // QD_AMDGPU_DUMP_DIR dump in add_module; any launch on a null module is a
+  // programming error and dies on first use.
+  if (amdgpu_headless_compile()) {
+    modules.push_back(std::make_unique<JITModuleAMDGPU>(nullptr));
+    return modules.back().get();
+  }
 
   void *amdgpu_module;
   double t = Time::get_time();
@@ -97,7 +143,7 @@ std::string JITSessionAMDGPU::compile_module_to_hsaco(std::unique_ptr<llvm::Modu
   // kernel wrappers each take a different code path. Required so the same wave64 runtime works on RDNA (gfx10+) hosts
   // in addition to CDNA.
   std::unique_ptr<llvm::TargetMachine> machine(
-      target->createTargetMachine(triple_str, AMDGPUContext::get_instance().get_mcpu(), kAmdgpuFeatures, options,
+      target->createTargetMachine(triple_str, resolve_amdgpu_mcpu(), kAmdgpuFeatures, options,
                                   llvm::Reloc::PIC_, llvm::CodeModel::Small, llvm::CodeGenOptLevel::Aggressive));
 
   llvm_module->setDataLayout(machine->createDataLayout());
@@ -122,7 +168,7 @@ std::string JITSessionAMDGPU::compile_module_to_hsaco(std::unique_ptr<llvm::Modu
     llvm::SmallString<0> gcnstr;
     llvm::raw_svector_ostream llvm_stream_gcn(gcnstr);
     std::unique_ptr<llvm::TargetMachine> machine_gen_gcn(
-        target->createTargetMachine(triple_str, AMDGPUContext::get_instance().get_mcpu(), kAmdgpuFeatures, options,
+        target->createTargetMachine(triple_str, resolve_amdgpu_mcpu(), kAmdgpuFeatures, options,
                                     llvm::Reloc::PIC_, llvm::CodeModel::Small, llvm::CodeGenOptLevel::Aggressive));
 
     // Replace PassManagerBuilder with PassBuilder API
@@ -201,7 +247,18 @@ std::string JITSessionAMDGPU::compile_module_to_hsaco(std::unique_ptr<llvm::Modu
   std::ofstream(obj_path) << obj_str;
 
   QD_TRACE("Loading module...");
-  [[maybe_unused]] auto _ = AMDGPUContext::get_instance().get_lock_guard();
+  // Headless cross-compile (amd_support P0-2): serialize on a process-local
+  // mutex instead of the device-attached singleton's lock — constructing
+  // AMDGPUContext requires a visible HIP device and the hsaco link step is
+  // host-side only.
+  static std::mutex headless_link_mutex;
+  std::unique_lock<std::mutex> headless_link_lock;
+  std::unique_lock<std::mutex> device_link_lock;
+  if (amdgpu_headless_compile()) {
+    headless_link_lock = std::unique_lock<std::mutex>(headless_link_mutex);
+  } else {
+    device_link_lock = AMDGPUContext::get_instance().get_lock_guard();
+  }
 
   // Try to find ld.lld from ROCm installation, fallback to system PATH
   std::string lld_executable = "ld.lld";

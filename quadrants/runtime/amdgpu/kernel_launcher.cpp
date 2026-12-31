@@ -3,7 +3,9 @@
 #include <map>
 
 #include "quadrants/runtime/amdgpu/kernel_launcher.h"
+#include "quadrants/common/exceptions.h"
 #include "quadrants/rhi/amdgpu/amdgpu_context.h"
+#include "quadrants/rhi/amdgpu/amdgpu_mcpu.h"
 #include "quadrants/rhi/amdgpu/amdgpu_stream_pin.h"
 #include "quadrants/program/adstack_size_expr_eval.h"
 #include "quadrants/program/graph_do_while_driver.h"
@@ -438,7 +440,42 @@ bool KernelLauncher::on_amdgpu_device(void *ptr) {
   return ::quadrants::lang::amdgpu::on_amdgpu_device(ptr);
 }
 
+// P1-5 explicit graph materializer (amd_support 调研档 §11.6): build +
+// instantiate the cached HIP graph WITHOUT launching. Same headless gate as
+// the launch path — graph build touches the HIP driver, which does not
+// exist on a compile-only machine.
+bool KernelLauncher::materialize_graph(const CompiledKernelData &compiled_kernel_data, LaunchContextBuilder &ctx) {
+  if (amdgpu_headless_compile()) {
+    throw QuadrantsRuntimeError(
+        "amdgpu headless compile-only Program: graph materialization refused "
+        "(QD_AMDGPU_MCPU set — no HIP runtime/driver on this machine)");
+  }
+  const auto &amdgpu_ckd = dynamic_cast<const LLVM::CompiledKernelData &>(compiled_kernel_data);
+  if (!ctx.use_graph) {
+    return false;
+  }
+  auto handle = register_llvm_kernel(amdgpu_ckd);
+  auto &lctx = contexts_[handle.get_launch_id()];
+  const bool ok = graph_manager_.ensure_built(handle.get_launch_id(), ctx, lctx.jit_module, *lctx.parameters,
+                                              lctx.offloaded_tasks, get_runtime_executor());
+  if (!ok) {
+    graph_manager_.mark_not_used();
+  }
+  return ok;
+}
+
 void KernelLauncher::launch_llvm_kernel(Handle handle, LaunchContextBuilder &ctx) {
+  // Headless compile-only Program (amd_support P0-2): QD_AMDGPU_MCPU set
+  // means no HIP runtime/driver on this machine — the registered JIT module
+  // is a null placeholder and the driver function table is unloaded, so
+  // reaching AMDGPUContext::make_current() below would call a null symbol
+  // (SIGSEGV). Compile-gate semantics demand a loud refusal here instead.
+  if (amdgpu_headless_compile()) {
+    throw QuadrantsRuntimeError(
+        "amdgpu headless compile-only Program: kernel launch refused "
+        "(QD_AMDGPU_MCPU set — kernels cross-compile to hsaco, but there is "
+        "no HIP runtime/driver on this machine to execute them)");
+  }
   QD_ASSERT(handle.get_launch_id() < contexts_.size());
 
   // HIP graph fast path. Used when the kernel was declared `@qd.kernel(graph=True)` AND there is no `graph_do_while`

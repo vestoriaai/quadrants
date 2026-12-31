@@ -21,6 +21,11 @@
 - occupancy 面: ``multiprocessor_count`` / ``max_threads_per_sm`` /
   ``max_threads_per_block`` + ``max_active_blocks_per_sm()`` 保守占用推导
   (线程/smem 预算级, 不含寄存器压力; per-kernel cuOccupancy 留后续)。
+- machine-model 面 (amd_support 战役, 调研档 §11.2 descriptor 层):
+  ``vgpr_limit`` / ``has_matrix_core`` / ``fp64_fp32_rate`` 编译期代价模型
+  需要的机器参数 + 派生谓词 ``wide_wave`` / ``dense_fp64`` / ``matrix_core``
+  (命名谓词供上层分支消费, 替代 ``arch ==`` 散判; 用户面 ``qd.cfg.arch``
+  枚举不动, descriptor 由引擎从 arch 单源派生)。
 
 编译零接触不变量(§120 DoD③ 同源): 本 API 只读运行期设备/配置状态, 不进
 任何编译缓存键, 不改变 trace 行为; 默认路径 PTX/缓存键逐字节不变。
@@ -37,6 +42,17 @@ from quadrants.types.primitive_types import f64
 
 def _arch_is_cpu(arch) -> bool:
     return arch == _qd_core.arm64 or arch == _qd_core.x64
+
+
+def _cuda_fp64_fp32_rate(cc: int) -> float:
+    """NV fp64:fp32 向量吞吐比保守档位表 (§11.2 machine-model)。
+
+    数据中心 cc 显式集合 (V100/A100/H100/B100 = 7.0/8.0/9.0/10.0) 取 1:2;
+    其余 (消费级: Turing 7.5 / Ampere 8.6 / Ada 8.9 / 消费 Blackwell 12.0)
+    取 1:32 保守上界。per-device probe 细分挂账 P2 (amd_support 调研档)。
+    纯函数: 无设备可单测 (档位映射与 runtime 查询解耦)。
+    """
+    return 0.5 if cc in (70, 80, 90, 100) else 0.03125
 
 
 @dataclasses.dataclass(frozen=True)
@@ -75,6 +91,25 @@ class DeviceCapabilities:
     multiprocessor_count: Optional[int] = None
     max_threads_per_sm: Optional[int] = None
     max_threads_per_block: Optional[int] = None
+    # Machine-model fields (amd_support 战役, §11.2): 编译期/代价模型需要的
+    # 机器参数, 与能力面(有无)正交。静态表口径(与 metal 32KB smem 同级保守),
+    # gfx/设备级细分 probe 是 P2 实机门工作。不进编译缓存键(§120 不变量)。
+    # ``vgpr_limit``: per-lane 寄存器预算(occupancy 数学用) — NV sm_70+
+    # 统一寄存器堆 255, AMD gfx9x 256 VGPR/lane。
+    vgpr_limit: Optional[int] = None
+    # ``has_matrix_core``: MFMA/WMMA/mma 级矩阵指令存在性(amdgpu CDNA MFMA
+    # + RDNA WMMA 同真; 形状/精度差异是 codegen pattern 层问题, 不在本表)。
+    has_matrix_core: Optional[bool] = None
+    # ``fp64_fp32_rate``: 向量管 FP64:FP32 吞吐比保守档位表 — NV 数据中心
+    # (7.0/8.0/9.0/10.0) 1:2=0.5, 其余(NV 消费级) 1:32=0.03125; CDNA 向量
+    # 1:2=0.5(RDNA 系远低于此, 本表取 CDNA 口径宁高勿低, gfx 细分挂账 P2)。
+    fp64_fp32_rate: Optional[float] = None
+    # ``deterministic_atomic_claim_order``: 并行 atomic 认领序是否
+    # run-to-run 确定(M13b flex 接触行规范化的标的事实, amd_support P0-3)。
+    # cuda/amdgpu = False(并行 atomic 认领序浮动 → 需规范化), cpu = True
+    # (池升序抓取 = conid 序, 原 kernel 即确定), metal = None(未暴露,
+    # 调用方保守退 False)。None = 事实不存在, 由调用方策略定退档。
+    deterministic_atomic_claim_order: Optional[bool] = None
 
     def max_active_blocks_per_sm(self, block_dim: int, smem_per_block: int = 0) -> Optional[int]:
         """Conservative device-level occupancy bound (blocks per SM).
@@ -92,6 +127,30 @@ class DeviceCapabilities:
         if smem_per_block > 0 and self.shared_memory_bytes > 0:
             limit = min(limit, self.shared_memory_bytes // smem_per_block)
         return limit
+
+    @property
+    def wide_wave(self) -> bool:
+        """Subgroup 宽到能做 lane-per-element wave 布局(wave64 级)。
+
+        lane-coop 小矩阵/归约布局的前提问题(如 nv <= subgroup_size 的一
+        wavefront 一 world Cholesky)。CPU virtual(1)/NV warp32/Apple
+        simdgroup32 → False; CDNA wave64 → True。
+        """
+        return self.subgroup_size is not None and self.subgroup_size >= 64
+
+    @property
+    def dense_fp64(self) -> bool:
+        """f64 有数据中心级向量吞吐(可作默认工作精度档)。
+
+        ``supports_f64`` 为有/无事实, 本谓词为"有且不慢"的策略问题 —
+        GJK/CCD 重心 f64 默认档在这类设备上零代价(消费级 NV 上则应退档)。
+        """
+        return bool(self.supports_f64) and (self.fp64_fp32_rate or 0.0) >= 0.25
+
+    @property
+    def matrix_core(self) -> bool:
+        """存在 MFMA/WMMA/mma 级矩阵指令(tile matmul 类 pattern 的资格面)。"""
+        return self.has_matrix_core is True
 
 
 def capabilities_for_arch(arch) -> DeviceCapabilities:
@@ -130,6 +189,12 @@ def capabilities_for_arch(arch) -> DeviceCapabilities:
             multiprocessor_count=int(_qd_core.query_int64("cuda_multiprocessor_count")),
             max_threads_per_sm=int(_qd_core.query_int64("cuda_max_threads_per_multiprocessor")),
             max_threads_per_block=int(_qd_core.query_int64("cuda_max_threads_per_block")),
+            # machine-model (§11.2): sm_70+ 统一寄存器堆; mma 自 Ampere;
+            # fp64 档位映射单点 = _cuda_fp64_fp32_rate (纯函数可单测)。
+            vgpr_limit=255,
+            has_matrix_core=cc >= 80,
+            fp64_fp32_rate=_cuda_fp64_fp32_rate(cc),
+            deterministic_atomic_claim_order=False,
         )
     if arch == _qd_core.metal:
         return DeviceCapabilities(
@@ -167,6 +232,8 @@ def capabilities_for_arch(arch) -> DeviceCapabilities:
             host_bridge_required=False,
             # CPU virtual blocks accept block_dim in [1, 1024] (simt/block.py).
             max_threads_per_block=1024,
+            # serial execution: pool ascending claim = deterministic (M13b).
+            deterministic_atomic_claim_order=True,
         )
     if arch == _qd_core.amdgpu:
         return DeviceCapabilities(
@@ -186,6 +253,15 @@ def capabilities_for_arch(arch) -> DeviceCapabilities:
             # P2 契约对齐前按 §4 表形态真值登记, 真机门挂账.
             supports_graph_buffer_pin=True,
             max_threads_per_block=1024,
+            # machine-model (§11.2): gfx9x 256 VGPR/lane; CDNA MFMA + RDNA
+            # WMMA 同真(形状差异属 codegen pattern 层); fp64 取 CDNA 向量
+            # 1:2 口径(RDNA 系远低于此, 宁高勿低 + gfx probe 细分挂账 P2)。
+            vgpr_limit=256,
+            has_matrix_core=True,
+            fp64_fp32_rate=0.5,
+            # parallel atomic claim order floats run-to-run (cuda 臂同事实,
+            # M13b 规范化标的); P2 真机复核。
+            deterministic_atomic_claim_order=False,
         )
     if arch == _qd_core.vulkan:
         return DeviceCapabilities(

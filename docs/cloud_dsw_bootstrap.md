@@ -27,15 +27,17 @@
 | Python | Miniconda `py312_26.10.0-0`（python 3.12.16） | tuna `/anaconda/miniconda/` |
 | LLVM | conda-forge `llvmdev-22.1.0-h3b15d91_0` + `libllvm22-22.1.0-hf7376ad_0` + `llvm-tools-22.1.0-hb700be7_0` | tuna `/anaconda/cloud/conda-forge/linux-64/` |
 | glslang | `glslang-16.7.0-h980caa0_1`（同前缀放 `spirv-tools-2026.5-h7148c6a_0`） | 同上 |
-| SPIRV 文法/枚举头 | **SPIRV-Headers `main` 版**（ghproxy.net raw） | github raw |
+| lld 22（`ld.lld`，amdgpu headless 链接步，COV6 对象需同代 lld） | `lld-22` / `liblld-22` / `libllvm22` deb 三件套（2026-12-30 起固化：NAS 缓存 `qd-build-cache/lld-22-local/` 前缀 + `qd-build-cache/deps/lld-22-debs/` 原始 deb） | apt.llvm.org jammy pool（直连可达；tuna conda-forge 无 lld 包） |
+| SPIRV 文法/枚举头 | **SPIRV-Headers 钉死版** `ce4f29cd`（2026-12-30 锁死，与 vendored SPIRV-Tools 快照对齐验证：4 个 main 文法文件与全绿基线逐字节 diff 相等；bootstrap 脚本 `SPIRV_HEADERS_REF` 常量单源） | github raw（ghproxy.net，commit 不可变引用非 `main`） |
 | 系统 | zsh（门禁 runner）、clang-14（CLANG_EXECUTABLE / runtime 位码编译器）、gdb、zstd | apt（`/etc/apt/sources.list` → `https://mirrors.huaweicloud.com/ubuntu/`） |
 | pip | `--group dev --group test`（pip ≥25.1） | tuna pypi |
 | torch（门禁借用） | pypi `torch`（cuda-bundled，`--no-deps` 后补依赖）或任一可用 CPU wheel | tuna pypi |
 
 版本对齐原则：
 - SPIRV 一族（文法 json / 枚举头 / SPIRV-Tools 期望）**必须同源对齐**——统一取
-  SPIRV-Headers main；conda `spirv-headers-1.4.350.1` 的 core.grammar 与
-  spir-v.xml 落后于 vendored SPIRV-Tools 快照，不可用。
+  SPIRV-Headers 钉死版 `ce4f29cd`（2026-12-30 锁死，见 §2 源表；升级 vendored
+  快照时 `git ls-remote` 重钉）；conda `spirv-headers-1.4.350.1` 的
+  core.grammar 与 spir-v.xml 落后于 vendored SPIRV-Tools 快照，不可用。
 - LLVM 二进制族（llvmdev/libllvm22/llvm-tools）必须同一 conda build 组合。
 - apt clang 只承担 `CLANG_EXECUTABLE`（runtime `-emit-llvm` 位码，实测可用）与
   主编译器；不要混 conda clang（其资源目录绑定 conda sysroot）。
@@ -45,12 +47,16 @@
 ```bash
 bash /mnt/workspace/qd-cloud-cache/restore_cloud_env.sh            # 全流程含测试
 bash /mnt/workspace/qd-cloud-cache/restore_cloud_env.sh --no-test  # 只复原到冒烟
+bash /mnt/workspace/qd-cloud-cache/restore_cloud_env.sh --no-test --amd=on  # 加 AMDGPU 后端(amd 线)
 ```
 
 脚本按序执行：pip/apt 源与系统包 → 本地盘 venv+符号链接 → build 依赖组 →
 LLVM 缓存回填（NAS 快路径；无备份则 tuna 全量慢路径）→ 共享库改造与文法/头/
-libdevice 补齐（`bootstrap_cloud_deps.py --patch-only`，幂等）→ 验证 venv 装
-wheel → **冒烟（先于任何套件）** → 22 门 + test_return → 回写 NAS。
+libdevice 补齐（`bootstrap_cloud_deps.py --patch-only`，幂等）→ **4b amdgpu
+补充件**（lld-22-local 验证 / `external/amdgpu_libdevice_rocm70` 从
+`amdgpu.tar.bz2` 幂等解包）→ 验证 venv 装 wheel（**只认当前 HEAD tip 的
+wheel，旧 tip 清除重建**；torch 全量装，wheel 带自身依赖）→ **冒烟（先于
+任何套件）** → 门禁 + test_return → 回写 NAS。
 
 ## 4. 手动分步参考（正确路径直给）
 
@@ -90,8 +96,9 @@ ln -sfn /tmp/qd-build-tree build
 
 - `external/SPIRV-Headers/include/spirv/`：文法 json（unified1 17 个 + 根层若干）
   与 `spir-v.xml`、枚举头（spirv.h/hpp/hpp11 + 7 个 extinst .h）一律取
-  SPIRV-Headers main。产物：4 个 tracked 文件呈 M 状态 + 若干 untracked json，
-  这是本机构建的必需输入，**不要回退也不要提交**。
+  SPIRV-Headers 钉死版 `ce4f29cd`。2026-12-30 后产物：tracked 头已随
+  801b5f3 进库（无 M 状态），untracked json 为本机构建必需输入（NAS repo
+  树持久），**不要回退也不要提交**；bootstrap 按 `SPIRV_HEADERS_REF` 补齐。
 - `external/cuda_libdevice/slim_libdevice.10.bc`：拷
   `/usr/local/cuda/nvvm/libdevice/libdevice.10.bc`（本机 CUDA 12.1 自带）。
 - vulkan：`mkdir -p ~/.cache/qd-build-cache/vulkan-1.4.321.1/x86_64/{bin,lib,share/vulkan/explicit_layer.d}`
@@ -118,9 +125,31 @@ QD_GATE_TORCH_SP=$QSP QD_GATE_WARP_SP=$QSP zsh tests/robostudio/run_robostudio_g
 .venv-verify/bin/python -m pytest tests/python/test_return.py -q
 ```
 
-期望结果：`UNION GATE: 18/22 PASS, 4 SKIP(host-face), 0 FAIL`（7/8/9/11 为
-metal/SPIR-V face，本机无 metal 设备按 runner 头注语义 SKIP）；test_return
-26/26（46/51 为带 metal 参数化机器的数）。
+期望结果：`UNION GATE: 19/23 PASS, 4 SKIP(host-face), 0 FAIL`（7/8/9/11 为
+metal/SPIR-V face，本机无 metal 设备按 runner 头注语义 SKIP；门数以 runner
+头注为准，feat/amd-support 窗为 23 门）；test_return 26/26（46/51 为带
+metal 参数化机器的数）。
+
+### 4.5 amdgpu 线（feat/amd-support）补充件与门
+
+构建加 `-DQD_WITH_AMDGPU:BOOL=ON`（restore 脚本 `--amd=on`）；CMake 按位码
+清单生成 `amdgpu_libdevice_files.h`，**install 规则要求
+`external/amdgpu_libdevice_rocm70/` 在位**（`external/amdgpu.tar.bz2` 即其
+内容：ocml/ockl/oclc_* + 53 个 ISA 变体，共 71 文件；不进 git，缺失时解包，
+restore 脚本 4b 阶段已固化）。headless 编译门环境（每文件一进程）：
+
+```bash
+export ROCM_PATH=$HOME/.cache/qd-build-cache/lld-22-local           # <prefix>/llvm/bin/ld.lld
+export LD_LIBRARY_PATH=$HOME/.cache/qd-build-cache/lld-22-local/root/usr/lib/x86_64-linux-gnu
+export QD_AMDGPU_MCPU=gfx942                                         # 测试模块内 setdefault 亦可
+.venv-verify/bin/python -m pytest tests/python/test_amdgpu_headless_compile.py -q
+```
+
+2026-12-30 全绿基线（amdgpu-only wheel @ g32930a91a）：headless 门 4/4、
+capabilities 5P1S（cuda 臂 skip）、fem99_headless 2P、context_cache 跨后端
+基线 3P、runtime_cache 6S（真机臂）、global_as 1S（真机臂）、
+graph_materialize 1P3S（cuda 臂 skip）＋门禁 19/23+4S＋test_return 26/26。
+runtime 态 amdgpu 门（global_as/runtime_cache 等）真机验收挂 P2 云窗。
 
 ## 5. CUDA 判定与边界（本机 = 纯 CPU）
 
@@ -143,6 +172,8 @@ metal/SPIR-V face，本机无 metal 设备按 runner 头注语义 SKIP）；test
 | /tmp 下 venv、编译树、下载缓存 | repo（含未提交构建输入）、dist wheel、qd-build-cache 备份、脚本、文档 | `restore_cloud_env.sh` 一条命令 |
 | /etc/pip.conf、apt 源、zsh/clang/gdb | — | 同上（阶段 1） |
 | `/usr/local/lib/libLLVM.so.22.1` | NAS 缓存内含 | 同上（阶段 4） |
+| `~/.cache/qd-build-cache/lld-22-local`（lld-22 前缀） | NAS 缓存内含（2026-12-30 入库） | 同上（阶段 4 全量拷贝自带；4b 阶段验证可执行） |
+| `external/amdgpu_libdevice_rocm70/`（repo 树 untracked） | repo 树 + `external/amdgpu.tar.bz2` | 随 repo 留存；全新 clone 时阶段 4b 自动解包 |
 
 复原后若构建产物异常，先核对本表三个"丢失"项是否已复原（`readelf -d` 查
 NEEDED、`ldconfig -p | grep libLLVM`、`command -v clang`）。
@@ -153,8 +184,18 @@ NEEDED、`ldconfig -p | grep libLLVM`、`command -v clang`）。
 |---|---|
 | tuna（pypi / anaconda / conda-forge） | 全部 pip 与 conda 包 |
 | `mirrors.huaweicloud.com/ubuntu/` | apt（aliyun ubuntu pool 部分 403） |
-| ghproxy.net + raw.githubusercontent | SPIRV-Headers main 的文法/枚举头（小文件）；github 大文件不可行（单连 ~16KB/s，多连接稳态 ~122KB/s） |
+| `apt.llvm.org` jammy pool | lld-22 deb 三件套（2026-12-30 实测直连快，32MB libllvm22 一气呵成；原始 deb 已固化 NAS `deps/lld-22-debs/`） |
+| ghproxy.net + raw.githubusercontent | SPIRV-Headers 文法/枚举头（**钉死 `ce4f29cd`**，小文件）；github 大文件不可行（单连 ~16KB/s，多连接稳态 ~122KB/s） |
 | `pypi.tuna.tsinghua.edu.cn` | pip 默认（/etc/pip.conf 固化） |
 
 huaweicloud 镜像站的 `/llvm/`、`/miniconda/` 路径返回 SPA 假 200（HTML 壳），
 任何 HEAD 结论必须以 content-length 或下载后 `xz -t`/`file` 验真。
+
+ghproxy 拉 main 文法 json 实测单连 ~16KB/s 且频繁 SSL EOF（2026-12-30：
+635KB 的 spirv.core.grammar.json 两次截断）——用 `curl -C -` 断点续传循环 +
+每次 `python -m json.tool` 验证直到完整；`cdn.jsdelivr.net/gh/...` 可作镜像
+（实测 HTTP 200 报出正确 content-length，但当夜 SSL 连接也被重置）。
+apt.llvm.org 侧 curl 必须带 `--max-time`（裸连接会挂死无超时）。
+conda `spirv-headers-1.4.350.1` 基底 json 不可直接用：vendored SPIRV-Tools
+快照消费 AMDX/graph-debuginfo 新注册，spirv.core.grammar.json 与 spir-v.xml
+必须 main 版（bootstrap 脚本已固化为先删后拉强制覆盖）。

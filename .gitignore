@@ -105,3 +105,6 @@ env.sh
 wt-*/
 _backup_b731ee45b/
 MUJOCO_LOG.TXT
+# wheel 构建回写物 (pip wheel 生成的打包元数据, 非源码):
+python/quadrants/_lib/core/py.typed
+python/quadrants/_lib/core/quadrants_python.pyi

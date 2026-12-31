@@ -362,3 +362,67 @@ tape-residual(A91①)与 GraphExec(GraphBuilder)的缓冲生命周期耦合契�
   proxy(装轮 .so 533f7fe0 + 窗口触碰文件树版字节; tree python 全量
   ×装轮 .so 的不相容点在 kernel_impl.py — 触碰域之外, full-tree
   配对随重装轮窗收口)。
+
+- **amd_support 战役窗交割行(2026-12-29, feat/amd-support)**:
+  **DeviceCapabilities machine-model 层(P0-1 descriptor)✅** — 能力快照
+  增补机器参数三字段(全部 Optional/None=保守未知, frozen dataclass
+  纯增量, 既有消费面零破坏): `vgpr_limit`(NV sm_70+ 255 / gfx9x 256,
+  occupancy 数学用)、`has_matrix_core`(MFMA/WMMA/mma 级, cuda cc≥80 /
+  amdgpu 真)、`fp64_fp32_rate`(向量管 FP64:FP32 保守档位: NV 数据中心
+  cc 显式集合 7.0/8.0/9.0/10.0=0.5 其余消费级=0.03125, CDNA=0.5 —
+  映射单点 `_cuda_fp64_fp32_rate` 纯函数可无设备单测; gfx/设备级细分
+  probe 挂账 P2)。派生**命名谓词**三枚供上层分支消费(替代 `arch ==`
+  散判, 用户面 `qd.cfg.arch` 枚举不动): `wide_wave`(subgroup≥64,
+  lane-per-element wave 布局资格)、`dense_fp64`(f64 有且 ≥1:4, 数据
+  中心默认精度档资格)、`matrix_core`(tile matmul pattern 资格面)。
+  三层分工: arch=用户面选栈口径 / 谓词=分支策略面 / 裸字段=引擎内部
+  (由 arch 单源派生, 不进编译缓存键, §120 不变量延续)。本表已含
+  amdgpu 臂先例(LDS 64KB/wave64/hipGraphExec pin=1)。门:
+  `test_device_capabilities.py` 6 测试(纯表 5 无设备可跑 + cuda 臂 1
+  经 @test 装饰器)。上层(23 处 arch 分支)迁移在 mujoqo 侧
+  amd_support 分支跟进(P0-3)。
+  **Headless amdgpu 编译管线(P0-2 期)✅** — 无 HIP runtime/驱动/设备的
+  机器上交叉编译 DSL 内核到目标 gfx 的完整通路, 供编译门/资源账/CI 使用:
+  - `QD_AMDGPU_MCPU=<gfx>`(如 gfx942): mcpu 解析旁路 — codegen 面
+    (`jit_amdgpu` TargetMachine×2 + hsaco key、`llvm_context` shuffle 准备
+    与 libdevice 链接)改经 `resolve_amdgpu_mcpu()`(新 `rhi/amdgpu/amdgpu_mcpu.h/.cpp`
+    单源); 真机路径逐字节不变(单例值恒等)。
+  - headless 语义: `is_rocm_api_available` 返回真(arch 选择不降级)、
+    Program init 跳过设备探测/mempool/属性查询(保守默认 block_dim 1024)、
+    hsaco `load` 退化为 null module(析构已有 null 守卫; launch 走 null
+    module 首次即显式失败=编译门语义)。
+  - `QD_AMDGPU_DUMP_DIR=<dir>`: headless 下每用户内核 hsaco 以 kernel_key
+    落盘(资源账取数口; runtime 模块走 cache 路径不落)。
+  - 伴生环境: `QD_LIB_DIR=<dir 含 runtime_rocm70/>`(ROCm 设备位码, 仓内
+    `external/amdgpu_libdevice_rocm70/`)+ `ROCM_PATH=<prefix 含 llvm/bin/ld.lld>`
+    (hsaco 链接步, 无 ROCm 机器用本机 lld prefix)。
+  - 门: `test_amdgpu_headless_compile.py`(init 不降级 + trivial 内核
+    compile→gfx942 ELF 落盘 + launch 显式拒飞三测); 资源账工具 =
+    `scripts/amdgpu_resource_audit.py`(llvm-readobj notes 的 amdhsa
+    msgpack 字段解析 + spill/LDS 红牌)。
+
+**显式图物化器 + 图拓扑 dry-run golden(P1-5/P1-6 期)✅** — launch policy
+ladder 第二机制全链(2026-12-30, feat/amd-support @ 18f08a90a):
+- `GraphManager::ensure_built`(cuda/amdgpu 对称): try_launch 的建图半边
+  (资格闸+arg 摊铺+建节点+instantiate+入缓存)剥离为独立入口, 不发射;
+  try_launch = ensure_built + launch_cached_graph, 行为恒等。资格闸在
+  graph-manager 层补 use_graph 检查 — 显式物化可被任意 kernel 调用,
+  非图 kernel 不得被 graph 化。
+- launcher 面: `KernelLauncher::materialize_graph` 虚口(基类默认 False=
+  后端优雅不适用; cuda=register+ensure_built, 捕获窗内 False 同快车道
+  闸; amdgpu=headless 编译机与 launch 同闸响亮异常 — 建图触 HIP driver)。
+- python 面: `Kernel.materialize_graph(*args)`(launch_kernel 冷分支
+  `_graph_materialize_only`, 终站停物化回传资格布尔, launch 语义零触碰;
+  v1 口径=裸 positional, 不经 __call__ 的 fuse_args/Tensor 解包面) +
+  `QuadrantsCallable` 透传(`@qd.kernel` 包装面可达)。
+- 建图为纯 host 侧(节点构造+instantiate, 无 kernel 执行)→ "不发射件"
+  可数据面判定: 全零输入经物化仍全零; 物化后的图普通发射即用(首发射
+  不再隐付建图税)。
+- P1-6 golden: `test_graph_materialize.py` — 物化期 node 数 == 发射期
+  node 数(双/三 loop 两形状), 即拓扑=(offloaded_tasks, checkpoints) 的
+  纯函数, 与建图触发路径无关; cuda vs amdgpu 跨后端对账挂 P2 云验收窗
+  (同一测试文件, amdgpu 真机跑同断言)。
+- 本机实证: amdgpu-only wheel 下 headless 门 4/4(新增第 4 测=graph
+  materialize 响亮拒绝)+capabilities+materialize 资格闸全绿(10P/4S);
+  ninja 70/70 零失败。cuda 侧行为 3 测(零执行/幂等/golden)随 CUDA
+  wheel 构建后跑。

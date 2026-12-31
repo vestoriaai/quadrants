@@ -52,22 +52,16 @@ static void kernel_printf_via_pybuf(const char *fmt, ...) {
 #include "quadrants/platform/amdgpu/detect_amdgpu.h"
 #include "quadrants/rhi/amdgpu/amdgpu_driver.h"
 #include "quadrants/rhi/amdgpu/amdgpu_device.h"
+// mcpu.h 必须无守卫包含: 其在非 amdgpu 构建下提供 inline 回退(resolve 返回空 /
+// headless 恒 false), 供下方无条件调用点编链; 否则 mac(强制 QD_WITH_AMDGPU=OFF)
+// 断在编译(声明缺失)。
+#include "quadrants/rhi/amdgpu/amdgpu_mcpu.h"
 #if defined(QD_WITH_AMDGPU)
 #include "quadrants/rhi/amdgpu/amdgpu_context.h"
-
-// A53: see kernel_printf_via_pybuf above.
-static void kernel_printf_via_pybuf(const char *fmt, ...) {
-  va_list ap;
-  va_start(ap, fmt);
-  char stackbuf[4096];
-  int n = std::vsnprintf(stackbuf, sizeof(stackbuf), fmt, ap);
-  va_end(ap);
-  if (n <= 0)
-    return;
-  if (n >= (int)sizeof(stackbuf))
-    n = (int)sizeof(stackbuf) - 1;
-  quadrants::py_cout << std::string_view(stackbuf, (std::size_t)n);
-}
+// A53 kernel_printf_via_pybuf: the unconditional definition above serves all
+// archs. A second copy inside this AMDGPU block previously made every
+// amdgpu-enabled build fail with a redefinition error (amdgpu-only builds
+// never compiled this TU); removed in amd_support P0-2.
 #endif
 
 namespace quadrants::lang {
@@ -123,9 +117,16 @@ LlvmRuntimeExecutor::LlvmRuntimeExecutor(CompileConfig &config, KernelProfilerBa
     if (!is_rocm_api_available()) {
       QD_WARN("No AMDGPU ROCm API detected.");
       config.arch = host_arch();
-    } else if (!AMDGPUContext::get_instance().detected()) {
+    } else if (!lang::amdgpu_headless_compile() &&
+               !AMDGPUContext::get_instance().detected()) {
       QD_WARN("No AMDGPU device detected.");
       config.arch = host_arch();
+    } else if (lang::amdgpu_headless_compile()) {
+      // Headless cross-compile (amd_support P0-2): compile-only Program.
+      // No HIP runtime, no context, no memory pool — kernel compilation
+      // runs through the LLVM AMDGPU pipeline (QD_AMDGPU_MCPU target) and
+      // hsacos are dumped instead of loaded; any launch dies on first use.
+      use_device_memory_pool_ = false;
     } else {
       // AMDGPU runtime created successfully
       use_device_memory_pool_ = AMDGPUContext::get_instance().supports_mem_pool();
@@ -188,7 +189,16 @@ LlvmRuntimeExecutor::LlvmRuntimeExecutor(CompileConfig &config, KernelProfilerBa
   }
 #endif
 #if defined(QD_WITH_AMDGPU)
-  else if (config.arch == Arch::amdgpu) {
+  else if (config.arch == Arch::amdgpu && lang::amdgpu_headless_compile()) {
+    // Headless cross-compile (amd_support P0-2): device attribute queries
+    // need the HIP driver — use conservative compile-time defaults. Back the
+    // executor with a host CpuDevice (an LlvmDevice subclass): host-RAM
+    // allocations satisfy materialize_runtime without a HIP runtime; nothing
+    // consumes those buffers in compile-only mode.
+    config.max_block_dim = 1024;
+    config.saturating_grid_dim = 1024;
+    device_ = std::make_shared<cpu::CpuDevice>();
+  } else if (config.arch == Arch::amdgpu) {
     int num_workgroups{1};
     AMDGPUDriver::get_instance().device_get_attribute(&num_workgroups, HIP_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, 0);
     int query_max_block_dim{1024};
@@ -273,7 +283,11 @@ void LlvmRuntimeExecutor::synchronize() {
 #endif
   } else if (config_.arch == Arch::amdgpu) {
 #if defined(QD_WITH_AMDGPU)
-    AMDGPUDriver::get_instance().stream_synchronize(nullptr);
+    // Headless compile-only (amd_support P0-2): no device, no streams —
+    // nothing to synchronize; host-side stdout flush below still applies.
+    if (!lang::amdgpu_headless_compile()) {
+      AMDGPUDriver::get_instance().stream_synchronize(nullptr);
+    }
 #else
     QD_ERROR("No AMDGPU support");
 #endif
@@ -691,11 +705,13 @@ void LlvmRuntimeExecutor::finalize() {
     }
     allocated_runtime_memory_allocs_.clear();
 
-    // Reset device
-    llvm_device()->clear();
-
-    // Reset memory pool
-    DeviceMemoryPool::get_instance(config_.arch).reset();
+    // Reset device + memory pool (amd_support P0-2): GPU device lifecycle
+    // ops — skipped in headless compile-only mode (host CpuDevice has no
+    // device pool to trim, and clear()/pool construction need the driver).
+    if (!lang::amdgpu_headless_compile()) {
+      llvm_device()->clear();
+      DeviceMemoryPool::get_instance(config_.arch).reset();
+    }
 
     // Release unused memory from cuda memory pool
     synchronize();
@@ -712,7 +728,7 @@ void LlvmRuntimeExecutor::finalize() {
     }
 #endif
 #if defined(QD_WITH_AMDGPU)
-    if (config_.arch == Arch::amdgpu) {
+    if (config_.arch == Arch::amdgpu && !lang::amdgpu_headless_compile()) {
       AMDGPUContext::get_instance().trim_default_mem_pool();
     }
 #endif
@@ -777,6 +793,17 @@ void LlvmRuntimeExecutor::preallocate_runtime_memory() {
 }
 
 void LlvmRuntimeExecutor::materialize_runtime(KernelProfilerBase *profiler, uint64 **result_buffer_ptr) {
+  if (config_.arch == Arch::amdgpu && lang::amdgpu_headless_compile()) {
+    // Headless compile-only (amd_support P0-2): runtime object setup and
+    // `runtime_initialize` execute GPU kernels — impossible without a
+    // device. Kernel compilation never touches the runtime struct; hand
+    // back a host result-buffer slot so the caller contract holds and
+    // leave `llvm_runtime_` null (all its consumers are execution/snode
+    // paths, unreachable in compile-only use).
+    *result_buffer_ptr =
+        (uint64 *)HostMemoryPool::get_instance().allocate(sizeof(uint64) * quadrants_result_buffer_entries, 8);
+    return;
+  }
   // Starting random state for the program calculated using the random seed.
   // The seed is multiplied by 1048391 so that two programs with different seeds
   // will not have overlapping random states in any thread.

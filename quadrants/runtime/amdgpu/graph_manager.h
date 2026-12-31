@@ -138,6 +138,18 @@ class GraphManager {
                   const std::vector<OffloadedTask> &offloaded_tasks,
                   LlvmRuntimeExecutor *executor);
 
+  // Explicit materializer (amd_support P1-5): the build half of try_launch —
+  // eligibility, arg staging, node construction, instantiate, cache insert —
+  // WITHOUT launching. Same contract as the CUDA counterpart
+  // (`cuda::GraphManager::ensure_built`); `try_launch` is `ensure_built` +
+  // `launch_cached_graph`.
+  bool ensure_built(int launch_id,
+                    LaunchContextBuilder &ctx,
+                    JITModule *amdgpu_module,
+                    const std::vector<std::pair<int, Callable::Parameter>> &parameters,
+                    const std::vector<OffloadedTask> &offloaded_tasks,
+                    LlvmRuntimeExecutor *executor);
+
   // Reset the per-call flags. Called by the launcher when the graph path is skipped, so the test-facing accessors
   // below report the absence of a cache hit on the most recent launch.
   void mark_not_used() {

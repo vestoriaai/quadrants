@@ -613,6 +613,25 @@ void KernelLauncher::launch_offloaded_tasks_with_do_while(LaunchContextBuilder &
   run_graph_do_while((int)offloaded_tasks.size(), level_per_task, levels, launch_task, continue_level);
 }
 
+// P1-5 explicit graph materializer (amd_support 调研档 §11.6): build +
+// instantiate the cached graph WITHOUT launching. Same eligibility gate as
+// the launch path's graph fast lane (use_graph + outside any capture
+// window), then the GraphManager build half only.
+bool KernelLauncher::materialize_graph(const CompiledKernelData &compiled_kernel_data, LaunchContextBuilder &ctx) {
+  const auto &cuda_ckd = dynamic_cast<const LLVM::CompiledKernelData &>(compiled_kernel_data);
+  if (!ctx.use_graph || quadrants::lang::program_capture_depth() != 0) {
+    return false;
+  }
+  auto handle = register_llvm_kernel(cuda_ckd);
+  auto &lctx = contexts_[handle.get_launch_id()];
+  const bool ok = graph_manager_.ensure_built(handle.get_launch_id(), ctx, ctx.has_graph_do_while(), lctx.jit_module,
+                                              *lctx.parameters, lctx.offloaded_tasks, get_runtime_executor());
+  if (!ok) {
+    graph_manager_.mark_not_used();
+  }
+  return ok;
+}
+
 void KernelLauncher::launch_llvm_kernel(Handle handle, LaunchContextBuilder &ctx) {
   QD_ASSERT(handle.get_launch_id() < contexts_.size());
 

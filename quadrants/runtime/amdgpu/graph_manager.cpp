@@ -390,7 +390,26 @@ bool GraphManager::try_launch(int launch_id,
                               const std::vector<std::pair<int, Callable::Parameter>> &parameters,
                               const std::vector<OffloadedTask> &offloaded_tasks,
                               LlvmRuntimeExecutor *executor) {
-  if (offloaded_tasks.empty()) {
+  // P1-5 explicit materializer: build (or reuse) the cached graph, then
+  // launch — the post-launch bookkeeping path is unchanged from the
+  // pre-split behavior.
+  if (!ensure_built(launch_id, ctx, amdgpu_module, parameters, offloaded_tasks, executor)) {
+    return false;
+  }
+  auto it = cache_.find(launch_id);
+  return launch_cached_graph(it->second, ctx);
+}
+
+bool GraphManager::ensure_built(int launch_id,
+                                LaunchContextBuilder &ctx,
+                                JITModule *amdgpu_module,
+                                const std::vector<std::pair<int, Callable::Parameter>> &parameters,
+                                const std::vector<OffloadedTask> &offloaded_tasks,
+                                LlvmRuntimeExecutor *executor) {
+  // Defense at the graph-manager level (matches the CUDA counterpart): the
+  // streaming launcher only reaches try_launch with use_graph already set,
+  // but the explicit materializer can be called on any kernel.
+  if (!ctx.use_graph || offloaded_tasks.empty()) {
     return false;
   }
 
@@ -413,7 +432,7 @@ bool GraphManager::try_launch(int launch_id,
 
   auto it = cache_.find(launch_id);
   if (it != cache_.end()) {
-    return launch_cached_graph(it->second, ctx);
+    return true;
   }
 
   // Determine checkpoint shape up-front so the CachedGraph constructor can size the device-side resume_point /
@@ -547,10 +566,14 @@ bool GraphManager::try_launch(int launch_id,
            cached.num_checkpoints, launch_id);
 
   ++total_builds_;
-  auto [it_inserted, ok] = cache_.emplace(launch_id, std::move(cached));
-  // Funnel through `launch_cached_graph` so the post-launch bookkeeping (`used_on_last_call_`,
-  // `num_nodes_on_last_call_`, yield D2H) is identical for the initial build and every subsequent cache hit.
-  return launch_cached_graph(it_inserted->second, ctx);
+  cache_.emplace(launch_id, std::move(cached));
+  // P1-5 split: build-only semantics — no launch here. Topology bookkeeping
+  // at the BUILD (mirrors the CUDA counterpart; the getters document "most
+  // recent successful graph build / cached launch") so a materialize-only
+  // call is observable; the launch path overwrites the same fields with
+  // identical values.
+  num_nodes_on_last_call_ = total_nodes;
+  return true;
 }
 
 }  // namespace amdgpu

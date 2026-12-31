@@ -71,6 +71,7 @@ class KernelLauncher : public LLVM::KernelLauncher {
 
   void launch_llvm_kernel(Handle handle, LaunchContextBuilder &ctx) override;
   Handle register_llvm_kernel(const LLVM::CompiledKernelData &compiled) override;
+  bool materialize_graph(const CompiledKernelData &compiled_kernel_data, LaunchContextBuilder &ctx) override;
   std::size_t get_graph_cache_size() const override {
     return graph_manager_.cache_size();
   }

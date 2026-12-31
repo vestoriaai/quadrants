@@ -4,6 +4,7 @@
 #include "quadrants/runtime/llvm/amdgpu_libdevice_files.h"
 #include "quadrants/runtime/llvm/amdgpu_shuffle.h"
 #include "quadrants/runtime/llvm/runtime_module_utils.h"
+#include "quadrants/rhi/amdgpu/amdgpu_mcpu.h"
 #include <iterator>
 
 #include "llvm/Transforms/Utils/Cloning.h"
@@ -578,7 +579,7 @@ std::unique_ptr<llvm::Module> QuadrantsLLVMContext::module_from_file(const std::
         }
       }
       patch_runtime_intrinsic(*module, "amdgpu_clock_i64", llvm::Intrinsic::amdgcn_s_memtime);
-      prepare_amdgpu_shuffle(*module, AMDGPUContext::get_instance().get_mcpu());
+      prepare_amdgpu_shuffle(*module, resolve_amdgpu_mcpu());
       patch_runtime_intrinsic(*module, "amdgpu_mbcnt_lo", llvm::Intrinsic::amdgcn_mbcnt_lo);
       patch_runtime_intrinsic(*module, "amdgpu_mbcnt_hi", llvm::Intrinsic::amdgcn_mbcnt_hi);
       patch_runtime_intrinsic(*module, "amdgpu_ballot_w32", llvm::Intrinsic::amdgcn_ballot, true,
@@ -721,7 +722,7 @@ void QuadrantsLLVMContext::link_module_with_cuda_libdevice(std::unique_ptr<llvm:
 void QuadrantsLLVMContext::link_module_with_amdgpu_libdevice(std::unique_ptr<llvm::Module> &module) {
   QD_ASSERT(arch_ == Arch::amdgpu);
 #if defined(QD_WITH_AMDGPU)
-  auto mcpu = AMDGPUContext::get_instance().get_mcpu();
+  auto mcpu = resolve_amdgpu_mcpu();
   auto isa_version = mcpu.substr(3, 4);
 
   const std::string lib_dir = runtime_lib_dir() + amdgpu_libdevice_suffix + "/";

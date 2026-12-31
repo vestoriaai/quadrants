@@ -55,6 +55,7 @@ from quadrants.lang.expr import Expr
 from quadrants.lang.matrix import MatrixType
 from quadrants.lang.snode import SNode
 from quadrants.lang.util import (
+    cook_dtype,
     is_data_oriented,
     is_dataclass_instance,
     to_quadrants_type,
@@ -382,10 +383,17 @@ def _build_argument_specialization_signature(
                     f"array with element shape of {element_shape} is provided"
                 )
         elif annotation.dtype is not None:
-            # User specified scalar dtype
-            if annotation.dtype != dtype:
+            # User specified scalar dtype. Python builtin dtypes (float/int/
+            # bool) in the annotation must be cooked to their DataTypeCxx
+            # counterparts before comparing — check_matched (ndarray path)
+            # has always done this via util.cook_dtype; the external-array
+            # path skipped it, so `dtype=float` + numpy arg crashed with a
+            # masked AttributeError instead of matching (or a proper
+            # ValueError on genuine mismatch).
+            anno_dtype = cook_dtype(annotation.dtype)
+            if anno_dtype != dtype:
                 raise ValueError(
-                    f"Invalid value for argument {arg_name} - required array has dtype={annotation.dtype.to_string()}, "
+                    f"Invalid value for argument {arg_name} - required array has dtype={anno_dtype.to_string()}, "
                     f"array with dtype={dtype.to_string()} is provided"
                 )
 
