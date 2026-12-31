@@ -7,6 +7,7 @@
 #include <glob.h>
 
 #include "quadrants/runtime/cuda/jit_cuda.h"
+#include "quadrants/runtime/cuda/ptxas_pool.h"
 #include "quadrants/runtime/llvm/llvm_context.h"
 #include "quadrants/codegen/ir_dump.h"
 #include "quadrants/util/environ_config.h"
@@ -635,7 +636,11 @@ std::string JITSessionCUDA::load_or_build_cubin(const std::string &ptx_cache_key
   const std::string err_path = tmp_ptx + ".err";
   std::string cmd = fmt::format("'{}' -arch=sm_{} {}-o '{}' '{}' 2>'{}'", ptxas_path, compute_capability, regcap,
                                 tmp_cubin, tmp_ptx, err_path);
-  const int rc = std::system(cmd.c_str());
+  // W44 R5: ptxas 子进程池派发 (ptxas_pool.h)。QD_PTXAS_JOBS=1 时内联执行 =
+  // 原串行路径逐字等价; >1 时作业入池 (与其它在飞 ptxas 作业并行, 调用线程
+  // 阻塞至本作业完成) — add_module 的 cubin 获取/模块加载时序与现状一致。
+  // cmd 以值捕获 (作业可能晚于本行执行, 不得悬垂引用调用栈帧)。
+  const int rc = run_ptxas_job([cmd]() -> int { return std::system(cmd.c_str()); });
   std::string cubin;
   if (rc == 0) {
     std::ifstream ifs(tmp_cubin, std::ios::in | std::ios::binary);
