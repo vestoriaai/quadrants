@@ -193,6 +193,14 @@ print("done")
   (内容寻址)、多流(metal 单流单队列)。
 - [ ] 云端 CUDA 例行复跑一轮门禁,确认双闸对 CUDA 零影响(理论零触:②门控
   `arch==metal`,①仅 MetalStream 构造路径)。
+- [ ] **metal 死 kernel watchdog**(整机风险):一个死循环 kernel 会饿死
+  WindowServer,约 2 分钟整机自动重启(warp-metal 线在 mjwarp 套件上真实撞
+  过)。机械层先行:门禁脚本加进程级 `timeout` 包裹;引擎侧设备 loop-limit
+  随 metal builder P3 立项(细节: `docs/metal_borrow_from_warp_metal.md` §E)。
+- [ ] **metal builder P3 提级预案**:重编码式 capture(command list 记录 →
+  重放重编码 + 单次 commit),ICB 档退役(warp-metal 实测否决依据与数字:
+  `docs/metal_borrow_from_warp_metal.md` §A;编译器缺陷 probe 集作 §6 第一项
+  战役的对照工具,见同文档 §D)。
 
 ## 7. 多会话并行注意事项(本机特有)
 
